@@ -36,6 +36,8 @@ pub enum Kind {
 pub enum Value {
     /// An integer literal in the SQL text.
     Literal(i64),
+    /// An unescaped ASCII single-quoted literal.
+    Ascii(Vec<u8>),
     /// The n-th `?` placeholder (0-based).
     Param(usize),
 }
@@ -109,6 +111,7 @@ enum Tok {
     Quoted(String), // `quoted` identifier
     Int(i64),
     Str,
+    Ascii(Vec<u8>),
     Param,
     Punct(u8),
     Var(String), // @name or @@name, lower-cased
@@ -143,13 +146,17 @@ fn tokenize(sql: &[u8], limit: usize) -> Vec<Tok> {
             i += 1;
         } else if c == b'\'' || c == b'"' {
             i += 1;
+            let start = i;
+            let mut simple = c == b'\'';
             while i < sql.len() {
                 if sql[i] == b'\\' {
+                    simple = false;
                     i += 2;
                     continue;
                 }
                 if sql[i] == c {
                     if sql.get(i + 1) == Some(&c) {
+                        simple = false;
                         i += 2;
                         continue;
                     }
@@ -157,8 +164,12 @@ fn tokenize(sql: &[u8], limit: usize) -> Vec<Tok> {
                 }
                 i += 1;
             }
+            if simple && i < sql.len() && i - start <= 255 && sql[start..i].is_ascii() {
+                out.push(Tok::Ascii(sql[start..i].to_vec()));
+            } else {
+                out.push(Tok::Str);
+            }
             i += 1;
-            out.push(Tok::Str);
         } else if c.is_ascii_digit() {
             let start = i;
             while i < sql.len() && (sql[i].is_ascii_alphanumeric() || sql[i] == b'.') {
@@ -312,6 +323,9 @@ fn where_points(toks: &[Tok], from: usize) -> Vec<Point> {
         {
             let value = match v {
                 Tok::Int(n) => Some(Value::Literal(*n)),
+                Tok::Ascii(s) if string_equality_end(toks.get(i + 3)) => {
+                    Some(Value::Ascii(s.clone()))
+                }
                 Tok::Param => Some(Value::Param(params_before)),
                 _ => None,
             };
@@ -328,6 +342,11 @@ fn where_points(toks: &[Tok], from: usize) -> Vec<Point> {
         i += 1;
     }
     out
+}
+
+fn string_equality_end(tok: Option<&Tok>) -> bool {
+    matches!(tok, None | Some(Tok::Punct(b')' | b';')))
+        || matches!(word(tok), Some("and" | "order" | "limit" | "for"))
 }
 
 /// `INSERT INTO t (c1, c2, ...) VALUES (v1, v2, ...)`: value of `column`.
@@ -387,9 +406,13 @@ fn insert_points(toks: &[Tok], after_table: usize) -> Vec<(String, Value)> {
                 }
                 params += 1;
             }
-            Tok::Int(n) => {
+            Tok::Int(_) | Tok::Ascii(_) => {
                 if value.is_none() && simple {
-                    value = Some(Value::Literal(*n));
+                    value = Some(match t {
+                        Tok::Int(n) => Value::Literal(*n),
+                        Tok::Ascii(s) => Value::Ascii(s.clone()),
+                        _ => unreachable!(),
+                    });
                 } else {
                     simple = false;
                 }

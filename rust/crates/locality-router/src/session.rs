@@ -568,9 +568,8 @@ impl Session {
     fn route(
         &self,
         c: &Classified,
-        point_value: Option<i64>,
         candidates: &[(String, Value)],
-        exec: Option<&[i64]>,
+        exec: Option<&[Option<RouteValue<'_>>]>,
     ) -> (Option<String>, Reason) {
         let Some((db, table)) = &c.table else {
             return (None, Reason::Default);
@@ -589,30 +588,37 @@ impl Session {
                 .and_then(|(d, _)| d.clone())
                 .unwrap_or_else(|| db.clone());
             for p in &c.points {
-                let value = match p.value {
-                    Value::Literal(n) => Some(n),
-                    Value::Param(i) => exec.and_then(|e| e.get(i).copied()),
+                let addr = match route_value(&p.value, exec) {
+                    Some(RouteValue::Int(v)) => self.router.locate_partition(&tdb, t, &p.column, v),
+                    Some(RouteValue::Bytes(v)) if c.join_tables.is_empty() => {
+                        self.router.locate_ascii_key(&tdb, t, &p.column, v)
+                    }
+                    _ => None,
                 };
-                if let Some(v) = value
-                    && let Some(addr) = self.router.locate_partition(&tdb, t, &p.column, v)
-                {
+                if let Some(addr) = addr {
                     return (Some(addr), Reason::Partition);
                 }
+            }
+        }
+        for (col, v) in candidates {
+            if let Some(RouteValue::Bytes(v)) = route_value(v, exec)
+                && let Some(addr) = self.router.locate_ascii_key(&db, table, col, v)
+            {
+                return (Some(addr), Reason::Partition);
             }
         }
         let point = c
             .point
             .as_ref()
-            .and_then(|p| point_value.map(|v| (p.column.as_str(), v)));
+            .and_then(|p| match route_value(&p.value, exec) {
+                Some(RouteValue::Int(v)) => Some((p.column.as_str(), v)),
+                _ => None,
+            });
         let (addr, reason) = self.router.locate(&db, table, point);
         if addr.is_none() && !candidates.is_empty() {
             // INSERT: the first column may not be the handle; try the others.
             for (col, v) in candidates {
-                let value = match v {
-                    Value::Literal(n) => Some(*n),
-                    Value::Param(i) => exec.and_then(|e| e.get(*i).copied()),
-                };
-                if let Some(value) = value {
+                if let Some(RouteValue::Int(value)) = route_value(v, exec) {
                     let (a, r) = self.router.locate(&db, table, Some((col, value)));
                     if r == Reason::Point {
                         return (a, r);
@@ -972,11 +978,7 @@ impl Session {
                 }
                 _ => {}
             }
-            let point = c.point.as_ref().and_then(|p| match p.value {
-                Value::Literal(v) => Some(v),
-                Value::Param(_) => None,
-            });
-            let (addr, _) = self.route(c, point, cands, None);
+            let (addr, _) = self.route(c, cands, None);
             if addr.is_some() {
                 self.router
                     .counters
@@ -1561,12 +1563,8 @@ impl Session {
                 _ => {}
             }
             let types = self.stmts.get(&id).and_then(|st| st.types.clone());
-            let values = layout.and_then(|(at, n)| int_params(&pkt, at, n, types.as_deref()));
-            let point = c.point.as_ref().and_then(|p| match p.value {
-                Value::Literal(v) => Some(v),
-                Value::Param(i) => values.as_ref().and_then(|v| v.get(i).copied()),
-            });
-            let (addr, _) = self.route(c, point, &e.1, values.as_deref());
+            let values = layout.and_then(|(at, n)| route_params(&pkt, at, n, types.as_deref()));
+            let (addr, _) = self.route(c, &e.1, values.as_deref());
             if addr.is_some() {
                 self.router
                     .counters
@@ -1842,14 +1840,31 @@ fn states_diff(a: &Json, b: &Json) -> String {
     out.join(", ")
 }
 
-/// Decodes the integer parameters of a `COM_STMT_EXECUTE` (`None` for others).
-/// Returns `None` if any parameter has a type it cannot skip.
-fn int_params(
-    pkt: &[u8],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteValue<'a> {
+    Int(i64),
+    Bytes(&'a [u8]),
+}
+
+fn route_value<'a>(
+    value: &'a Value,
+    params: Option<&[Option<RouteValue<'a>>]>,
+) -> Option<RouteValue<'a>> {
+    match value {
+        Value::Literal(n) => Some(RouteValue::Int(*n)),
+        Value::Ascii(s) => Some(RouteValue::Bytes(s)),
+        Value::Param(i) => params?.get(*i).copied().flatten(),
+    }
+}
+
+/// Decodes routing values of `COM_STMT_EXECUTE` without copying string data.
+/// Nulls and non-routing types remain None, not integer sentinels.
+fn route_params<'a>(
+    pkt: &'a [u8],
     bound_at: usize,
     n: usize,
     cached_types: Option<&[u8]>,
-) -> Option<Vec<i64>> {
+) -> Option<Vec<Option<RouteValue<'a>>>> {
     let bitmap = pkt.get(10..10 + n.div_ceil(8))?;
     let bound = *pkt.get(bound_at)?;
     let (types, mut pos) = if bound == 1 {
@@ -1858,12 +1873,12 @@ fn int_params(
             bound_at + 1 + 2 * n,
         )
     } else {
-        (cached_types?, bound_at + 1)
+        (cached_types?.get(..2 * n)?, bound_at + 1)
     };
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         if bitmap[i / 8] & (1 << (i % 8)) != 0 {
-            out.push(i64::MIN);
+            out.push(None);
             continue;
         }
         let tp = types[2 * i];
@@ -1921,13 +1936,18 @@ fn int_params(
             0x06 => (None, 0),
             0x07 | 0x0a | 0x0b | 0x0c => (None, 1 + usize::from(*pkt.get(pos)?)),
             _ => {
-                // Length-encoded (strings, decimals, blobs, JSON).
+                // Length-encoded (strings, decimals, blobs, JSON). Only the
+                // three string types are eligible for an ASCII KEY route.
                 let mut p2 = pos;
                 let len = usize::try_from(wire::lenenc_int(pkt, &mut p2)?).ok()?;
-                (None, p2 - pos + len)
+                let end = p2.checked_add(len)?;
+                let bytes = pkt.get(p2..end)?;
+                out.push(matches!(tp, 0x0f | 0xfd | 0xfe).then_some(RouteValue::Bytes(bytes)));
+                pos = end;
+                continue;
             }
         };
-        out.push(v.unwrap_or(i64::MIN));
+        out.push(v.map(RouteValue::Int));
         pos += width;
         if pos > pkt.len() {
             return None;
@@ -1988,7 +2008,24 @@ mod tests {
         p.extend_from_slice(&42i32.to_le_bytes());
         p.extend_from_slice(&[2, b'a', b'b']);
         let at = 10 + 1;
-        assert_eq!(int_params(&p, at, 2, None), Some(vec![42, i64::MIN]));
+        assert_eq!(
+            route_params(&p, at, 2, None),
+            Some(vec![
+                Some(RouteValue::Int(42)),
+                Some(RouteValue::Bytes(b"ab"))
+            ])
+        );
+        assert_eq!(route_params(&p[..p.len() - 1], at, 2, None), None);
+        let types = p[at + 1..at + 5].to_vec();
+        p.drain(at + 1..at + 5);
+        p[at] = 0;
+        p[10] = 1; // First parameter is NULL; no value bytes for it.
+        p.drain(at + 1..at + 5);
+        assert_eq!(
+            route_params(&p, at, 2, Some(&types)),
+            Some(vec![None, Some(RouteValue::Bytes(b"ab"))])
+        );
+        assert_eq!(route_params(&p, at, 2, Some(&types[..2])), None);
     }
 
     #[test]
