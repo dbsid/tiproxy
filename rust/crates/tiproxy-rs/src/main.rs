@@ -134,24 +134,55 @@ enum Command {
 /// variants.
 const INTEGRATION_CAPABILITIES: &str = "in-process-control-runtime,control-bridge-v1,rust-route-owner,rust-meter-owner,rust-api-owner,mysql-listener,health-endpoint,graceful-shutdown,tls,proxy-v2,zlib,zstd";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     // tidb-one: transaction-level locality routing mode.
+    // A single-threaded current_thread runtime avoids cross-core Tokio
+    // work-stealing and futex wakeups when co-located with tidb-one-server.
     if env::args().nth(1).as_deref() == Some("locality-router") {
         return match locality_router::parse_options(env::args().skip(2)) {
-            Ok(options) => match locality_router::run(options).await {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("tiproxy-rs locality-router stopped: {error}");
-                    ExitCode::from(1)
+            Ok(options) => {
+                let mut builder = if options.worker_threads <= 1 {
+                    tokio::runtime::Builder::new_current_thread()
+                } else {
+                    let mut b = tokio::runtime::Builder::new_multi_thread();
+                    b.worker_threads(options.worker_threads);
+                    b
+                };
+                let rt = match builder.enable_all().build() {
+                    Ok(rt) => rt,
+                    Err(error) => {
+                        eprintln!("tiproxy-rs locality-router runtime init failed: {error}");
+                        return ExitCode::from(1);
+                    }
+                };
+                match rt.block_on(locality_router::run(options)) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(error) => {
+                        eprintln!("tiproxy-rs locality-router stopped: {error}");
+                        ExitCode::from(1)
+                    }
                 }
-            },
+            }
             Err(error) => {
                 eprintln!("tiproxy-rs locality-router: {error}");
                 ExitCode::from(2)
             }
         };
     }
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("tiproxy-rs runtime init failed: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> ExitCode {
     let command = match parse_options(env::args().skip(1)) {
         Ok(command) => command,
         Err(error) => {

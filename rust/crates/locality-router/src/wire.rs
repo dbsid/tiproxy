@@ -141,14 +141,138 @@ impl PacketConn {
     /// Read errors, or a logical packet larger than `MAX_LOGICAL`.
     pub async fn read(&mut self) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
+        self.read_into(&mut out).await?;
+        Ok(out)
+    }
+
+    /// Reads one logical packet into `out`, reusing its allocation.
+    ///
+    /// # Errors
+    ///
+    /// Read errors, or a logical packet larger than `MAX_LOGICAL`.
+    pub async fn read_into(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        out.clear();
         loop {
-            let len = read_physical(&mut self.reader, &mut out, &mut self.seq).await?;
+            let buf = self.reader.fill_buf().await?;
+            if buf.len() >= 4 {
+                let len =
+                    usize::from(buf[0]) | (usize::from(buf[1]) << 8) | (usize::from(buf[2]) << 16);
+                if buf.len() >= 4 + len {
+                    self.seq = buf[3].wrapping_add(1);
+                    out.extend_from_slice(&buf[4..4 + len]);
+                    self.reader.consume(4 + len);
+                    if len < MAX_PACKET {
+                        return Ok(());
+                    }
+                    if out.len() > MAX_LOGICAL {
+                        return Err(invalid("logical packet too large"));
+                    }
+                    continue;
+                }
+            }
+            let len = read_physical(&mut self.reader, out, &mut self.seq).await?;
             if len < MAX_PACKET {
-                return Ok(out);
+                return Ok(());
             }
             if out.len() > MAX_LOGICAL {
                 return Err(invalid("logical packet too large"));
             }
+        }
+    }
+
+    /// Relays `count` logical packets unchanged from `self` to `dst`, copying
+    /// directly out of `self.reader`'s buffer whenever sequence numbers match
+    /// and packets are contiguous in the buffer.
+    ///
+    /// # Errors
+    ///
+    /// Read or write errors, or a logical packet larger than `MAX_LOGICAL`.
+    pub async fn relay_packets_raw(
+        &mut self,
+        mut count: u64,
+        dst: &mut PacketConn,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        while count > 0 {
+            let mut span = 0usize;
+            let mut relayed = 0u64;
+            let mut next_src_seq = self.seq;
+            let mut next_dst_seq = dst.seq;
+            {
+                let buf = self.reader.fill_buf().await?;
+                while relayed < count && buf.len() - span >= 4 {
+                    let hdr = &buf[span..span + 4];
+                    let len = usize::from(hdr[0])
+                        | (usize::from(hdr[1]) << 8)
+                        | (usize::from(hdr[2]) << 16);
+                    if len == MAX_PACKET || hdr[3] != next_dst_seq || buf.len() - span < 4 + len {
+                        break;
+                    }
+                    next_src_seq = hdr[3].wrapping_add(1);
+                    next_dst_seq = next_dst_seq.wrapping_add(1);
+                    span += 4 + len;
+                    relayed += 1;
+                }
+                if span > 0 {
+                    dst.writer.write_all(&buf[..span]).await?;
+                }
+            }
+            if relayed > 0 {
+                self.reader.consume(span);
+                self.seq = next_src_seq;
+                dst.seq = next_dst_seq;
+                count -= relayed;
+                continue;
+            }
+            self.read_into(scratch).await?;
+            dst.write(scratch).await?;
+            count -= 1;
+        }
+        Ok(())
+    }
+
+    /// Relays any buffered single-frame row packets (neither EOF `0xfe` nor
+    /// ERR `0xff`) directly from `self.reader` to `dst.writer` when sequence
+    /// numbers match, stopping before the next EOF/ERR or unbuffered frame.
+    ///
+    /// # Errors
+    ///
+    /// Read or write errors.
+    pub async fn relay_buffered_rows_raw(&mut self, dst: &mut PacketConn) -> io::Result<()> {
+        loop {
+            let mut span = 0usize;
+            let mut next_src_seq = self.seq;
+            let mut next_dst_seq = dst.seq;
+            {
+                let buf = self.reader.fill_buf().await?;
+                while buf.len() - span >= 4 {
+                    let hdr = &buf[span..span + 4];
+                    let len = usize::from(hdr[0])
+                        | (usize::from(hdr[1]) << 8)
+                        | (usize::from(hdr[2]) << 16);
+                    if len == MAX_PACKET || hdr[3] != next_dst_seq || buf.len() - span < 4 + len {
+                        break;
+                    }
+                    if len > 0 {
+                        let first = buf[span + 4];
+                        if first == 0xfe || first == 0xff {
+                            break;
+                        }
+                    }
+                    next_src_seq = hdr[3].wrapping_add(1);
+                    next_dst_seq = next_dst_seq.wrapping_add(1);
+                    span += 4 + len;
+                }
+                if span > 0 {
+                    dst.writer.write_all(&buf[..span]).await?;
+                }
+            }
+            if span == 0 {
+                return Ok(());
+            }
+            self.reader.consume(span);
+            self.seq = next_src_seq;
+            dst.seq = next_dst_seq;
         }
     }
 
@@ -596,5 +720,79 @@ mod tests {
         assert_eq!(kind(&err_packet(1105, b"HY000", "x")), PacketKind::Err);
         assert_eq!(kind(&[0xfe, 0, 0, 2, 0]), PacketKind::Eof);
         assert_eq!(eof_status(&[0xfe, 0, 0, 2, 0], false), Some(2));
+    }
+
+    async fn tcp_pair() -> io::Result<(PacketConn, PacketConn)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (c, s) = tokio::try_join!(TcpStream::connect(addr), async {
+            listener.accept().await.map(|(s, _)| s)
+        })?;
+        Ok((PacketConn::new(c), PacketConn::new(s)))
+    }
+
+    #[tokio::test]
+    async fn read_into_and_raw_relays() -> io::Result<()> {
+        let (mut backend_tx, mut proxy_backend) = tcp_pair().await?;
+        let (mut proxy_client, mut client_rx) = tcp_pair().await?;
+
+        // Test sequence wraparound across 255 -> 0 -> 1 with relay_packets_raw.
+        backend_tx.seq = 255;
+        proxy_backend.seq = 255;
+        proxy_client.seq = 255;
+        client_rx.seq = 255;
+        backend_tx.write(b"col-a").await?;
+        backend_tx.write(b"col-b").await?;
+        backend_tx.write(b"row-1").await?;
+        backend_tx.write(b"row-2").await?;
+        backend_tx.write(&[0xfe, 0, 0, 2, 0]).await?;
+        backend_tx.flush().await?;
+
+        let mut scratch = Vec::new();
+        proxy_backend
+            .relay_packets_raw(2, &mut proxy_client, &mut scratch)
+            .await?;
+        proxy_backend
+            .relay_buffered_rows_raw(&mut proxy_client)
+            .await?;
+        proxy_backend.read_into(&mut scratch).await?;
+        assert_eq!(kind(&scratch), PacketKind::Eof);
+        proxy_client.write(&scratch).await?;
+        proxy_client.flush().await?;
+
+        let mut got = Vec::new();
+        for expected in [&b"col-a"[..], b"col-b", b"row-1", b"row-2"] {
+            client_rx.read_into(&mut got).await?;
+            assert_eq!(got.as_slice(), expected);
+        }
+        client_rx.read_into(&mut got).await?;
+        assert_eq!(kind(&got), PacketKind::Eof);
+
+        // Sequence mismatch between backend and client must cleanly fall back and re-number.
+        backend_tx.seq = 10;
+        proxy_backend.seq = 10;
+        proxy_client.seq = 20;
+        client_rx.seq = 20;
+        backend_tx.write(b"mismatch-col").await?;
+        backend_tx.write(&[0xff, 0x10, 0x04, b'x']).await?;
+        backend_tx.flush().await?;
+        proxy_backend
+            .relay_packets_raw(1, &mut proxy_client, &mut scratch)
+            .await?;
+        proxy_backend
+            .relay_buffered_rows_raw(&mut proxy_client)
+            .await?;
+        proxy_backend.read_into(&mut scratch).await?;
+        assert_eq!(kind(&scratch), PacketKind::Err);
+        proxy_client.write(&scratch).await?;
+        proxy_client.flush().await?;
+
+        client_rx.read_into(&mut got).await?;
+        assert_eq!(got, b"mismatch-col");
+        assert_eq!(client_rx.seq, 21);
+        client_rx.read_into(&mut got).await?;
+        assert_eq!(kind(&got), PacketKind::Err);
+        assert_eq!(client_rx.seq, 22);
+        Ok(())
     }
 }
