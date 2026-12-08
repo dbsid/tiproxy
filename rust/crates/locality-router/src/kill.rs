@@ -62,8 +62,12 @@ impl SessionHandle {
 
     /// Records the connection that runs the session now.
     pub fn set_current(&self, addr: &str, id: u32) {
-        if let Ok(mut c) = self.current.lock() {
-            *c = (addr.to_owned(), id);
+        if let Ok(mut c) = self.current.lock()
+            && (c.1 != id || c.0 != addr)
+        {
+            c.0.clear();
+            c.0.push_str(addr);
+            c.1 = id;
         }
     }
 

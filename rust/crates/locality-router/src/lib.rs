@@ -49,6 +49,8 @@ pub struct Options {
     pub pd: Vec<String>,
     /// Routing table refresh interval.
     pub refresh: Duration,
+    /// Number of Tokio worker threads (`<= 1` uses `current_thread`).
+    pub worker_threads: usize,
     /// Session behavior.
     pub session: SessionOptions,
 }
@@ -65,6 +67,7 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
         tidb_status: Vec::new(),
         pd: Vec::new(),
         refresh: Duration::from_secs(1),
+        worker_threads: 1,
         session: SessionOptions::default(),
     };
     let list = |v: String| {
@@ -83,6 +86,15 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
             "--refresh-ms" => {
                 let ms: u64 = value()?.parse().map_err(|e| format!("--refresh-ms: {e}"))?;
                 o.refresh = Duration::from_millis(ms.max(100));
+            }
+            "--worker-threads" => {
+                let n: usize = value()?
+                    .parse()
+                    .map_err(|e| format!("--worker-threads: {e}"))?;
+                if n == 0 {
+                    return Err("--worker-threads must be at least 1".to_owned());
+                }
+                o.worker_threads = n;
             }
             "--no-session-track" => o.session.session_track = false,
             "--no-pipeline-begin" => o.session.pipeline_begin = false,
@@ -251,5 +263,20 @@ mod tests {
         assert!(!r.any_draining());
         let (_, ctype, _) = status_response(&r, "GET /metrics HTTP/1.1\r\n");
         assert_eq!(ctype, TEXT);
+    }
+
+    #[test]
+    fn parse_worker_threads_option() {
+        let base = |extra: &[&str]| {
+            let mut args = vec!["--tidb-status", "127.0.0.1:10080", "--pd", "127.0.0.1:2379"];
+            args.extend_from_slice(extra);
+            parse_options(args.into_iter().map(str::to_owned))
+        };
+        assert_eq!(base(&[]).map(|o| o.worker_threads), Ok(1));
+        assert_eq!(
+            base(&["--worker-threads", "4"]).map(|o| o.worker_threads),
+            Ok(4)
+        );
+        assert!(base(&["--worker-threads", "0"]).is_err());
     }
 }

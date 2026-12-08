@@ -111,7 +111,7 @@ struct TableRoute {
 #[derive(Default)]
 struct State {
     backends: Vec<Backend>,
-    tables: HashMap<(String, String), TableRoute>,
+    tables: HashMap<String, HashMap<String, TableRoute>>,
 }
 
 /// Why a statement went to the backend it went to.
@@ -375,15 +375,20 @@ impl Router {
         self.draining.load(Ordering::Acquire) > 0
     }
 
-    /// Whether sessions must leave the backend at `sql_addr`: it is draining,
-    /// or it is no longer in `/info/all`.
-    pub fn is_draining(&self, sql_addr: &str) -> bool {
-        if self.any_draining()
+    /// Fast check when `sql_addr` is already known to be present in `state.backends`.
+    #[inline]
+    fn is_marked_draining(&self, sql_addr: &str) -> bool {
+        self.any_draining()
             && self
                 .drains
                 .lock()
                 .is_ok_and(|d| d.get(sql_addr).is_some_and(Drain::active))
-        {
+    }
+
+    /// Whether sessions must leave the backend at `sql_addr`: it is draining,
+    /// or it is no longer in `/info/all`.
+    pub fn is_draining(&self, sql_addr: &str) -> bool {
+        if self.is_marked_draining(sql_addr) {
             return true;
         }
         self.state.read().is_ok_and(|s| {
@@ -532,14 +537,13 @@ impl Router {
         table: &str,
         point: Option<(&str, i64)>,
     ) -> (Option<String>, Reason) {
-        let key = (db.to_owned(), table.to_owned());
         let Ok(state) = self.state.read() else {
             return (None, Reason::Default);
         };
-        let Some(route) = state.tables.get(&key) else {
+        let Some(route) = state.tables.get(db).and_then(|t| t.get(table)) else {
             drop(state);
             if let Ok(mut w) = self.wanted.write() {
-                w.insert(key);
+                w.insert((db.to_owned(), table.to_owned()));
             }
             self.counters.route_default.fetch_add(1, Ordering::Relaxed);
             return (None, Reason::Default);
@@ -588,8 +592,9 @@ impl Router {
             .flatten();
         drop(state);
         // A draining backend gets no new transactions; the leader is about to
-        // move anyway (TiUP evicts leaders before it drains).
-        let addr = addr.filter(|a| !self.is_draining(a));
+        // move anyway (TiUP evicts leaders before it drains). `addr` came from
+        // `state.backends`, so only the drain map needs to be checked.
+        let addr = addr.filter(|a| !self.is_marked_draining(a));
         let counter = match (addr.is_some(), reason) {
             (true, Reason::Point) => &self.counters.route_point,
             (true, Reason::Table) => &self.counters.route_table,
@@ -646,12 +651,11 @@ impl Router {
         table: &str,
         partition: impl FnOnce(&TableRoute) -> Option<usize>,
     ) -> Option<String> {
-        let key = (db.to_owned(), table.to_owned());
         let state = self.state.read().ok()?;
-        let Some(route) = state.tables.get(&key) else {
+        let Some(route) = state.tables.get(db).and_then(|t| t.get(table)) else {
             drop(state);
             if let Ok(mut w) = self.wanted.write() {
-                w.insert(key);
+                w.insert((db.to_owned(), table.to_owned()));
             }
             return None;
         };
@@ -670,7 +674,7 @@ impl Router {
             .find(|b| b.store_id == first)
             .map(|b| b.sql_addr.clone())?;
         drop(state);
-        if self.is_draining(&addr) {
+        if self.is_marked_draining(&addr) {
             return None;
         }
         self.counters
@@ -689,7 +693,12 @@ impl Router {
             let mut keys: Vec<(String, String)> = self
                 .state
                 .read()
-                .map(|s| s.tables.keys().cloned().collect())
+                .map(|s| {
+                    s.tables
+                        .iter()
+                        .flat_map(|(db, ts)| ts.keys().map(move |t| (db.clone(), t.clone())))
+                        .collect()
+                })
                 .unwrap_or_default();
             if let Ok(mut w) = self.wanted.write() {
                 keys.extend(w.drain());
@@ -795,12 +804,11 @@ impl Router {
     }
 
     async fn refresh_table(&self, db: &str, table: &str) -> io::Result<()> {
-        let key = (db.to_owned(), table.to_owned());
         let cached = self
             .state
             .read()
             .ok()
-            .and_then(|s| s.tables.get(&key).cloned());
+            .and_then(|s| s.tables.get(db).and_then(|t| t.get(table)).cloned());
         let (handle_col, hash_col, ascii_key_partition, ids, meta_at) = match cached {
             Some(r) if r.meta_at.elapsed() < TABLE_META_TTL => (
                 r.handle_col,
@@ -847,7 +855,10 @@ impl Router {
             meta_at,
         };
         if let Ok(mut s) = self.state.write() {
-            s.tables.insert(key, route);
+            s.tables
+                .entry(db.to_owned())
+                .or_default()
+                .insert(table.to_owned(), route);
         }
         Ok(())
     }
@@ -940,12 +951,14 @@ impl Router {
             }
         }
         if let Ok(st) = self.state.read() {
-            for ((db, t), r) in &st.tables {
-                let _ = writeln!(
-                    s,
-                    "tiproxy_locality_table_leader{{db=\"{db}\",table=\"{t}\"}} {}",
-                    r.table_leader
-                );
+            for (db, ts) in &st.tables {
+                for (t, r) in ts {
+                    let _ = writeln!(
+                        s,
+                        "tiproxy_locality_table_leader{{db=\"{db}\",table=\"{t}\"}} {}",
+                        r.table_leader
+                    );
+                }
             }
         }
         s
@@ -1178,8 +1191,10 @@ mod tests {
             .write()
             .map_err(|_| io::Error::other("router state"))?
             .tables
+            .entry("ycsb".into())
+            .or_default()
             .insert(
-                ("ycsb".into(), "usertable".into()),
+                "usertable".into(),
                 TableRoute {
                     handle_col: None,
                     hash_partition_col: None,
@@ -1240,8 +1255,8 @@ mod tests {
                 })
                 .collect();
             // 3 partitions; partition 2 spans two Regions with different leaders.
-            s.tables.insert(
-                ("tpcc".into(), "district".into()),
+            s.tables.entry("tpcc".into()).or_default().insert(
+                "district".into(),
                 TableRoute {
                     handle_col: None,
                     hash_partition_col: Some("d_w_id".into()),
@@ -1298,8 +1313,8 @@ mod tests {
                     store_id: 2,
                 },
             ];
-            s.tables.insert(
-                ("test".into(), "t".into()),
+            s.tables.entry("test".into()).or_default().insert(
+                "t".into(),
                 TableRoute {
                     handle_col: Some("id".into()),
                     hash_partition_col: None,

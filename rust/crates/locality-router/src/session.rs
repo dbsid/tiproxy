@@ -213,6 +213,8 @@ pub struct Session {
     client_conn_id: u32,
     /// Changes when backends start or stop draining.
     drain_rx: watch::Receiver<u64>,
+    /// Reusable packet buffer for relaying backend responses without per-packet allocation.
+    relay_buf: Vec<u8>,
 }
 
 fn other(msg: impl Into<String>) -> io::Error {
@@ -376,6 +378,7 @@ impl Session {
             handle,
             client_conn_id: g.conn_id,
             drain_rx,
+            relay_buf: Vec::with_capacity(4096),
         };
         s.enable_tracking(0).await?;
         Ok(Some(s))
@@ -439,6 +442,7 @@ impl Session {
     /// The error that ended the session.
     pub async fn run(mut self) -> io::Result<()> {
         let handle = Arc::clone(&self.handle);
+        let mut pkt = Vec::with_capacity(256);
         let result = loop {
             if self.router.any_draining()
                 && let Err(e) = self.leave_draining().await
@@ -463,29 +467,32 @@ impl Session {
                 Err(e) => break Err(e),
             }
             self.client.reset_seq();
-            let pkt = match self.client.read().await {
-                Ok(p) => p,
+            match self.client.read_into(&mut pkt).await {
+                Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
                 Err(e) => break Err(e),
-            };
+            }
             let Some(&command) = pkt.first() else {
                 continue;
             };
             let r = match command {
                 cmd::QUIT => break Ok(()),
-                cmd::QUERY => self.on_query(pkt).await,
-                cmd::STMT_EXECUTE => self.on_execute(pkt).await,
-                cmd::STMT_PREPARE => self.on_prepare(pkt).await,
+                cmd::QUERY => self.on_query(&pkt).await,
+                cmd::STMT_EXECUTE => self.on_execute(&mut pkt).await,
+                cmd::STMT_PREPARE => self.on_prepare(&pkt).await,
                 cmd::STMT_CLOSE => self.on_close(&pkt).await,
-                cmd::STMT_RESET => self.on_stmt_reset(pkt).await,
-                cmd::STMT_SEND_LONG_DATA => self.on_long_data(pkt).await,
-                cmd::STMT_FETCH => self.on_fetch(pkt).await,
-                cmd::CHANGE_USER => self.on_change_user(pkt).await,
+                cmd::STMT_RESET => self.on_stmt_reset(&mut pkt).await,
+                cmd::STMT_SEND_LONG_DATA => self.on_long_data(&mut pkt).await,
+                cmd::STMT_FETCH => self.on_fetch(&mut pkt).await,
+                cmd::CHANGE_USER => self.on_change_user(&pkt).await,
                 cmd::PROCESS_KILL => self.on_process_kill(&pkt).await,
-                _ => self.on_other(pkt, command).await,
+                _ => self.on_other(&pkt, command).await,
             };
             if let Err(e) = r {
                 break Err(e);
+            }
+            if pkt.capacity() > 64 * 1024 {
+                pkt = Vec::with_capacity(256);
             }
         };
         let n = self.backends.len();
@@ -500,7 +507,7 @@ impl Session {
         result
     }
 
-    async fn on_other(&mut self, pkt: Vec<u8>, command: u8) -> io::Result<()> {
+    async fn on_other(&mut self, pkt: &[u8], command: u8) -> io::Result<()> {
         if command != cmd::PING && !self.flush_begin_or_reply().await? {
             return Ok(());
         }
@@ -508,11 +515,11 @@ impl Session {
             self.db = Some(String::from_utf8_lossy(&pkt[1..]).to_lowercase());
         }
         if command == cmd::SET_OPTION {
-            self.set_option = Some(pkt.clone());
+            self.set_option = Some(pkt.to_vec());
             self.option_version += 1;
             self.backends[self.cur].option_synced = self.option_version;
         }
-        self.forward(&pkt).await?;
+        self.forward(pkt).await?;
         match command {
             cmd::FIELD_LIST => self.relay_until_eof().await?,
             _ => {
@@ -548,7 +555,10 @@ impl Session {
     // ---- classification and routing -------------------------------------
 
     fn classify_cached(&mut self, sql: &[u8]) -> Arc<Entry> {
-        if let Some(c) = self.cache.get(sql) {
+        const MAX_CLASSIFY_CACHE_SQL_LEN: usize = 4096;
+        if sql.len() <= MAX_CLASSIFY_CACHE_SQL_LEN
+            && let Some(c) = self.cache.get(sql)
+        {
             return Arc::clone(c);
         }
         let c = classify::classify(sql);
@@ -558,10 +568,12 @@ impl Session {
             Vec::new()
         };
         let entry = Arc::new((c, cands));
-        if self.cache.len() >= CLASSIFY_CACHE_LIMIT {
-            self.cache.clear();
+        if sql.len() <= MAX_CLASSIFY_CACHE_SQL_LEN {
+            if self.cache.len() >= CLASSIFY_CACHE_LIMIT {
+                self.cache.clear();
+            }
+            self.cache.insert(sql.to_vec(), Arc::clone(&entry));
         }
-        self.cache.insert(sql.to_vec(), Arc::clone(&entry));
         entry
     }
 
@@ -574,7 +586,7 @@ impl Session {
         let Some((db, table)) = &c.table else {
             return (None, Reason::Default);
         };
-        let Some(db) = db.clone().or_else(|| self.db.clone()) else {
+        let Some(db) = db.as_deref().or(self.db.as_deref()) else {
             return (None, Reason::Default);
         };
         // Partition groups: an equality on the HASH partition column of any
@@ -585,13 +597,13 @@ impl Session {
                 .join_tables
                 .iter()
                 .find(|(_, n)| n == t)
-                .and_then(|(d, _)| d.clone())
-                .unwrap_or_else(|| db.clone());
+                .and_then(|(d, _)| d.as_deref())
+                .unwrap_or(db);
             for p in &c.points {
                 let addr = match route_value(&p.value, exec) {
-                    Some(RouteValue::Int(v)) => self.router.locate_partition(&tdb, t, &p.column, v),
+                    Some(RouteValue::Int(v)) => self.router.locate_partition(tdb, t, &p.column, v),
                     Some(RouteValue::Bytes(v)) if c.join_tables.is_empty() => {
-                        self.router.locate_ascii_key(&tdb, t, &p.column, v)
+                        self.router.locate_ascii_key(tdb, t, &p.column, v)
                     }
                     _ => None,
                 };
@@ -602,7 +614,7 @@ impl Session {
         }
         for (col, v) in candidates {
             if let Some(RouteValue::Bytes(v)) = route_value(v, exec)
-                && let Some(addr) = self.router.locate_ascii_key(&db, table, col, v)
+                && let Some(addr) = self.router.locate_ascii_key(db, table, col, v)
             {
                 return (Some(addr), Reason::Partition);
             }
@@ -614,12 +626,12 @@ impl Session {
                 Some(RouteValue::Int(v)) => Some((p.column.as_str(), v)),
                 _ => None,
             });
-        let (addr, reason) = self.router.locate(&db, table, point);
+        let (addr, reason) = self.router.locate(db, table, point);
         if addr.is_none() && !candidates.is_empty() {
             // INSERT: the first column may not be the handle; try the others.
             for (col, v) in candidates {
                 if let Some(RouteValue::Int(value)) = route_value(v, exec) {
-                    let (a, r) = self.router.locate(&db, table, Some((col, value)));
+                    let (a, r) = self.router.locate(db, table, Some((col, value)));
                     if r == Reason::Point {
                         return (a, r);
                     }
@@ -953,7 +965,7 @@ impl Session {
 
     // ---- statements -----------------------------------------------------
 
-    async fn on_query(&mut self, pkt: Vec<u8>) -> io::Result<()> {
+    async fn on_query(&mut self, pkt: &[u8]) -> io::Result<()> {
         let entry = self.classify_cached(&pkt[1..]);
         let (c, cands) = (&entry.0, &entry.1);
         if let Some(k) = c.kill {
@@ -965,7 +977,7 @@ impl Session {
                 Kind::Begin => {
                     // Hold the BEGIN until the first statement names a table.
                     let autocommit = self.backends[self.cur].status & status::AUTOCOMMIT;
-                    self.pending_begin = Some((pkt, c.simple_begin));
+                    self.pending_begin = Some((pkt.to_vec(), c.simple_begin));
                     return self
                         .client
                         .send(&wire::ok_packet(autocommit | status::IN_TRANS))
@@ -990,7 +1002,7 @@ impl Session {
         if let Some(db) = &c.use_db {
             self.db = Some(db.clone());
         }
-        if !self.send_with_prelude(&pkt).await? {
+        if !self.send_with_prelude(pkt).await? {
             return Ok(());
         }
         self.relay_statement(false, c).await
@@ -1060,6 +1072,12 @@ impl Session {
     /// `pkt`; a `BEGIN` with options is answered before `pkt` is sent. Returns
     /// false if the client already got an error reply.
     async fn send_with_prelude(&mut self, pkt: &[u8]) -> io::Result<bool> {
+        if self.verify_from.is_none() && self.pending_begin.is_none() && self.prelude.is_empty() {
+            let b = &mut self.backends[self.cur].conn;
+            b.reset_seq();
+            b.send(pkt).await?;
+            return Ok(true);
+        }
         if let Some(from) = self.verify_from.take() {
             // Apply the catch-up first so that the states can be compared,
             // and compare before a held BEGIN opens a transaction.
@@ -1310,18 +1328,34 @@ impl Session {
     /// reads and drops it with `discard`. Returns whether it ended without an
     /// error.
     async fn relay_result(&mut self, cursor: bool, discard: bool) -> io::Result<bool> {
+        let mut p = std::mem::take(&mut self.relay_buf);
+        let res = self.relay_result_into(cursor, discard, &mut p).await;
+        if p.capacity() > 64 * 1024 {
+            p = Vec::with_capacity(4096);
+        }
+        self.relay_buf = p;
+        res
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn relay_result_into(
+        &mut self,
+        cursor: bool,
+        discard: bool,
+        p: &mut Vec<u8>,
+    ) -> io::Result<bool> {
         let deprecate_eof = self.deprecate_eof();
         let mut ok = true;
         'results: loop {
-            let mut p = self.backends[self.cur].conn.read().await?;
-            match wire::kind(&p) {
+            self.backends[self.cur].conn.read_into(p).await?;
+            match wire::kind(p) {
                 PacketKind::Ok | PacketKind::Eof => {
-                    let ok_form = wire::kind(&p) == PacketKind::Ok || deprecate_eof;
+                    let ok_form = wire::kind(p) == PacketKind::Ok || deprecate_eof;
                     let s = self
-                        .take_status(&mut p, ok_form, true)
+                        .take_status(p, ok_form, true)
                         .unwrap_or(status::AUTOCOMMIT);
                     self.backends[self.cur].status = s;
-                    self.emit(&p, discard).await?;
+                    self.emit(p, discard).await?;
                     if s & status::MORE_RESULTS != 0 {
                         continue;
                     }
@@ -1330,11 +1364,11 @@ impl Session {
                 PacketKind::Err => {
                     self.observed.err = true;
                     ok = false;
-                    self.emit(&p, discard).await?;
+                    self.emit(p, discard).await?;
                     break;
                 }
                 PacketKind::LocalInfile => {
-                    self.client.write(&p).await?;
+                    self.client.write(p).await?;
                     self.client.flush().await?;
                     loop {
                         let data = self.client.read().await?;
@@ -1349,17 +1383,23 @@ impl Session {
                     self.client.seq = self.backends[self.cur].conn.seq;
                 }
                 PacketKind::Data => {
-                    self.emit(&p, discard).await?;
+                    self.emit(p, discard).await?;
                     let mut pos = 0;
-                    let ncols = wire::lenenc_int(&p, &mut pos).unwrap_or(0);
-                    for _ in 0..ncols {
-                        let c = self.backends[self.cur].conn.read().await?;
-                        self.emit(&c, discard).await?;
+                    let ncols = wire::lenenc_int(p, &mut pos).unwrap_or(0);
+                    if discard {
+                        for _ in 0..ncols {
+                            self.backends[self.cur].conn.read_into(p).await?;
+                        }
+                    } else {
+                        self.backends[self.cur]
+                            .conn
+                            .relay_packets_raw(ncols, &mut self.client, p)
+                            .await?;
                     }
                     if !deprecate_eof || cursor {
-                        let mut e = self.backends[self.cur].conn.read().await?;
-                        let s = self.take_status(&mut e, deprecate_eof && !cursor, true);
-                        self.emit(&e, discard).await?;
+                        self.backends[self.cur].conn.read_into(p).await?;
+                        let s = self.take_status(p, deprecate_eof && !cursor, true);
+                        self.emit(p, discard).await?;
                         if let Some(s) = s {
                             self.backends[self.cur].status = s;
                             if cursor && s & status::CURSOR_EXISTS != 0 {
@@ -1368,14 +1408,20 @@ impl Session {
                         }
                     }
                     loop {
-                        let mut r = self.backends[self.cur].conn.read().await?;
-                        match wire::kind(&r) {
+                        if !discard {
+                            self.backends[self.cur]
+                                .conn
+                                .relay_buffered_rows_raw(&mut self.client)
+                                .await?;
+                        }
+                        self.backends[self.cur].conn.read_into(p).await?;
+                        match wire::kind(p) {
                             PacketKind::Eof => {
                                 let s = self
-                                    .take_status(&mut r, deprecate_eof, true)
+                                    .take_status(p, deprecate_eof, true)
                                     .unwrap_or(status::AUTOCOMMIT);
                                 self.backends[self.cur].status = s;
-                                self.emit(&r, discard).await?;
+                                self.emit(p, discard).await?;
                                 if s & status::MORE_RESULTS != 0 {
                                     continue 'results;
                                 }
@@ -1384,10 +1430,10 @@ impl Session {
                             PacketKind::Err => {
                                 self.observed.err = true;
                                 ok = false;
-                                self.emit(&r, discard).await?;
+                                self.emit(p, discard).await?;
                                 break 'results;
                             }
-                            _ => self.emit(&r, discard).await?,
+                            _ => self.emit(p, discard).await?,
                         }
                     }
                 }
@@ -1401,12 +1447,12 @@ impl Session {
 
     // ---- prepared statements ---------------------------------------------
 
-    async fn on_prepare(&mut self, pkt: Vec<u8>) -> io::Result<()> {
+    async fn on_prepare(&mut self, pkt: &[u8]) -> io::Result<()> {
         if !self.flush_begin_or_reply().await? {
             return Ok(());
         }
         let entry = self.classify_cached(&pkt[1..]);
-        self.forward(&pkt).await?;
+        self.forward(pkt).await?;
         let mut first = self.backends[self.cur].conn.read().await?;
         if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
             return self.client.send(&first).await;
@@ -1510,13 +1556,13 @@ impl Session {
         }
     }
 
-    async fn on_execute(&mut self, mut pkt: Vec<u8>) -> io::Result<()> {
+    async fn on_execute(&mut self, pkt: &mut Vec<u8>) -> io::Result<()> {
         if pkt.len() < 10 {
-            self.forward(&pkt).await?;
+            self.forward(pkt).await?;
             self.relay_result(false, false).await?;
             return Ok(());
         }
-        let id = stmt_id(&pkt).unwrap_or(0);
+        let id = stmt_id(pkt).unwrap_or(0);
         let cursor = pkt[5] != 0;
         if cursor {
             self.sticky = true;
@@ -1528,6 +1574,7 @@ impl Session {
             let at = 10 + st.num_params.div_ceil(8);
             if pkt.get(at) == Some(&1)
                 && let Some(t) = pkt.get(at + 1..at + 1 + 2 * st.num_params)
+                && st.types.as_deref() != Some(t)
             {
                 st.types = Some(t.to_vec());
             }
@@ -1562,9 +1609,12 @@ impl Session {
                 }
                 _ => {}
             }
-            let types = self.stmts.get(&id).and_then(|st| st.types.clone());
-            let values = layout.and_then(|(at, n)| route_params(&pkt, at, n, types.as_deref()));
-            let (addr, _) = self.route(c, &e.1, values.as_deref());
+            let addr = {
+                let types = self.stmts.get(&id).and_then(|st| st.types.as_deref());
+                let values = layout.and_then(|(at, n)| route_params_fast(pkt, at, n, types));
+                let (addr, _) = self.route(c, &e.1, values.as_ref().map(RouteParams::as_slice));
+                addr
+            };
             if addr.is_some() {
                 self.router
                     .counters
@@ -1576,24 +1626,26 @@ impl Session {
         if !self.ensure_prepared(id).await? {
             return Ok(());
         }
-        self.map_stmt_id(&mut pkt);
+        self.map_stmt_id(pkt);
         // A connection that has not seen this statement's parameter types
         // needs them even when the client omitted them.
         if let Some((at, n)) = layout {
-            let types = self.stmts.get(&id).and_then(|st| st.types.clone());
             let cur = &mut self.backends[self.cur];
             if pkt.get(at) == Some(&1) {
-                cur.typed.insert(id);
-            } else if !cur.typed.contains(&id)
-                && let Some(types) = types
+                if !cur.typed.contains(&id) {
+                    cur.typed.insert(id);
+                }
+            } else if pkt.get(at) == Some(&0)
+                && !cur.typed.contains(&id)
+                && let Some(types) = self.stmts.get(&id).and_then(|st| st.types.as_deref())
                 && types.len() == 2 * n
             {
                 pkt[at] = 1;
-                pkt.splice((at + 1)..=at, types);
+                pkt.splice((at + 1)..=at, types.iter().copied());
                 cur.typed.insert(id);
             }
         }
-        if !self.send_with_prelude(&pkt).await? {
+        if !self.send_with_prelude(pkt).await? {
             return Ok(());
         }
         match entry {
@@ -1620,42 +1672,42 @@ impl Session {
         Ok(())
     }
 
-    async fn on_stmt_reset(&mut self, mut pkt: Vec<u8>) -> io::Result<()> {
+    async fn on_stmt_reset(&mut self, pkt: &mut [u8]) -> io::Result<()> {
         if !self.flush_begin_or_reply().await? {
             return Ok(());
         }
-        let id = stmt_id(&pkt).unwrap_or(0);
+        let id = stmt_id(pkt).unwrap_or(0);
         if self.stmts.contains_key(&id) && !self.backends[self.cur].stmt_ids.contains_key(&id) {
             // Not prepared here yet: nothing to reset.
             let st = self.backends[self.cur].status;
             return self.client.send(&wire::ok_packet(st)).await;
         }
-        self.map_stmt_id(&mut pkt);
-        self.forward(&pkt).await?;
+        self.map_stmt_id(pkt);
+        self.forward(pkt).await?;
         self.relay_one().await.map(|_| ())
     }
 
-    async fn on_long_data(&mut self, mut pkt: Vec<u8>) -> io::Result<()> {
+    async fn on_long_data(&mut self, pkt: &mut [u8]) -> io::Result<()> {
         if !self.flush_begin_or_reply().await? {
             return Ok(());
         }
         // Long data lives on one connection until the statement executes.
         self.sticky = true;
-        let id = stmt_id(&pkt).unwrap_or(0);
+        let id = stmt_id(pkt).unwrap_or(0);
         if !self.ensure_prepared(id).await? {
             return Ok(());
         }
-        self.map_stmt_id(&mut pkt);
-        self.forward(&pkt).await
+        self.map_stmt_id(pkt);
+        self.forward(pkt).await
     }
 
-    async fn on_fetch(&mut self, mut pkt: Vec<u8>) -> io::Result<()> {
-        self.map_stmt_id(&mut pkt);
-        self.forward(&pkt).await?;
+    async fn on_fetch(&mut self, pkt: &mut [u8]) -> io::Result<()> {
+        self.map_stmt_id(pkt);
+        self.forward(pkt).await?;
         self.relay_until_eof().await
     }
 
-    async fn on_change_user(&mut self, pkt: Vec<u8>) -> io::Result<()> {
+    async fn on_change_user(&mut self, pkt: &[u8]) -> io::Result<()> {
         if !self.flush_begin_or_reply().await? {
             return Ok(());
         }
@@ -1674,7 +1726,7 @@ impl Session {
         self.cur = 0;
         self.reset_router_state();
         self.set_option = None;
-        self.forward(&pkt).await?;
+        self.forward(pkt).await?;
         loop {
             let p = self.backends[0].conn.read().await?;
             self.client.seq = self.backends[0].conn.seq.wrapping_sub(1);
@@ -1857,14 +1909,56 @@ fn route_value<'a>(
     }
 }
 
-/// Decodes routing values of `COM_STMT_EXECUTE` without copying string data.
-/// Nulls and non-routing types remain None, not integer sentinels.
-fn route_params<'a>(
+const INLINE_ROUTE_PARAMS: usize = 8;
+
+enum RouteParams<'a> {
+    Inline([Option<RouteValue<'a>>; INLINE_ROUTE_PARAMS], usize),
+    Heap(Vec<Option<RouteValue<'a>>>),
+}
+
+impl<'a> RouteParams<'a> {
+    fn new(n: usize) -> Self {
+        if n <= INLINE_ROUTE_PARAMS {
+            Self::Inline([None; INLINE_ROUTE_PARAMS], 0)
+        } else {
+            Self::Heap(Vec::with_capacity(n))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: Option<RouteValue<'a>>) {
+        match self {
+            Self::Inline(arr, len) if *len < INLINE_ROUTE_PARAMS => {
+                arr[*len] = v;
+                *len += 1;
+            }
+            Self::Inline(arr, len) => {
+                let mut vec = Vec::with_capacity(*len + 1);
+                vec.extend_from_slice(&arr[..*len]);
+                vec.push(v);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(v),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Option<RouteValue<'a>>] {
+        match self {
+            Self::Inline(arr, len) => &arr[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// Decodes routing values of `COM_STMT_EXECUTE` without copying string data,
+/// using a stack buffer for up to 8 parameters.
+fn route_params_fast<'a>(
     pkt: &'a [u8],
     bound_at: usize,
     n: usize,
     cached_types: Option<&[u8]>,
-) -> Option<Vec<Option<RouteValue<'a>>>> {
+) -> Option<RouteParams<'a>> {
     let bitmap = pkt.get(10..10 + n.div_ceil(8))?;
     let bound = *pkt.get(bound_at)?;
     let (types, mut pos) = if bound == 1 {
@@ -1875,7 +1969,7 @@ fn route_params<'a>(
     } else {
         (cached_types?.get(..2 * n)?, bound_at + 1)
     };
-    let mut out = Vec::with_capacity(n);
+    let mut out = RouteParams::new(n);
     for i in 0..n {
         if bitmap[i / 8] & (1 << (i % 8)) != 0 {
             out.push(None);
@@ -1957,6 +2051,16 @@ fn route_params<'a>(
 }
 
 #[cfg(test)]
+fn route_params<'a>(
+    pkt: &'a [u8],
+    bound_at: usize,
+    n: usize,
+    cached_types: Option<&[u8]>,
+) -> Option<Vec<Option<RouteValue<'a>>>> {
+    route_params_fast(pkt, bound_at, n, cached_types).map(|p| p.as_slice().to_vec())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2026,6 +2130,26 @@ mod tests {
             Some(vec![None, Some(RouteValue::Bytes(b"ab"))])
         );
         assert_eq!(route_params(&p, at, 2, Some(&types[..2])), None);
+
+        // Exercise inline capacity boundary (n = 8) and heap spillover (n = 9).
+        for n in [8usize, 9usize] {
+            let bmlen = n.div_ceil(8);
+            let mut pkt = vec![0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0];
+            pkt.resize(10 + bmlen, 0);
+            pkt.push(1); // new_params_bound_flag
+            for _ in 0..n {
+                pkt.extend_from_slice(&[0x03, 0x00]); // LONG signed
+            }
+            for i in 0..n {
+                let v = i32::try_from(i).unwrap_or(0) + 100;
+                pkt.extend_from_slice(&v.to_le_bytes());
+            }
+            let got = route_params(&pkt, 10 + bmlen, n, None);
+            let want: Vec<_> = (0..n)
+                .map(|i| Some(RouteValue::Int(i64::try_from(i).unwrap_or(0) + 100)))
+                .collect();
+            assert_eq!(got, Some(want));
+        }
     }
 
     #[test]
