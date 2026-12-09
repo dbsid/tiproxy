@@ -117,6 +117,7 @@ impl RouteVal<'_> {
 struct ColRef {
     name: String,
     offset: usize,
+    unsigned: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +461,7 @@ impl TableRoute {
         if let Some(h) = &self.handle_col
             && let Some(handle) =
                 find_val(&h.name, h.offset, named, positional).and_then(RouteVal::as_i64)
+            && (!h.unsigned || handle >= 0)
         {
             let k = keycodec::encode_bytes(&keycodec::record_key(physical.id, handle));
             if let Some(r) = find_region(&physical.regions, &k)
@@ -846,8 +848,8 @@ impl Router {
             drains.remove(sql_addr);
         }
         let n = drains.values().filter(|d| d.active()).count();
-        drop(drains);
         self.draining.store(n, Ordering::Release);
+        drop(drains);
         if now != was {
             eprintln!(
                 "locality-router: backend {sql_addr} {}",
@@ -964,7 +966,7 @@ impl Router {
     /// exactly once per statement.
     pub fn route_statement(
         &self,
-        default_db: &str,
+        default_db: Option<&str>,
         table: (Option<&str>, &str),
         join_tables: &[(Option<&str>, &str)],
         named: &[(&str, RouteVal<'_>)],
@@ -973,9 +975,9 @@ impl Router {
         let Ok(state) = self.state.read() else {
             return (None, Reason::Default);
         };
-        let primary_db = table.0.unwrap_or(default_db);
-        let primary = state.tables.get(primary_db).and_then(|t| t.get(table.1));
-        let missing_primary = primary.is_none();
+        let primary_db = table.0.or(default_db);
+        let primary = primary_db.and_then(|db| state.tables.get(db).and_then(|t| t.get(table.1)));
+        let missing_primary = primary_db.is_some() && primary.is_none();
         let mut missing_joins: Vec<(String, String)> = Vec::new();
         let mut store = 0u64;
         let mut reason = Reason::Default;
@@ -1000,7 +1002,9 @@ impl Router {
             }
             if store == 0 {
                 for &(jdb, jtbl) in join_tables {
-                    let db = jdb.unwrap_or(default_db);
+                    let Some(db) = jdb.or(default_db) else {
+                        continue;
+                    };
                     if let Some(route) = state.tables.get(db).and_then(|t| t.get(jtbl)) {
                         if let Some(s) = route
                             .select_hash_partition(named)
@@ -1043,8 +1047,8 @@ impl Router {
         if (missing_primary || !missing_joins.is_empty())
             && let Ok(mut w) = self.wanted.write()
         {
-            if missing_primary {
-                w.insert((primary_db.to_owned(), table.1.to_owned()));
+            if missing_primary && let Some(db) = primary_db {
+                w.insert((db.to_owned(), table.1.to_owned()));
             }
             for item in missing_joins {
                 w.insert(item);
@@ -1504,26 +1508,56 @@ struct ParsedTableMeta {
     physical_ids: Vec<i64>,
 }
 
-fn col_offset(col: &Json, fallback: usize) -> usize {
+fn raw_col_offset(col: &Json, fallback: usize) -> usize {
     col.get("offset")
         .and_then(Json::as_u64)
         .and_then(|o| usize::try_from(o).ok())
         .unwrap_or(fallback)
 }
 
-fn find_col_spec(meta: &Json, column: &str) -> Option<KeyPartition> {
-    let cols = meta.get("cols")?.as_array()?;
-    let (idx, col) = cols.iter().enumerate().find(|(_, c)| {
-        c.get("name")
-            .and_then(|n| n.get("L"))
-            .and_then(Json::as_str)
-            == Some(column)
-    })?;
-    let ty = col.get("type")?;
+/// Whether a `/schema/{db}/{table}` column is public (`state == 5`, or absent in
+/// minimal test fixtures) and visible (`hidden != true`), matching `TiDB`'s
+/// `VisibleCols()` used for positional `INSERT INTO t VALUES (...)`.
+fn is_visible_public_col(col: &Json) -> bool {
+    col.get("state")
+        .and_then(Json::as_u64)
+        .is_none_or(|s| s == 5)
+        && col.get("hidden").and_then(Json::as_bool) != Some(true)
+}
+
+/// Returns the 0-based position of `cols[target_idx]` within `TiDB`'s
+/// `VisibleCols()` order (sorted by `offset`, skipping hidden and non-public
+/// columns).
+fn visible_col_offset(cols: &[Json], target_idx: usize) -> Option<usize> {
+    let target = cols.get(target_idx)?;
+    if !is_visible_public_col(target) {
+        return None;
+    }
+    let target_key = (raw_col_offset(target, target_idx), target_idx);
+    let pos = cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| is_visible_public_col(c))
+        .filter(|&(i, c)| (raw_col_offset(c, i), i) < target_key)
+        .count();
+    Some(pos)
+}
+
+fn parse_col_kind(ty: &Json) -> Option<(KeyColKind, usize)> {
+    if ty.get("Array").and_then(Json::as_bool) == Some(true) {
+        return None;
+    }
     let tp = ty.get("Tp")?.as_u64()?;
     let flag = ty.get("Flag").and_then(Json::as_u64).unwrap_or(0);
     let unsigned = flag & 32 != 0;
-    let (kind, max_len) = match tp {
+    let signed_or = |min, max, umax| {
+        if unsigned {
+            KeyColKind::UnsignedInt { max: umax }
+        } else {
+            KeyColKind::SignedInt { min, max }
+        }
+    };
+    match tp {
         // mysql.TypeVarchar == 15 (covers VARCHAR and VARBINARY).
         15 => {
             let charset = ty.get("Charset")?.as_str()?;
@@ -1537,86 +1571,75 @@ fn find_col_spec(meta: &Json, column: &str) -> Option<KeyPartition> {
                 ("binary", "binary") => KeyColKind::Binary,
                 _ => return None,
             };
-            (kind, flen)
+            Some((kind, flen))
         }
-        1 => (
-            if unsigned {
-                KeyColKind::UnsignedInt {
-                    max: u64::from(u8::MAX),
-                }
-            } else {
-                KeyColKind::SignedInt {
-                    min: i64::from(i8::MIN),
-                    max: i64::from(i8::MAX),
-                }
-            },
+        1 => Some((
+            signed_or(i64::from(i8::MIN), i64::from(i8::MAX), u64::from(u8::MAX)),
             0,
-        ),
-        2 => (
-            if unsigned {
-                KeyColKind::UnsignedInt {
-                    max: u64::from(u16::MAX),
-                }
-            } else {
-                KeyColKind::SignedInt {
-                    min: i64::from(i16::MIN),
-                    max: i64::from(i16::MAX),
-                }
-            },
+        )),
+        2 => Some((
+            signed_or(
+                i64::from(i16::MIN),
+                i64::from(i16::MAX),
+                u64::from(u16::MAX),
+            ),
             0,
-        ),
-        9 => (
-            if unsigned {
-                KeyColKind::UnsignedInt { max: 16_777_215 }
-            } else {
-                KeyColKind::SignedInt {
-                    min: -8_388_608,
-                    max: 8_388_607,
-                }
-            },
+        )),
+        9 => Some((signed_or(-8_388_608, 8_388_607, 16_777_215), 0)),
+        3 => Some((
+            signed_or(
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                u64::from(u32::MAX),
+            ),
             0,
-        ),
-        3 => (
-            if unsigned {
-                KeyColKind::UnsignedInt {
-                    max: u64::from(u32::MAX),
-                }
-            } else {
-                KeyColKind::SignedInt {
-                    min: i64::from(i32::MIN),
-                    max: i64::from(i32::MAX),
-                }
-            },
-            0,
-        ),
-        8 => (
-            if unsigned {
-                KeyColKind::UnsignedInt { max: u64::MAX }
-            } else {
-                KeyColKind::SignedInt {
-                    min: i64::MIN,
-                    max: i64::MAX,
-                }
-            },
-            0,
-        ),
-        _ => return None,
-    };
+        )),
+        8 => Some((signed_or(i64::MIN, i64::MAX, u64::MAX), 0)),
+        _ => None,
+    }
+}
+
+fn find_col_spec(meta: &Json, column: &str) -> Option<KeyPartition> {
+    let cols = meta.get("cols")?.as_array()?;
+    let (idx, col) = cols.iter().enumerate().find(|(_, c)| {
+        is_visible_public_col(c)
+            && c.get("name")
+                .and_then(|n| n.get("L"))
+                .and_then(Json::as_str)
+                == Some(column)
+    })?;
+    if col.get("changing_type").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let (kind, max_len) = parse_col_kind(col.get("type")?)?;
     Some(KeyPartition {
         column: column.to_owned(),
-        col_offset: col_offset(col, idx),
+        col_offset: visible_col_offset(cols, idx)?,
         kind,
         max_len,
     })
 }
 
 fn partition_ddl_in_flight(p: &Json) -> bool {
-    ["adding_definitions", "dropping_definitions"]
-        .iter()
-        .any(|name| {
-            p.get(*name)
-                .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
-        })
+    if p.get("ddl_state")
+        .and_then(Json::as_u64)
+        .is_some_and(|v| v != 0)
+        || p.get("ddl_action")
+            .and_then(Json::as_u64)
+            .is_some_and(|v| v != 0)
+    {
+        return true;
+    }
+    [
+        "adding_definitions",
+        "dropping_definitions",
+        "new_partition_ids",
+    ]
+    .iter()
+    .any(|name| {
+        p.get(*name)
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+    })
 }
 
 fn key_partition(meta: &Json, p: &Json, num_defs: usize) -> Option<KeyPartition> {
@@ -1756,12 +1779,54 @@ fn common_handle_prefix(meta: &Json) -> Option<KeyPartition> {
                 .is_none_or(|s| s == 5)
     })?;
     let first = pk.get("idx_cols")?.as_array()?.first()?;
-    if first.get("length").and_then(Json::as_i64) != Some(-1) {
+    if first.get("length").and_then(Json::as_i64) != Some(-1)
+        || first.get("using_changing_type").and_then(Json::as_bool) == Some(true)
+    {
         return None;
     }
     let col_name = first.get("name")?.get("L")?.as_str()?;
     let spec = find_col_spec(meta, col_name)?;
     spec.kind.is_bytes().then_some(spec)
+}
+
+fn hash_partition_col(meta: &Json, p: &Json, num_defs: usize) -> Option<ColRef> {
+    // model.PartitionTypeHash == 2; the expression is a bare public column.
+    let num_ok = p
+        .get("num")
+        .and_then(Json::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .is_none_or(|n| n == num_defs);
+    if p.get("type").and_then(Json::as_u64) != Some(2)
+        || partition_ddl_in_flight(p)
+        || !num_ok
+        || p.get("definitions").and_then(Json::as_array).map(Vec::len) != Some(num_defs)
+    {
+        return None;
+    }
+    let name = p
+        .get("expr")
+        .and_then(Json::as_str)
+        .map(|e| e.trim_matches('`').to_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))?;
+    let cols = meta.get("cols")?.as_array()?;
+    let (idx, c) = cols.iter().enumerate().find(|(_, c)| {
+        is_visible_public_col(c)
+            && c.get("name")
+                .and_then(|n| n.get("L"))
+                .and_then(Json::as_str)
+                == Some(name.as_str())
+    })?;
+    let offset = visible_col_offset(cols, idx)?;
+    let unsigned = c
+        .get("type")
+        .and_then(|t| t.get("Flag"))
+        .and_then(Json::as_u64)
+        .is_some_and(|f| f & 32 != 0);
+    Some(ColRef {
+        name,
+        offset,
+        unsigned,
+    })
 }
 
 fn parse_table_meta(meta: &Json) -> io::Result<ParsedTableMeta> {
@@ -1774,6 +1839,9 @@ fn parse_table_meta(meta: &Json) -> io::Result<ParsedTableMeta> {
         && let Some(cols) = meta.get("cols").and_then(Json::as_array)
     {
         for (idx, c) in cols.iter().enumerate() {
+            if !is_visible_public_col(c) {
+                continue;
+            }
             let flag = c
                 .get("type")
                 .and_then(|t| t.get("Flag"))
@@ -1784,11 +1852,14 @@ fn parse_table_meta(meta: &Json) -> io::Result<ParsedTableMeta> {
                     .get("name")
                     .and_then(|n| n.get("L"))
                     .and_then(Json::as_str)
+                && let Some(offset) = visible_col_offset(cols, idx)
             {
                 handle = Some(ColRef {
                     name: name.to_owned(),
-                    offset: col_offset(c, idx),
+                    offset,
+                    unsigned: flag & 32 != 0,
                 });
+                break;
             }
         }
     }
@@ -1796,7 +1867,10 @@ fn parse_table_meta(meta: &Json) -> io::Result<ParsedTableMeta> {
     let mut hash_col = None;
     let mut kp = None;
     let mut rcp = None;
-    if let Some(p) = meta.get("partition").filter(|p| !p.is_null()) {
+    if let Some(p) = meta
+        .get("partition")
+        .filter(|p| !p.is_null() && p.get("enable").and_then(Json::as_bool) != Some(false))
+    {
         let defs: Vec<i64> = p
             .get("definitions")
             .and_then(Json::as_array)
@@ -1811,29 +1885,7 @@ fn parse_table_meta(meta: &Json) -> io::Result<ParsedTableMeta> {
         }
         kp = key_partition(meta, p, ids.len());
         rcp = range_columns_partition(meta, p, ids.len());
-        // model.PartitionTypeHash == 2; the expression is a bare column.
-        if p.get("type").and_then(Json::as_u64) == Some(2)
-            && let Some(name) = p
-                .get("expr")
-                .and_then(Json::as_str)
-                .map(|e| e.trim_matches('`').to_lowercase())
-                .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        {
-            let offset = meta
-                .get("cols")
-                .and_then(Json::as_array)
-                .and_then(|cols| {
-                    cols.iter().enumerate().find_map(|(idx, c)| {
-                        (c.get("name")
-                            .and_then(|n| n.get("L"))
-                            .and_then(Json::as_str)
-                            == Some(name.as_str()))
-                        .then(|| col_offset(c, idx))
-                    })
-                })
-                .unwrap_or(usize::MAX);
-            hash_col = Some(ColRef { name, offset });
-        }
+        hash_col = hash_partition_col(meta, p, ids.len());
     }
     let ch_prefix = common_handle_prefix(meta);
     Ok(ParsedTableMeta {
@@ -1850,16 +1902,24 @@ fn parse_regions(v: &Json) -> Vec<Region> {
     let mut out = Vec::new();
     if let Some(regions) = v.get("regions").and_then(Json::as_array) {
         for r in regions {
-            let start = r
-                .get("start_key")
-                .and_then(Json::as_str)
-                .and_then(keycodec::from_hex)
-                .unwrap_or_default();
-            let end = r
-                .get("end_key")
-                .and_then(Json::as_str)
-                .and_then(keycodec::from_hex)
-                .unwrap_or_default();
+            let start = match r.get("start_key").and_then(Json::as_str) {
+                None | Some("") => Vec::new(),
+                Some(s) => {
+                    let Some(bytes) = keycodec::from_hex(s) else {
+                        continue;
+                    };
+                    bytes
+                }
+            };
+            let end = match r.get("end_key").and_then(Json::as_str) {
+                None | Some("") => Vec::new(),
+                Some(s) => {
+                    let Some(bytes) = keycodec::from_hex(s) else {
+                        continue;
+                    };
+                    bytes
+                }
+            };
             let leader = r
                 .get("leader")
                 .and_then(|l| l.get("store_id"))
@@ -2062,7 +2122,7 @@ mod tests {
             let expected_addr = format!("s{expected_store}:4000");
             assert_eq!(
                 r.route_statement(
-                    "gasha",
+                    Some("gasha"),
                     (None, "user_gasha_entry"),
                     &[],
                     &[
@@ -2076,7 +2136,7 @@ mod tests {
             // Positional INSERT INTO user_gasha_entry VALUES (?, 1001, ...).
             assert_eq!(
                 r.route_statement(
-                    "gasha",
+                    Some("gasha"),
                     (None, "user_gasha_entry"),
                     &[],
                     &[],
@@ -2090,7 +2150,7 @@ mod tests {
         let before = r.counters.route_default.load(Ordering::Relaxed);
         assert_eq!(
             r.route_statement(
-                "gasha",
+                Some("gasha"),
                 (None, "user_gasha_entry"),
                 &[],
                 &[
@@ -2140,7 +2200,13 @@ mod tests {
                 (crc32fast::hash(v.to_string().as_bytes()) as usize % 4) + 1
             );
             assert_eq!(
-                r.route_statement("db", (None, "t"), &[], &[("k", RouteVal::Int(v))], &[]),
+                r.route_statement(
+                    Some("db"),
+                    (None, "t"),
+                    &[],
+                    &[("k", RouteVal::Int(v))],
+                    &[]
+                ),
                 (Some(expected), Reason::Partition)
             );
         }
@@ -2159,7 +2225,7 @@ mod tests {
         );
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "t"),
                 &[],
                 &[("k", RouteVal::Uint(u64::MAX))],
@@ -2168,7 +2234,13 @@ mod tests {
             (Some(expected), Reason::Partition)
         );
         assert_eq!(
-            r.route_statement("db", (None, "t"), &[], &[("k", RouteVal::Int(-1))], &[]),
+            r.route_statement(
+                Some("db"),
+                (None, "t"),
+                &[],
+                &[("k", RouteVal::Int(-1))],
+                &[]
+            ),
             (None, Reason::Default)
         );
 
@@ -2183,7 +2255,13 @@ mod tests {
         let raw = &[0xffu8, 0x00, b' '];
         let expected = format!("s{}:4000", (crc32fast::hash(raw) as usize % 4) + 1);
         assert_eq!(
-            r.route_statement("db", (None, "t"), &[], &[("k", RouteVal::Bytes(raw))], &[]),
+            r.route_statement(
+                Some("db"),
+                (None, "t"),
+                &[],
+                &[("k", RouteVal::Bytes(raw))],
+                &[]
+            ),
             (Some(expected), Reason::Partition)
         );
 
@@ -2198,12 +2276,18 @@ mod tests {
         let utf8 = "ユーザ".as_bytes();
         let expected = format!("s{}:4000", (crc32fast::hash(utf8) as usize % 4) + 1);
         assert_eq!(
-            r.route_statement("db", (None, "t"), &[], &[("k", RouteVal::Bytes(utf8))], &[]),
+            r.route_statement(
+                Some("db"),
+                (None, "t"),
+                &[],
+                &[("k", RouteVal::Bytes(utf8))],
+                &[]
+            ),
             (Some(expected), Reason::Partition)
         );
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "t"),
                 &[],
                 &[("k", RouteVal::Bytes(b"abc "))],
@@ -2240,7 +2324,7 @@ mod tests {
         )?;
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "r_tbl"),
                 &[],
                 &[("user_id", RouteVal::Bytes(b"u-12"))],
@@ -2250,7 +2334,7 @@ mod tests {
         );
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "r_tbl"),
                 &[],
                 &[("user_id", RouteVal::Bytes(b"u-33"))],
@@ -2260,7 +2344,7 @@ mod tests {
         );
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "r_tbl"),
                 &[],
                 &[("user_id", RouteVal::Bytes(b"u-99"))],
@@ -2349,7 +2433,7 @@ mod tests {
             );
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "ch_tbl"),
                 &[],
                 &[("user_id", RouteVal::Bytes(b"u-123456789"))],
@@ -2359,7 +2443,7 @@ mod tests {
         );
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "ch_tbl"),
                 &[],
                 &[("user_id", RouteVal::Bytes(b"u-436829758"))],
@@ -2369,7 +2453,7 @@ mod tests {
         );
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "ch_tbl"),
                 &[],
                 &[("user_id", RouteVal::Bytes(b"u-839846963"))],
@@ -2380,11 +2464,103 @@ mod tests {
         // Straddling prefix 'u-33' conservatively falls back to Default.
         assert_eq!(
             r.route_statement(
-                "db",
+                Some("db"),
                 (None, "ch_tbl"),
                 &[],
                 &[("user_id", RouteVal::Bytes(b"u-33"))],
                 &[]
+            ),
+            (None, Reason::Default)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_ddl_hidden_cols_and_cross_db_joins() -> io::Result<()> {
+        // 1. Preceding hidden expression-index column and non-public column must
+        //    not shift VisibleCols() positional offset or overwrite handle_col.
+        let meta = serde_json::json!({
+            "id": 800,
+            "pk_is_handle": true,
+            "cols": [
+                {"name":{"L":"a"},"offset":0,"state":5,"hidden":false,"type":{"Tp":8,"Flag":3}},
+                {"name":{"L":"_v$_idx_0"},"offset":1,"state":5,"hidden":true,"type":{"Tp":8,"Flag":1}},
+                {"name":{"L":"_col$_a_0"},"offset":2,"state":3,"hidden":false,"type":{"Tp":8,"Flag":3}},
+                {"name":{"L":"user_id"},"offset":3,"state":5,"hidden":false,"type":{"Tp":15,"Charset":"utf8mb4","Collate":"utf8mb4_0900_bin","Flen":64}}
+            ],
+            "partition": {
+                "enable": true,
+                "type": 4,
+                "num": 2,
+                "columns": [{"L":"user_id"}],
+                "definitions": [{"id":801},{"id":802}]
+            }
+        });
+        let parsed = parse_table_meta(&meta)?;
+        assert_eq!(
+            parsed.handle_col.as_ref().map(|h| h.name.as_str()),
+            Some("a")
+        );
+        assert_eq!(parsed.handle_col.as_ref().map(|h| h.offset), Some(0));
+        // Visible columns are ["a" (0), "user_id" (1)].
+        assert_eq!(parsed.key_partition.as_ref().map(|k| k.col_offset), Some(1));
+
+        // 2. partition.enable == false falls back to table ID and disables partition routing.
+        let mut disabled = meta.clone();
+        disabled["partition"]["enable"] = false.into();
+        let dp = parse_table_meta(&disabled)?;
+        assert_eq!(dp.physical_ids, vec![800]);
+        assert!(dp.key_partition.is_none());
+
+        // 3. ddl_state / ddl_action / new_partition_ids block partition routing for KEY & HASH.
+        for field in ["ddl_state", "ddl_action"] {
+            let mut in_ddl = meta.clone();
+            in_ddl["partition"][field] = 1.into();
+            assert!(parse_table_meta(&in_ddl)?.key_partition.is_none());
+        }
+        let mut trunc = meta.clone();
+        trunc["partition"]["new_partition_ids"] = serde_json::json!([901]);
+        assert!(parse_table_meta(&trunc)?.key_partition.is_none());
+
+        let hash_ddl = serde_json::json!({
+            "id": 810,
+            "cols": [{"name":{"L":"w_id"},"offset":0,"state":5,"type":{"Tp":8,"Flag":1}}],
+            "partition": {"enable":true,"type":2,"num":2,"expr":"`w_id`","ddl_state":2,"definitions":[{"id":811},{"id":812}]}
+        });
+        assert!(parse_table_meta(&hash_ddl)?.hash_partition_col.is_none());
+
+        // 4. Cross-DB comma join resolves unqualified join table against session default_db.
+        let r = Router::new(vec![], vec![]);
+        let hash_meta = serde_json::json!({
+            "id": 820,
+            "cols": [{"name":{"L":"w_id"},"offset":0,"state":5,"type":{"Tp":8,"Flag":1}}],
+            "partition": {"enable":true,"type":2,"num":2,"expr":"`w_id`","definitions":[{"id":821},{"id":822}]}
+        });
+        r.seed_table_for_test(
+            &[("s1:4000", 1), ("s2:4000", 2)],
+            "app_db",
+            "t2",
+            &hash_meta,
+            &[1, 2],
+        )?;
+        assert_eq!(
+            r.route_statement(
+                Some("app_db"),
+                (Some("other_db"), "t1"),
+                &[(None, "t2")],
+                &[("w_id", RouteVal::Int(1))],
+                &[],
+            ),
+            (Some("s2:4000".into()), Reason::Partition)
+        );
+        // With no session default_db, unqualified join table does NOT inherit other_db.
+        assert_eq!(
+            r.route_statement(
+                None,
+                (Some("other_db"), "t1"),
+                &[(None, "t2")],
+                &[("w_id", RouteVal::Int(1))],
+                &[],
             ),
             (None, Reason::Default)
         );
@@ -2415,6 +2591,7 @@ mod tests {
                     hash_partition_col: Some(ColRef {
                         name: "d_w_id".into(),
                         offset: 1,
+                        unsigned: false,
                     }),
                     key_partition: None,
                     range_columns_partition: None,
@@ -2452,7 +2629,7 @@ mod tests {
         // INSERT via route_statement also routes on HASH partition column.
         assert_eq!(
             r.route_statement(
-                "tpcc",
+                Some("tpcc"),
                 (None, "district"),
                 &[],
                 &[("d_w_id", RouteVal::Int(3))],
@@ -2488,6 +2665,7 @@ mod tests {
                     handle_col: Some(ColRef {
                         name: "id".into(),
                         offset: 0,
+                        unsigned: false,
                     }),
                     hash_partition_col: None,
                     key_partition: None,

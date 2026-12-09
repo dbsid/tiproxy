@@ -287,6 +287,12 @@ impl PacketConn {
         Ok(!self.reader.fill_buf().await?.is_empty())
     }
 
+    /// Returns whether unread bytes are already buffered in the reader.
+    #[must_use]
+    pub fn has_buffered_data(&self) -> bool {
+        !self.reader.buffer().is_empty()
+    }
+
     /// Returns the payload of the next complete single-frame packet already
     /// sitting in the read buffer without performing any I/O.
     #[must_use]

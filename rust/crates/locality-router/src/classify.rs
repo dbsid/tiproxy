@@ -34,8 +34,10 @@ pub enum Kind {
 /// Where the value of a point equality comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
-    /// An integer literal in the SQL text.
+    /// A signed 64-bit integer literal in the SQL text.
     Literal(i64),
+    /// An unsigned 64-bit integer literal exceeding `i64::MAX`.
+    Uint(u64),
     /// An unescaped single-quoted UTF-8 string literal.
     Bytes(Vec<u8>),
     /// The n-th `?` placeholder (0-based).
@@ -115,7 +117,7 @@ impl Kill {
 enum Tok {
     Word(String),   // bare identifier or keyword, lower-cased
     Quoted(String), // `quoted` identifier
-    Int(i64),
+    Uint(u64),
     Str,
     StrBytes(Vec<u8>),
     Param,
@@ -187,8 +189,8 @@ fn tokenize(sql: &[u8], limit: usize) -> Vec<Tok> {
                 i += 1;
             }
             let text = std::str::from_utf8(&sql[start..i]).unwrap_or("");
-            match text.parse::<i64>() {
-                Ok(v) => out.push(Tok::Int(v)),
+            match text.parse::<u64>() {
+                Ok(v) => out.push(Tok::Uint(v)),
                 Err(_) => out.push(Tok::Str),
             }
         } else if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 || c == b'$' {
@@ -316,6 +318,18 @@ fn is_clause_word(w: &str) -> bool {
     )
 }
 
+fn uint_to_value(u: u64, negate: bool) -> Option<Value> {
+    if negate {
+        if u == 1u64 << 63 {
+            Some(Value::Literal(i64::MIN))
+        } else {
+            i64::try_from(u).ok()?.checked_neg().map(Value::Literal)
+        }
+    } else {
+        Some(i64::try_from(u).map_or(Value::Uint(u), Value::Literal))
+    }
+}
+
 /// Every `col = value` after `WHERE`, in order, counting placeholders, stopping
 /// at `;` (end of statement in a multi-statement query).
 fn where_points(toks: &[Tok], from: usize) -> Vec<Point> {
@@ -334,15 +348,17 @@ fn where_points(toks: &[Tok], from: usize) -> Vec<Point> {
                 (ident(toks.get(i)), &toks[i + 1], &toks[i + 2])
         {
             let value = match v {
-                Tok::Int(n) => Some(Value::Literal(*n)),
-                Tok::Punct(b'-') => match toks.get(i + 3) {
-                    Some(Tok::Int(n)) => n.checked_neg().map(Value::Literal),
+                Tok::Uint(n) if where_equality_end(toks.get(i + 3)) => uint_to_value(*n, false),
+                Tok::Punct(b'-') if where_equality_end(toks.get(i + 4)) => match toks.get(i + 3) {
+                    Some(Tok::Uint(n)) => uint_to_value(*n, true),
                     _ => None,
                 },
-                Tok::StrBytes(s) if string_equality_end(toks.get(i + 3)) => {
+                Tok::StrBytes(s) if where_equality_end(toks.get(i + 3)) => {
                     Some(Value::Bytes(s.clone()))
                 }
-                Tok::Param => Some(Value::Param(params_before)),
+                Tok::Param if where_equality_end(toks.get(i + 3)) => {
+                    Some(Value::Param(params_before))
+                }
                 _ => None,
             };
             if let Some(value) = value {
@@ -360,9 +376,12 @@ fn where_points(toks: &[Tok], from: usize) -> Vec<Point> {
     out
 }
 
-fn string_equality_end(tok: Option<&Tok>) -> bool {
-    matches!(tok, None | Some(Tok::Punct(b')' | b';' | b',')))
-        || matches!(word(tok), Some("and" | "order" | "limit" | "for" | "on"))
+fn where_equality_end(tok: Option<&Tok>) -> bool {
+    matches!(tok, None | Some(Tok::Punct(b')' | b';')))
+        || matches!(
+            word(tok),
+            Some("and" | "order" | "group" | "having" | "limit" | "for" | "lock" | "union")
+        )
 }
 
 /// Skips an optional `PARTITION (...)` clause after the table name.
@@ -438,16 +457,13 @@ fn parse_values_row(toks: &[Tok], values_kw: usize) -> Vec<(usize, Value)> {
                 }
                 params += 1;
             }
-            Tok::Int(n) => {
+            Tok::Uint(n) => {
                 if value.is_none() && simple {
-                    if negate {
-                        negate = false;
-                        match n.checked_neg() {
-                            Some(v) => value = Some(Value::Literal(v)),
-                            None => simple = false,
-                        }
-                    } else {
-                        value = Some(Value::Literal(*n));
+                    let was_neg = negate;
+                    negate = false;
+                    match uint_to_value(*n, was_neg) {
+                        Some(v) => value = Some(v),
+                        None => simple = false,
                     }
                 } else {
                     simple = false;
@@ -467,6 +483,69 @@ fn parse_values_row(toks: &[Tok], values_kw: usize) -> Vec<(usize, Value)> {
     out
 }
 
+/// Parses comma-separated top-level `[table.]col = simple_val` assignments in
+/// `INSERT INTO t SET ... [ON DUPLICATE KEY UPDATE ...]`, rejecting compound
+/// expressions, chained `=`, and `CASE WHEN` clauses.
+fn parse_set_assignments(toks: &[Tok], set_kw: usize) -> Vec<Point> {
+    let mut out = Vec::new();
+    let mut params = toks[..set_kw].iter().filter(|t| **t == Tok::Param).count();
+    let mut j = set_kw + 1;
+    while j < toks.len() && toks[j] != Tok::Punct(b';') && word(toks.get(j)) != Some("on") {
+        let start = j;
+        let mut depth = 0usize;
+        while j < toks.len() && toks[j] != Tok::Punct(b';') {
+            if depth == 0 && (toks[j] == Tok::Punct(b',') || word(toks.get(j)) == Some("on")) {
+                break;
+            }
+            match toks[j] {
+                Tok::Punct(b'(') => depth += 1,
+                Tok::Punct(b')') => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            j += 1;
+        }
+        let item = &toks[start..j];
+        let item_params = item.iter().filter(|t| **t == Tok::Param).count();
+        // Match `[table.]col = <simple value>` with nothing trailing.
+        let mut k = 0usize;
+        let col = if ident(item.first()).is_some()
+            && item.get(1) == Some(&Tok::Punct(b'.'))
+            && let Some(c) = ident(item.get(2))
+        {
+            k = 3;
+            Some(c)
+        } else if let Some(c) = ident(item.first()) {
+            k = 1;
+            Some(c)
+        } else {
+            None
+        };
+        if let Some(col) = col
+            && item.get(k) == Some(&Tok::Punct(b'='))
+        {
+            let rhs = &item[k + 1..];
+            let val = match rhs {
+                [Tok::Uint(n)] => uint_to_value(*n, false),
+                [Tok::Punct(b'-'), Tok::Uint(n)] => uint_to_value(*n, true),
+                [Tok::StrBytes(s)] => Some(Value::Bytes(s.clone())),
+                [Tok::Param] => Some(Value::Param(params)),
+                _ => None,
+            };
+            if let Some(value) = val {
+                out.push(Point {
+                    column: col.to_owned(),
+                    value,
+                });
+            }
+        }
+        params += item_params;
+        if toks.get(j) == Some(&Tok::Punct(b',')) {
+            j += 1;
+        }
+    }
+    out
+}
+
 /// Parses `INSERT`/`REPLACE` column-value pairs for the first row (or `SET`
 /// clause), handling optional `PARTITION (...)` and `ON DUPLICATE KEY UPDATE`.
 /// Returns `(named_points, positional_points)`.
@@ -474,47 +553,7 @@ fn insert_points(toks: &[Tok], after_table: usize) -> (Vec<Point>, Vec<(usize, V
     let i = skip_partition_clause(toks, after_table);
     // Form 1: INSERT INTO t SET c1 = v1, c2 = v2 [ON DUPLICATE KEY UPDATE ...]
     if word(toks.get(i)) == Some("set") {
-        let mut out = Vec::new();
-        let mut params = toks[..i].iter().filter(|t| **t == Tok::Param).count();
-        let mut j = i + 1;
-        let mut depth = 0usize;
-        while j < toks.len() && toks[j] != Tok::Punct(b';') {
-            if depth == 0 && word(toks.get(j)) == Some("on") {
-                break;
-            }
-            if depth == 0
-                && j + 2 < toks.len()
-                && let (Some(col), Tok::Punct(b'='), v) =
-                    (ident(toks.get(j)), &toks[j + 1], &toks[j + 2])
-            {
-                let value = match v {
-                    Tok::Int(n) => Some(Value::Literal(*n)),
-                    Tok::Punct(b'-') => match toks.get(j + 3) {
-                        Some(Tok::Int(n)) => n.checked_neg().map(Value::Literal),
-                        _ => None,
-                    },
-                    Tok::StrBytes(s) if string_equality_end(toks.get(j + 3)) => {
-                        Some(Value::Bytes(s.clone()))
-                    }
-                    Tok::Param => Some(Value::Param(params)),
-                    _ => None,
-                };
-                if let Some(value) = value {
-                    out.push(Point {
-                        column: col.to_owned(),
-                        value,
-                    });
-                }
-            }
-            match toks[j] {
-                Tok::Punct(b'(') => depth += 1,
-                Tok::Punct(b')') => depth = depth.saturating_sub(1),
-                Tok::Param => params += 1,
-                _ => {}
-            }
-            j += 1;
-        }
-        return (out, Vec::new());
+        return (parse_set_assignments(toks, i), Vec::new());
     }
     // Form 2: INSERT INTO t VALUES|VALUE (...) [ON DUPLICATE KEY UPDATE ...] (no column list)
     if matches!(word(toks.get(i)), Some("values" | "value")) {
@@ -643,9 +682,14 @@ pub fn classify(sql: &[u8]) -> Classified {
         .position(|t| *t == Tok::Punct(b';'))
         .unwrap_or(stmt_toks.len());
     let first_stmt = &stmt_toks[..first_end];
-    let prev_dependent = first_stmt
-        .iter()
-        .any(|t| matches!(t, Tok::Word(w) if matches!(w.as_str(), "found_rows" | "row_count")))
+    // `FOUND_ROWS()` is NOT overwritten by DML statements (INSERT/UPDATE/DELETE)
+    // in TiDB, so check it across the entire multi-statement batch; `ROW_COUNT()`
+    // and warnings/errors are reset on every statement so only `first_stmt`
+    // depends on the prior command.
+    let prev_dependent = mentions(&["found_rows"])
+        || first_stmt
+            .iter()
+            .any(|t| matches!(t, Tok::Word(w) if w == "row_count"))
         || first_stmt.iter().any(|t| {
             matches!(t, Tok::Var(v) if v.ends_with("warning_count") || v.ends_with("error_count"))
         })
@@ -695,16 +739,18 @@ pub fn classify(sql: &[u8]) -> Classified {
             if query || word(stmt_toks.get(i)) == Some("connection") {
                 i += 1;
             }
-            if let (Some(Tok::Int(id)), true) = (stmt_toks.get(i), stmt_toks.len() == i + 1) {
+            if let (Some(Tok::Uint(id)), true) = (stmt_toks.get(i), stmt_toks.len() == i + 1) {
                 c.kind = Kind::Kill;
-                c.kill = u64::try_from(*id).ok().map(|id| Kill { query, tidb, id });
+                c.kill = Some(Kill {
+                    query,
+                    tidb,
+                    id: *id,
+                });
             }
             return c;
         }
         "commit" if !multi => c.kind = Kind::Commit,
-        "rollback"
-            if !multi && !mentions(&["savepoint"]) && word(stmt_toks.get(1)) != Some("to") =>
-        {
+        "rollback" if !multi && !mentions(&["savepoint", "to"]) => {
             c.kind = Kind::Rollback;
         }
         "use" if !multi => {
@@ -714,7 +760,7 @@ pub fn classify(sql: &[u8]) -> Classified {
         }
         "select" | "with" | "(" => {
             c.kind = Kind::Select;
-            if !multi && mentions(&["into"]) {
+            if first_stmt.iter().any(|t| word(Some(t)) == Some("into")) {
                 return c;
             }
             if let Some(pos) = stmt_toks
@@ -1104,5 +1150,57 @@ mod tests {
         // Multi-statement whose first statement after BEGIN reads ROW_COUNT() stays prev_dependent.
         let rc_tx = b"BEGIN; SELECT ROW_COUNT(); COMMIT;";
         assert!(classify(rc_tx).prev_dependent);
+    }
+
+    #[test]
+    fn found_rows_and_compound_expr_edge_cases() {
+        // FOUND_ROWS() is not overwritten by DML in TiDB, so a multi-statement
+        // batch mentioning FOUND_ROWS() anywhere must stay prev_dependent.
+        let fr_tx = b"BEGIN; INSERT INTO t2 (id) VALUES (2); SELECT FOUND_ROWS(); COMMIT;";
+        assert!(classify(fr_tx).prev_dependent);
+
+        // Compound expressions, chained `=`, and CASE WHEN in SET/WHERE are declined.
+        let set_tricky = b"INSERT INTO t SET a = CASE WHEN id = 999 THEN 1 ELSE 0 END, flag = user_id = 'wrong', x = 100 + 5, user_id = 'right', id = -9223372036854775808, u = 18446744073709551615";
+        let c = classify(set_tricky);
+        assert_eq!(
+            c.points,
+            vec![
+                Point {
+                    column: "user_id".into(),
+                    value: Value::Bytes(b"right".to_vec()),
+                },
+                Point {
+                    column: "id".into(),
+                    value: Value::Literal(i64::MIN),
+                },
+                Point {
+                    column: "u".into(),
+                    value: Value::Uint(u64::MAX),
+                },
+            ]
+        );
+        assert!(
+            classify(b"SELECT * FROM t WHERE id = -1 + 2")
+                .points
+                .is_empty()
+        );
+        assert!(
+            classify(b"SELECT * FROM t WHERE id = ? + 1")
+                .points
+                .is_empty()
+        );
+        assert!(
+            classify(b"SELECT * FROM t WHERE IF(user_id = 'x', 1, 0) = 0")
+                .points
+                .is_empty()
+        );
+        assert_eq!(
+            classify(b"SELECT * FROM t WHERE id = -9223372036854775808").points,
+            vec![Point {
+                column: "id".into(),
+                value: Value::Literal(i64::MIN),
+            }]
+        );
+        assert_eq!(classify(b"ROLLBACK WORK TO sp").kind, Kind::Other);
     }
 }

@@ -579,13 +579,14 @@ impl Session {
         let Some((tdb, table)) = &c.table else {
             return (None, Reason::Default);
         };
-        let Some(default_db) = tdb.as_deref().or(self.db.as_deref()) else {
+        if tdb.is_none() && self.db.is_none() && c.join_tables.iter().all(|(d, _)| d.is_none()) {
             return (None, Reason::Default);
-        };
+        }
+        let utf8_client = is_utf8_collation(self.hs.collation);
         let mut named =
             InlineBuf::<_, INLINE_ROUTE_PARAMS>::new(("", RouteVal::Int(0)), c.points.len());
         for p in &c.points {
-            if let Some(v) = route_value(&p.value, exec) {
+            if let Some(v) = route_value(&p.value, exec, utf8_client) {
                 named.push((p.column.as_str(), v));
             }
         }
@@ -594,7 +595,7 @@ impl Session {
             c.positional_points.len(),
         );
         for (idx, v) in &c.positional_points {
-            if let Some(rv) = route_value(v, exec) {
+            if let Some(rv) = route_value(v, exec, utf8_client) {
                 positional.push((*idx, rv));
             }
         }
@@ -603,7 +604,7 @@ impl Session {
             joins.push((jdb.as_deref(), jt.as_str()));
         }
         self.router.route_statement(
-            default_db,
+            self.db.as_deref(),
             (tdb.as_deref(), table.as_str()),
             joins.as_slice(),
             named.as_slice(),
@@ -1543,7 +1544,9 @@ impl Session {
         };
         let cur = &mut self.backends[self.cur];
         if pkt.get(at) == Some(&1) {
-            if !cur.typed.contains(&id) {
+            // Only mark typed when the full type block is present; truncated
+            // packets are rejected by TiDB before storing parameter types.
+            if pkt.get(at + 1..at + 1 + 2 * n).is_some() && !cur.typed.contains(&id) {
                 cur.typed.insert(id);
             }
         } else if pkt.get(at) == Some(&0)
@@ -1564,8 +1567,14 @@ impl Session {
             && self.pending_begin.is_none()
             && self.prelude.is_empty()
             && self.verify_from.is_none()
-            && !matches!(entry.map(|c| c.kind), Some(Kind::Commit | Kind::Rollback))
-            && self.client.peek_buffered_packet().is_some()
+            && matches!(
+                entry.map(|c| c.kind),
+                Some(Kind::Select | Kind::Insert | Kind::Update | Kind::Delete)
+            )
+            && self
+                .client
+                .peek_buffered_packet()
+                .is_some_and(|p| matches!(p.first(), Some(&cmd::STMT_EXECUTE | &cmd::QUERY)))
     }
 
     async fn on_execute(&mut self, pkt: &mut Vec<u8>) -> io::Result<()> {
@@ -1580,6 +1589,7 @@ impl Session {
             self.sticky = true;
         }
         let mut layout = None; // (bound_flag_at, num_params)
+        let mut types_changed = false;
         if let Some(st) = self.stmts.get_mut(&id)
             && st.num_params > 0
         {
@@ -1589,8 +1599,16 @@ impl Session {
                 && st.types.as_deref() != Some(t)
             {
                 st.types = Some(t.to_vec());
+                types_changed = true;
             }
             layout = Some((at, st.num_params));
+        }
+        if types_changed {
+            // Other warm backends still hold the previous parameter types; clear
+            // them so a subsequent `bound == 0` execute re-injects the new types.
+            for b in &mut self.backends {
+                b.typed.remove(&id);
+            }
         }
         let entry = self.stmts.get(&id).map(|st| Arc::clone(&st.entry));
         let held = self.pending_begin.is_some();
@@ -1622,8 +1640,10 @@ impl Session {
             }
             let addr = {
                 let types = self.stmts.get(&id).and_then(|st| st.types.as_deref());
-                let values =
-                    layout.and_then(|(at, n)| route_params_fast(pkt, at, n, types, c.max_param));
+                let utf8_client = is_utf8_collation(self.hs.collation);
+                let values = layout.and_then(|(at, n)| {
+                    route_params_fast(pkt, at, n, types, c.max_param, utf8_client)
+                });
                 let (addr, _) = self.route(c, values.as_ref().map(InlineBuf::as_slice));
                 addr
             };
@@ -1678,15 +1698,20 @@ impl Session {
                 let Some(st) = self.stmts.get(&next_id) else {
                     return Ok(None);
                 };
-                if st.entry.kind == Kind::Begin {
-                    return Ok(None);
-                }
+                // Only batch pure DML (continuing) or explicit COMMIT/ROLLBACK (stopping);
+                // never batch prepared DDL/SET/BEGIN/USE/KILL/Other that could implicitly
+                // commit or alter transaction boundaries.
+                let stop = match st.entry.kind {
+                    Kind::Select | Kind::Insert | Kind::Update | Kind::Delete => false,
+                    Kind::Commit | Kind::Rollback => true,
+                    _ => return Ok(None),
+                };
                 let num_params = st.num_params;
                 let next_entry = Arc::clone(&st.entry);
                 let at = 10 + num_params.div_ceil(8);
                 if num_params > 0 {
                     match peek.get(at) {
-                        Some(&1) => {}
+                        Some(&1) if peek.len() >= at + 1 + 2 * num_params => {}
                         Some(&0) if self.backends[self.cur].typed.contains(&next_id) => {}
                         _ => return Ok(None),
                     }
@@ -1695,11 +1720,18 @@ impl Session {
                 self.client.read_into(pkt).await?;
                 let resp_seq = self.client.seq;
                 if num_params > 0 && pkt.get(at) == Some(&1) {
+                    let mut types_changed = false;
                     if let Some(st) = self.stmts.get_mut(&next_id)
                         && let Some(t) = pkt.get(at + 1..at + 1 + 2 * num_params)
                         && st.types.as_deref() != Some(t)
                     {
                         st.types = Some(t.to_vec());
+                        types_changed = true;
+                    }
+                    if types_changed {
+                        for b in &mut self.backends {
+                            b.typed.remove(&next_id);
+                        }
                     }
                     self.backends[self.cur].typed.insert(next_id);
                 }
@@ -1708,7 +1740,6 @@ impl Session {
                 b.reset_seq();
                 b.write(pkt).await?;
                 *total_bytes += pkt.len() + 4;
-                let stop = matches!(next_entry.kind, Kind::Commit | Kind::Rollback);
                 Ok(Some((resp_seq, Some(next_entry), stop)))
             }
             Some(&cmd::QUERY) => {
@@ -1742,7 +1773,8 @@ impl Session {
     /// Forwards an already-prepared in-transaction `COM_STMT_EXECUTE` together
     /// with any complete, eligible packets already buffered from a pipelined
     /// client (`COM_STMT_EXECUTE` and trailing `COMMIT`/`ROLLBACK`) in one
-    /// backend write/flush and one client flush.
+    /// backend write/flush, coalescing already-buffered backend responses while
+    /// flushing promptly whenever the backend has not yet sent the next reply.
     async fn execute_pipelined_batch(
         &mut self,
         pkt: &mut Vec<u8>,
@@ -1770,12 +1802,16 @@ impl Session {
         }
 
         self.backends[self.cur].conn.flush().await?;
-        for (resp_seq, classified) in items {
+        let count = items.len();
+        for (idx, (resp_seq, classified)) in items.into_iter().enumerate() {
             self.client.seq = resp_seq;
             self.observed = Observed::default();
             self.relay_result_opts(false, false, false).await?;
             if let Some(c) = classified {
                 self.after_statement(&c);
+            }
+            if idx + 1 < count && !self.backends[self.cur].conn.has_buffered_data() {
+                self.client.flush().await?;
             }
         }
         self.client.flush().await
@@ -2019,13 +2055,21 @@ fn states_diff(a: &Json, b: &Json) -> String {
     out.join(", ")
 }
 
+/// Whether a `MySQL` handshake collation ID uses `utf8`/`utf8mb3`/`utf8mb4`
+/// (including `0`, which defaults to `utf8mb4` in `TiDB`).
+const fn is_utf8_collation(collation: u8) -> bool {
+    matches!(collation, 0 | 33 | 45 | 46 | 83 | 192..=247 | 255)
+}
+
 fn route_value<'a>(
     value: &'a Value,
     params: Option<&[Option<RouteVal<'a>>]>,
+    utf8_client: bool,
 ) -> Option<RouteVal<'a>> {
     match value {
         Value::Literal(n) => Some(RouteVal::Int(*n)),
-        Value::Bytes(s) => Some(RouteVal::Bytes(s)),
+        Value::Uint(u) => Some(RouteVal::Uint(*u)),
+        Value::Bytes(s) => (utf8_client || s.is_ascii()).then_some(RouteVal::Bytes(s)),
         Value::Param(i) => params?.get(*i).copied().flatten(),
     }
 }
@@ -2083,6 +2127,7 @@ fn route_params_fast<'a>(
     n: usize,
     cached_types: Option<&[u8]>,
     max_param: Option<usize>,
+    utf8_client: bool,
 ) -> Option<RouteParams<'a>> {
     let limit = max_param?.checked_add(1)?.min(n);
     let bitmap = pkt.get(10..10 + n.div_ceil(8))?;
@@ -2161,7 +2206,14 @@ fn route_params_fast<'a>(
                 let len = usize::try_from(wire::lenenc_int(pkt, &mut p2)?).ok()?;
                 let end = p2.checked_add(len)?;
                 let bytes = pkt.get(p2..end)?;
-                out.push(matches!(tp, 0x0f | 0xf9..=0xfe).then_some(RouteVal::Bytes(bytes)));
+                let accept = match tp {
+                    // BLOB/VARBINARY types bypass character_set_client transcoding.
+                    0xf9..=0xfc => true,
+                    // String types are transcoded from character_set_client to UTF-8.
+                    0x0f | 0xfd | 0xfe => utf8_client || bytes.is_ascii(),
+                    _ => false,
+                };
+                out.push(accept.then_some(RouteVal::Bytes(bytes)));
                 pos = end;
                 continue;
             }
@@ -2183,7 +2235,8 @@ fn route_params<'a>(
     cached_types: Option<&[u8]>,
 ) -> Option<Vec<Option<RouteVal<'a>>>> {
     let max_param = n.checked_sub(1);
-    route_params_fast(pkt, bound_at, n, cached_types, max_param).map(|p| p.as_slice().to_vec())
+    route_params_fast(pkt, bound_at, n, cached_types, max_param, true)
+        .map(|p| p.as_slice().to_vec())
 }
 
 #[cfg(test)]
@@ -2289,7 +2342,7 @@ mod tests {
         wide.extend_from_slice(b"u-123456789");
         wide.extend_from_slice(&u64::MAX.to_le_bytes());
         // Intentionally omit remaining 508 parameter values: early stop must succeed without reading them!
-        let early = route_params_fast(&wide, 10 + bmlen, n, None, Some(1));
+        let early = route_params_fast(&wide, 10 + bmlen, n, None, Some(1), true);
         assert_eq!(
             early.as_ref().map(InlineBuf::as_slice),
             Some(
@@ -2300,7 +2353,20 @@ mod tests {
                 .as_slice()
             )
         );
-        assert!(route_params_fast(&wide, 10 + bmlen, n, None, None).is_none());
+        assert!(route_params_fast(&wide, 10 + bmlen, n, None, None, true).is_none());
+
+        // Non-UTF8 client charset declines non-ASCII STRING (0xfe) but still accepts BLOB (0xfc).
+        let utf8_bytes = "ユーザ".as_bytes();
+        let mut non_utf8 = vec![0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0xfe, 0, 0xfc, 0];
+        non_utf8.push(u8::try_from(utf8_bytes.len()).unwrap_or(0));
+        non_utf8.extend_from_slice(utf8_bytes);
+        non_utf8.push(u8::try_from(utf8_bytes.len()).unwrap_or(0));
+        non_utf8.extend_from_slice(utf8_bytes);
+        let decoded_latin1 = route_params_fast(&non_utf8, 11, 2, None, Some(1), false);
+        assert_eq!(
+            decoded_latin1.as_ref().map(InlineBuf::as_slice),
+            Some([None, Some(RouteVal::Bytes(utf8_bytes))].as_slice())
+        );
     }
 
     #[test]
@@ -2325,7 +2391,7 @@ mod tests {
             pkt.push(u8::try_from(ts.len()).unwrap_or(0));
             pkt.extend_from_slice(ts);
         }
-        let values = route_params_fast(&pkt, 11, 5, None, c.max_param);
+        let values = route_params_fast(&pkt, 11, 5, None, c.max_param, true);
         assert_eq!(
             values
                 .as_ref()
@@ -2336,17 +2402,21 @@ mod tests {
         );
     }
 
-    /// Mock `MySQL` backend for end-to-end pipelined routing tests.
+    type ExecTypeLog = Arc<std::sync::Mutex<Vec<(u8, Vec<u8>)>>>;
+
+    /// Mock `MySQL` backend for end-to-end pipelined routing and type-rebind tests.
     #[allow(clippy::too_many_lines)]
     async fn spawn_mock_backend(
         conn_id: u32,
         exec_log: Arc<std::sync::Mutex<Vec<u8>>>,
+        type_log: Option<ExecTypeLog>,
     ) -> io::Result<String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?.to_string();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let log = Arc::clone(&exec_log);
+                let tlog = type_log.clone();
                 tokio::spawn(async move {
                     let mut conn = PacketConn::new(stream);
                     // Minimal MySQL 8.0 greeting with DEPRECATE_EOF + PROTOCOL_41 + PLUGIN_AUTH.
@@ -2387,6 +2457,7 @@ mod tests {
                     }
                     let mut in_trans = false;
                     let mut next_stmt = 1u32;
+                    let mut stmt_params: HashMap<u32, (usize, Option<Vec<u8>>)> = HashMap::new();
                     loop {
                         conn.reset_seq();
                         let Ok(pkt) = conn.read().await else {
@@ -2463,6 +2534,7 @@ mod tests {
                                 }
                                 let id = next_stmt;
                                 next_stmt += 1;
+                                stmt_params.insert(id, (usize::from(nparams), None));
                                 let mut ok = vec![0x00];
                                 ok.extend_from_slice(&id.to_le_bytes());
                                 ok.extend_from_slice(&0u16.to_le_bytes()); // ncols
@@ -2480,10 +2552,48 @@ mod tests {
                                 let _ = conn.flush().await;
                             }
                             cmd::STMT_EXECUTE => {
-                                if let Ok(mut guard) = log.lock() {
-                                    guard.push(b'E');
+                                let id = stmt_id(&pkt).unwrap_or(0);
+                                let mut err = false;
+                                if let Some((nparams, stored_types)) = stmt_params.get_mut(&id)
+                                    && *nparams > 0
+                                {
+                                    let at = 10 + nparams.div_ceil(8);
+                                    match pkt.get(at).copied() {
+                                        Some(1) => {
+                                            if let Some(t) = pkt.get(at + 1..at + 1 + 2 * *nparams)
+                                            {
+                                                *stored_types = Some(t.to_vec());
+                                                if let Some(tl) = &tlog
+                                                    && let Ok(mut g) = tl.lock()
+                                                {
+                                                    g.push((1, t.to_vec()));
+                                                }
+                                            } else {
+                                                err = true;
+                                            }
+                                        }
+                                        Some(0) => {
+                                            if let Some(cur_t) = stored_types.clone() {
+                                                if let Some(tl) = &tlog
+                                                    && let Ok(mut g) = tl.lock()
+                                                {
+                                                    g.push((0, cur_t));
+                                                }
+                                            } else {
+                                                err = true;
+                                            }
+                                        }
+                                        _ => err = true,
+                                    }
                                 }
-                                let _ = conn.send(&wire::ok_packet(st)).await;
+                                if err {
+                                    let _ = conn.send(b"\xff\x04\x04#HY000malformed execute").await;
+                                } else {
+                                    if let Ok(mut guard) = log.lock() {
+                                        guard.push(b'E');
+                                    }
+                                    let _ = conn.send(&wire::ok_packet(st)).await;
+                                }
                             }
                             _ => {
                                 let _ = conn.send(&wire::ok_packet(st)).await;
@@ -2501,8 +2611,8 @@ mod tests {
     async fn pipelined_insert_odku_routes_to_partition_leader_and_batches() -> io::Result<()> {
         let log1 = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log2 = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let addr1 = spawn_mock_backend(101, Arc::clone(&log1)).await?;
-        let addr2 = spawn_mock_backend(102, Arc::clone(&log2)).await?;
+        let addr1 = spawn_mock_backend(101, Arc::clone(&log1), None).await?;
+        let addr2 = spawn_mock_backend(102, Arc::clone(&log2), None).await?;
 
         // Configure a 2-partition utf8mb4_0900_bin KEY(user_id) table across store 1 and store 2.
         let r = Router::new(vec![], vec![]);
@@ -2665,6 +2775,166 @@ mod tests {
         // Check that warm switch happened on tx 2 & 3 (only 1 dial + 2 warm switches).
         assert_eq!(r.counters.switch_dial.load(Ordering::Relaxed), 1);
         assert_eq!(r.counters.switch_warm.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rebind_types_invalidates_other_backends_and_truncated_bound_rejected() -> io::Result<()>
+    {
+        let log1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let types1: ExecTypeLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let types2: ExecTypeLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr1 = spawn_mock_backend(201, Arc::clone(&log1), Some(Arc::clone(&types1))).await?;
+        let addr2 = spawn_mock_backend(202, Arc::clone(&log2), Some(Arc::clone(&types2))).await?;
+
+        let r = Router::new(vec![], vec![]);
+        let meta = serde_json::json!({
+            "id": 750,
+            "cols": [
+                {"name":{"L":"user_id"},"offset":0,"type":{"Tp":15,"Charset":"utf8mb4","Collate":"utf8mb4_0900_bin","Flen":255}},
+                {"name":{"L":"v"},"offset":1,"type":{"Tp":8,"Flag":1}}
+            ],
+            "partition": {
+                "enable": true,
+                "type": 4,
+                "num": 2,
+                "columns": [{"L":"user_id"}],
+                "definitions": [{"id":751},{"id":752}]
+            }
+        });
+        r.seed_table_for_test(&[(&addr1, 1), (&addr2, 2)], "gasha", "t", &meta, &[1, 2])?;
+        let u_s1 = (0u32..100)
+            .map(|i| format!("u-{i:09}"))
+            .find(|u| crc32fast::hash(u.as_bytes()) as usize % 2 == 0)
+            .unwrap_or_default();
+        let u_s2 = (0u32..100)
+            .map(|i| format!("u-{i:09}"))
+            .find(|u| crc32fast::hash(u.as_bytes()) as usize % 2 == 1)
+            .unwrap_or_default();
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = proxy_listener.local_addr()?;
+        let r2 = Arc::clone(&r);
+        let init_addr = addr1.clone();
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((client_stream, _)) = proxy_listener.accept().await
+                && let Ok(Some(sess)) = Session::handshake(r2, client_stream, init_addr).await
+            {
+                let _ = sess.run().await;
+            }
+        });
+
+        let mut cli = PacketConn::new(TcpStream::connect(proxy_addr).await?);
+        let _ = cli.read().await?;
+        let caps: u32 = cap::PROTOCOL_41
+            | cap::SECURE_CONNECTION
+            | cap::PLUGIN_AUTH
+            | cap::CONNECT_WITH_DB
+            | cap::DEPRECATE_EOF;
+        let mut hs = Vec::new();
+        hs.extend_from_slice(&caps.to_le_bytes());
+        hs.extend_from_slice(&(16u32 << 20).to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&[0u8; 23]);
+        hs.extend_from_slice(b"root\0");
+        hs.push(0);
+        hs.extend_from_slice(b"gasha\0");
+        hs.extend_from_slice(b"mysql_native_password\0");
+        cli.seq = 1;
+        cli.send(&hs).await?;
+        assert_eq!(wire::kind(&cli.read().await?), PacketKind::Ok);
+
+        // Prepare INSERT INTO t (user_id, v) VALUES (?, ?).
+        let mut prep = vec![cmd::STMT_PREPARE];
+        prep.extend_from_slice(b"INSERT INTO t (user_id, v) VALUES (?, ?)");
+        cli.reset_seq();
+        cli.send(&prep).await?;
+        assert_eq!(wire::kind(&cli.read().await?), PacketKind::Ok);
+        let _ = cli.read().await?;
+        let _ = cli.read().await?;
+
+        // 1. Send truncated bound=1 (missing 2nd type pair) on backend 1: must return ERR
+        //    and NOT poison backend 1's `typed` set.
+        let truncated = vec![cmd::STMT_EXECUTE, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0xfe, 0];
+        cli.reset_seq();
+        cli.send(&truncated).await?;
+        assert_eq!(wire::kind(&cli.read().await?), PacketKind::Err);
+
+        // 2. Execute on backend 1 with types [STRING, LONGLONG].
+        let mut ex1 = vec![
+            cmd::STMT_EXECUTE,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0xfe,
+            0,
+            0x08,
+            0,
+        ];
+        ex1.push(u8::try_from(u_s1.len()).unwrap_or(0));
+        ex1.extend_from_slice(u_s1.as_bytes());
+        ex1.extend_from_slice(&42i64.to_le_bytes());
+        cli.reset_seq();
+        cli.send(&ex1).await?;
+        assert_eq!(wire::kind(&cli.read().await?), PacketKind::Ok);
+
+        // 3. Switch to backend 2 and rebind types to [STRING, VAR_STRING].
+        let mut ex2 = vec![
+            cmd::STMT_EXECUTE,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0xfe,
+            0,
+            0xfd,
+            0,
+        ];
+        ex2.push(u8::try_from(u_s2.len()).unwrap_or(0));
+        ex2.extend_from_slice(u_s2.as_bytes());
+        ex2.extend_from_slice(&[2, b'9', b'9']);
+        cli.reset_seq();
+        cli.send(&ex2).await?;
+        assert_eq!(wire::kind(&cli.read().await?), PacketKind::Ok);
+
+        // 4. Warm-switch back to backend 1 sending bound=0 (client kept [STRING, VAR_STRING]).
+        //    Proxy MUST inject bound=1 with [STRING, VAR_STRING] on backend 1!
+        let mut ex3 = vec![cmd::STMT_EXECUTE, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+        ex3.push(u8::try_from(u_s1.len()).unwrap_or(0));
+        ex3.extend_from_slice(u_s1.as_bytes());
+        ex3.extend_from_slice(&[2, b'7', b'7']);
+        cli.reset_seq();
+        cli.send(&ex3).await?;
+        assert_eq!(wire::kind(&cli.read().await?), PacketKind::Ok);
+
+        cli.reset_seq();
+        cli.send(&[cmd::QUIT]).await?;
+        let _ = proxy_task.await;
+
+        let t1 = types1.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(
+            t1,
+            vec![(1, vec![0xfe, 0, 0x08, 0]), (1, vec![0xfe, 0, 0xfd, 0]),]
+        );
+        let t2 = types2.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(t2, vec![(1, vec![0xfe, 0, 0xfd, 0])]);
         Ok(())
     }
 
