@@ -90,22 +90,400 @@ struct Physical {
     regions: Vec<Region>, // regions overlapping the whole table range, sorted
 }
 
+/// A scalar value (from SQL literals or `COM_STMT_EXECUTE` parameters) used to
+/// select a partition or row Region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteVal<'a> {
+    /// Signed 64-bit integer.
+    Int(i64),
+    /// Unsigned 64-bit integer (used when a value exceeds `i64::MAX`).
+    Uint(u64),
+    /// Raw UTF-8 or binary bytes from a string literal or binary parameter.
+    Bytes(&'a [u8]),
+}
+
+impl RouteVal<'_> {
+    #[inline]
+    fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::Int(v) => Some(v),
+            Self::Uint(v) => i64::try_from(v).ok(),
+            Self::Bytes(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-struct AsciiKeyPartition {
+struct ColRef {
+    name: String,
+    offset: usize,
+    unsigned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyColKind {
+    /// `VARCHAR` with `ascii_bin` or `latin1_bin` (`PAD SPACE`): ASCII bytes without trailing space.
+    AsciiBinPad,
+    /// `VARCHAR` with `utf8_bin` / `utf8mb3_bin` (`PAD SPACE`, BMP UTF-8): valid BMP UTF-8 without trailing space.
+    Utf8BinPad,
+    /// `VARCHAR` with `utf8mb4_bin` (`PAD SPACE`): valid UTF-8 without trailing space.
+    Utf8mb4BinPad,
+    /// `VARCHAR` with `utf8mb4_0900_bin` (`NO PAD`): valid UTF-8 verbatim (trailing spaces preserved).
+    Utf8mb40900Bin,
+    /// `VARBINARY` (`binary` collation, `NO PAD`): raw bytes verbatim.
+    Binary,
+    /// Signed integer column (`TINYINT`..`BIGINT`) with valid range `[min, max]`.
+    SignedInt { min: i64, max: i64 },
+    /// Unsigned integer column (`TINYINT`..`BIGINT UNSIGNED`) with valid range `[0, max]`.
+    UnsignedInt { max: u64 },
+}
+
+impl KeyColKind {
+    const fn is_bytes(self) -> bool {
+        matches!(
+            self,
+            Self::AsciiBinPad
+                | Self::Utf8BinPad
+                | Self::Utf8mb4BinPad
+                | Self::Utf8mb40900Bin
+                | Self::Binary
+        )
+    }
+
+    const fn is_pad_space(self) -> bool {
+        matches!(
+            self,
+            Self::AsciiBinPad | Self::Utf8BinPad | Self::Utf8mb4BinPad
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct KeyPartition {
     column: String,
+    col_offset: usize,
+    kind: KeyColKind,
     max_len: usize,
+}
+
+impl KeyPartition {
+    /// Returns the raw bytes if `val` matches this string/binary column without
+    /// truncation, charset mismatch, or `PAD SPACE` ambiguity.
+    fn validate_bytes<'a>(&self, val: RouteVal<'a>) -> Option<&'a [u8]> {
+        let RouteVal::Bytes(b) = val else {
+            return None;
+        };
+        match self.kind {
+            KeyColKind::AsciiBinPad => {
+                (b.len() <= self.max_len && b.is_ascii() && b.last() != Some(&b' ')).then_some(b)
+            }
+            KeyColKind::Utf8BinPad => {
+                if b.last() == Some(&b' ') {
+                    return None;
+                }
+                if b.is_ascii() {
+                    return (b.len() <= self.max_len).then_some(b);
+                }
+                let s = std::str::from_utf8(b).ok()?;
+                let mut chars = 0usize;
+                for ch in s.chars() {
+                    if ch.len_utf8() > 3 {
+                        return None;
+                    }
+                    chars += 1;
+                    if chars > self.max_len {
+                        return None;
+                    }
+                }
+                Some(b)
+            }
+            KeyColKind::Utf8mb4BinPad => {
+                if b.last() == Some(&b' ') {
+                    return None;
+                }
+                if b.is_ascii() {
+                    return (b.len() <= self.max_len).then_some(b);
+                }
+                let s = std::str::from_utf8(b).ok()?;
+                (s.chars().count() <= self.max_len).then_some(b)
+            }
+            KeyColKind::Utf8mb40900Bin => {
+                if b.is_ascii() {
+                    return (b.len() <= self.max_len).then_some(b);
+                }
+                let s = std::str::from_utf8(b).ok()?;
+                (s.chars().count() <= self.max_len).then_some(b)
+            }
+            KeyColKind::Binary => (b.len() <= self.max_len).then_some(b),
+            KeyColKind::SignedInt { .. } | KeyColKind::UnsignedInt { .. } => None,
+        }
+    }
+
+    /// Computes `TiDB`'s `CRC32` IEEE hash for a single-column `KEY` partition.
+    fn hash_value(&self, val: RouteVal<'_>) -> Option<u32> {
+        match self.kind {
+            KeyColKind::AsciiBinPad
+            | KeyColKind::Utf8BinPad
+            | KeyColKind::Utf8mb4BinPad
+            | KeyColKind::Utf8mb40900Bin
+            | KeyColKind::Binary => Some(crc32fast::hash(self.validate_bytes(val)?)),
+            KeyColKind::SignedInt { min, max } => {
+                let v = val.as_i64()?;
+                if v < min || v > max {
+                    return None;
+                }
+                let mut buf = [0u8; 24];
+                Some(crc32fast::hash(fmt_i64_stack(v, &mut buf)))
+            }
+            KeyColKind::UnsignedInt { max } => {
+                let u = match val {
+                    RouteVal::Uint(u) => u,
+                    RouteVal::Int(v) => u64::try_from(v).ok()?,
+                    RouteVal::Bytes(_) => return None,
+                };
+                if u > max {
+                    return None;
+                }
+                let mut buf = [0u8; 24];
+                Some(crc32fast::hash(fmt_u64_stack(u, &mut buf)))
+            }
+        }
+    }
+
+    fn partition_index(&self, val: RouteVal<'_>, num_parts: usize) -> Option<usize> {
+        if num_parts < 2 {
+            return None;
+        }
+        let h = self.hash_value(val)?;
+        Some(h as usize % num_parts)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RangeBounds {
+    Bytes(Vec<Option<Vec<u8>>>),
+    SignedInt(Vec<Option<i64>>),
+    UnsignedInt(Vec<Option<u64>>),
+}
+
+#[derive(Debug, Clone)]
+struct RangeColumnsPartition {
+    col: KeyPartition,
+    bounds: RangeBounds,
+}
+
+impl RangeColumnsPartition {
+    fn partition_index(&self, val: RouteVal<'_>) -> Option<usize> {
+        match &self.bounds {
+            RangeBounds::Bytes(bounds) => {
+                let b = self.col.validate_bytes(val)?;
+                if self.col.kind.is_pad_space() && b.iter().any(|&c| c < b' ') {
+                    return None;
+                }
+                let idx = bounds.partition_point(|bound| match bound {
+                    Some(lim) => b >= lim.as_slice(),
+                    None => false,
+                });
+                (idx < bounds.len()).then_some(idx)
+            }
+            RangeBounds::SignedInt(bounds) => {
+                let KeyColKind::SignedInt { min, max } = self.col.kind else {
+                    return None;
+                };
+                let v = val.as_i64()?;
+                if v < min || v > max {
+                    return None;
+                }
+                let idx = bounds.partition_point(|bound| match bound {
+                    Some(lim) => v >= *lim,
+                    None => false,
+                });
+                (idx < bounds.len()).then_some(idx)
+            }
+            RangeBounds::UnsignedInt(bounds) => {
+                let KeyColKind::UnsignedInt { max } = self.col.kind else {
+                    return None;
+                };
+                let u = match val {
+                    RouteVal::Uint(u) => u,
+                    RouteVal::Int(v) => u64::try_from(v).ok()?,
+                    RouteVal::Bytes(_) => return None,
+                };
+                if u > max {
+                    return None;
+                }
+                let idx = bounds.partition_point(|bound| match bound {
+                    Some(lim) => u >= *lim,
+                    None => false,
+                });
+                (idx < bounds.len()).then_some(idx)
+            }
+        }
+    }
+}
+
+fn fmt_u64_stack(mut v: u64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + u8::try_from(v % 10).unwrap_or(0);
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let neg = v < 0;
+    let mag = v.unsigned_abs();
+    let mut i = buf.len();
+    let mut rem = mag;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + u8::try_from(rem % 10).unwrap_or(0);
+        rem /= 10;
+        if rem == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
+fn find_region<'a>(regions: &'a [Region], key: &[u8]) -> Option<&'a Region> {
+    let idx = regions.partition_point(|r| r.start.as_slice() <= key);
+    let r = regions.get(idx.checked_sub(1)?)?;
+    (r.end.is_empty() || key < r.end.as_slice()).then_some(r)
+}
+
+fn find_val<'a>(
+    col: &str,
+    offset: usize,
+    named: &[(&str, RouteVal<'a>)],
+    positional: &[(usize, RouteVal<'a>)],
+) -> Option<RouteVal<'a>> {
+    if let Some((_, v)) = named.iter().find(|(c, _)| *c == col) {
+        return Some(*v);
+    }
+    if offset != usize::MAX
+        && let Some((_, v)) = positional.iter().find(|(o, _)| *o == offset)
+    {
+        return Some(*v);
+    }
+    None
+}
+
+impl Physical {
+    fn single_leader(&self) -> Option<u64> {
+        let mut leaders = self.regions.iter().map(|r| r.leader_store);
+        let first = leaders.next().filter(|l| *l != 0)?;
+        leaders.all(|l| l == first).then_some(first)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct TableRoute {
-    handle_col: Option<String>,
-    hash_partition_col: Option<String>,
-    ascii_key_partition: Option<AsciiKeyPartition>,
+    handle_col: Option<ColRef>,
+    hash_partition_col: Option<ColRef>,
+    key_partition: Option<KeyPartition>,
+    range_columns_partition: Option<RangeColumnsPartition>,
+    common_handle_prefix: Option<KeyPartition>,
     physicals: Vec<Physical>,
     /// Leader store when every Region of every physical table has the same
     /// leader (table / partition affinity), else 0.
     table_leader: u64,
     meta_at: Instant,
+}
+
+impl TableRoute {
+    fn select_partition(
+        &self,
+        named: &[(&str, RouteVal<'_>)],
+        positional: &[(usize, RouteVal<'_>)],
+    ) -> Option<&Physical> {
+        let n = self.physicals.len();
+        if n < 2 {
+            return None;
+        }
+        if let Some(kp) = &self.key_partition
+            && let Some(v) = find_val(&kp.column, kp.col_offset, named, positional)
+            && let Some(idx) = kp.partition_index(v, n)
+        {
+            return self.physicals.get(idx);
+        }
+        if let Some(rc) = &self.range_columns_partition
+            && let Some(v) = find_val(&rc.col.column, rc.col.col_offset, named, positional)
+            && let Some(idx) = rc.partition_index(v)
+        {
+            return self.physicals.get(idx);
+        }
+        if let Some(hc) = &self.hash_partition_col
+            && let Some(v) =
+                find_val(&hc.name, hc.offset, named, positional).and_then(RouteVal::as_i64)
+            && let Ok(n_i64) = i64::try_from(n)
+            && let Ok(idx) = usize::try_from((v % n_i64).abs())
+        {
+            return self.physicals.get(idx);
+        }
+        None
+    }
+
+    fn select_hash_partition(&self, named: &[(&str, RouteVal<'_>)]) -> Option<&Physical> {
+        let n = self.physicals.len();
+        if n < 2 {
+            return None;
+        }
+        let hc = self.hash_partition_col.as_ref()?;
+        let v = named
+            .iter()
+            .find(|(c, _)| *c == hc.name)
+            .and_then(|(_, v)| v.as_i64())?;
+        let n_i64 = i64::try_from(n).ok()?;
+        let idx = usize::try_from((v % n_i64).abs()).ok()?;
+        self.physicals.get(idx)
+    }
+
+    fn point_store(
+        &self,
+        named: &[(&str, RouteVal<'_>)],
+        positional: &[(usize, RouteVal<'_>)],
+    ) -> Option<u64> {
+        let physical = if self.physicals.len() == 1 {
+            self.physicals.first()
+        } else {
+            self.select_partition(named, positional)
+        }?;
+        if let Some(h) = &self.handle_col
+            && let Some(handle) =
+                find_val(&h.name, h.offset, named, positional).and_then(RouteVal::as_i64)
+            && (!h.unsigned || handle >= 0)
+        {
+            let k = keycodec::encode_bytes(&keycodec::record_key(physical.id, handle));
+            if let Some(r) = find_region(&physical.regions, &k)
+                && r.leader_store != 0
+            {
+                return Some(r.leader_store);
+            }
+        }
+        if let Some(ch) = &self.common_handle_prefix
+            && let Some(bytes) = find_val(&ch.column, ch.col_offset, named, positional)
+                .and_then(|v| ch.validate_bytes(v))
+        {
+            let (lo, hi) = keycodec::common_handle_bytes_prefix_range(physical.id, bytes);
+            if let Some(r) = find_region(&physical.regions, &lo)
+                && r.leader_store != 0
+                && (r.end.is_empty() || hi.as_slice() <= r.end.as_slice())
+            {
+                return Some(r.leader_store);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -344,6 +722,58 @@ impl Router {
         }
     }
 
+    /// Seeds backends and one table route from schema JSON (tests only).
+    #[cfg(test)]
+    pub(crate) fn seed_table_for_test(
+        &self,
+        backends: &[(&str, u64)],
+        db: &str,
+        table: &str,
+        meta: &Json,
+        partition_leaders: &[u64],
+    ) -> io::Result<()> {
+        let parsed = parse_table_meta(meta)?;
+        let mut s = self
+            .state
+            .write()
+            .map_err(|_| io::Error::other("router state"))?;
+        s.backends = backends
+            .iter()
+            .map(|&(addr, store_id)| Backend {
+                sql_addr: addr.into(),
+                status_addr: String::new(),
+                store_id,
+            })
+            .collect();
+        let physicals = parsed
+            .physical_ids
+            .into_iter()
+            .zip(partition_leaders.iter().copied())
+            .map(|(id, leader_store)| Physical {
+                id,
+                regions: vec![Region {
+                    start: vec![],
+                    end: vec![],
+                    leader_store,
+                }],
+            })
+            .collect();
+        s.tables.entry(db.into()).or_default().insert(
+            table.into(),
+            TableRoute {
+                handle_col: parsed.handle_col,
+                hash_partition_col: parsed.hash_partition_col,
+                key_partition: parsed.key_partition,
+                range_columns_partition: parsed.range_columns_partition,
+                common_handle_prefix: parsed.common_handle_prefix,
+                physicals,
+                table_leader: 0,
+                meta_at: Instant::now(),
+            },
+        );
+        Ok(())
+    }
+
     /// Picks the backend of a new connection (round robin over the backends
     /// that are not draining; any backend if all are).
     pub fn pick_default(&self) -> Option<String> {
@@ -418,8 +848,8 @@ impl Router {
             drains.remove(sql_addr);
         }
         let n = drains.values().filter(|d| d.active()).count();
-        drop(drains);
         self.draining.store(n, Ordering::Release);
+        drop(drains);
         if now != was {
             eprintln!(
                 "locality-router: backend {sql_addr} {}",
@@ -529,6 +959,116 @@ impl Router {
         }
     }
 
+    /// Routes one statement against cached table metadata in a single lock
+    /// acquisition, trying partition routing (`KEY`, `RANGE COLUMNS`, `HASH`),
+    /// row/prefix point routing (`IntHandle` or `CommonHandle`), and
+    /// single-leader table routing in order. Increments the route counters
+    /// exactly once per statement.
+    pub fn route_statement(
+        &self,
+        default_db: Option<&str>,
+        table: (Option<&str>, &str),
+        join_tables: &[(Option<&str>, &str)],
+        named: &[(&str, RouteVal<'_>)],
+        positional: &[(usize, RouteVal<'_>)],
+    ) -> (Option<String>, Reason) {
+        let Ok(state) = self.state.read() else {
+            return (None, Reason::Default);
+        };
+        let primary_db = table.0.or(default_db);
+        let primary = primary_db.and_then(|db| state.tables.get(db).and_then(|t| t.get(table.1)));
+        let missing_primary = primary_db.is_some() && primary.is_none();
+        let mut missing_joins: Vec<(String, String)> = Vec::new();
+        let mut store = 0u64;
+        let mut reason = Reason::Default;
+
+        if join_tables.is_empty() {
+            if let Some(route) = primary
+                && let Some(s) = route
+                    .select_partition(named, positional)
+                    .and_then(Physical::single_leader)
+            {
+                store = s;
+                reason = Reason::Partition;
+            }
+        } else {
+            if let Some(route) = primary
+                && let Some(s) = route
+                    .select_hash_partition(named)
+                    .and_then(Physical::single_leader)
+            {
+                store = s;
+                reason = Reason::Partition;
+            }
+            if store == 0 {
+                for &(jdb, jtbl) in join_tables {
+                    let Some(db) = jdb.or(default_db) else {
+                        continue;
+                    };
+                    if let Some(route) = state.tables.get(db).and_then(|t| t.get(jtbl)) {
+                        if let Some(s) = route
+                            .select_hash_partition(named)
+                            .and_then(Physical::single_leader)
+                        {
+                            store = s;
+                            reason = Reason::Partition;
+                            break;
+                        }
+                    } else {
+                        missing_joins.push((db.to_owned(), jtbl.to_owned()));
+                    }
+                }
+            }
+        }
+
+        if store == 0
+            && let Some(route) = primary
+        {
+            if let Some(s) = route.point_store(named, positional) {
+                store = s;
+                reason = Reason::Point;
+            } else if route.table_leader != 0 {
+                store = route.table_leader;
+                reason = Reason::Table;
+            }
+        }
+
+        let addr = (store != 0)
+            .then(|| {
+                state
+                    .backends
+                    .iter()
+                    .find(|b| b.store_id == store)
+                    .map(|b| b.sql_addr.clone())
+            })
+            .flatten();
+        drop(state);
+
+        if (missing_primary || !missing_joins.is_empty())
+            && let Ok(mut w) = self.wanted.write()
+        {
+            if missing_primary && let Some(db) = primary_db {
+                w.insert((db.to_owned(), table.1.to_owned()));
+            }
+            for item in missing_joins {
+                w.insert(item);
+            }
+        }
+
+        let addr = addr.filter(|a| !self.is_marked_draining(a));
+        let counter = match (addr.is_some(), reason) {
+            (true, Reason::Partition) => &self.counters.route_partition,
+            (true, Reason::Point) => &self.counters.route_point,
+            (true, Reason::Table) => &self.counters.route_table,
+            _ => &self.counters.route_default,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        if addr.is_none() {
+            reason = Reason::Default;
+        }
+        (addr, reason)
+    }
+
     /// Finds the backend next to the leader of the row `handle` of `db.table`,
     /// or of the whole table when it has a single leader.
     pub fn locate(
@@ -551,10 +1091,10 @@ impl Router {
         let mut store = 0;
         let mut reason = Reason::Default;
         if let Some((col, handle)) = point
-            && route.handle_col.as_deref() == Some(col)
+            && route.handle_col.as_ref().map(|h| h.name.as_str()) == Some(col)
         {
             let physical = if route.physicals.len() > 1 {
-                if route.hash_partition_col.as_deref() == Some(col) {
+                if route.hash_partition_col.as_ref().map(|h| h.name.as_str()) == Some(col) {
                     let n = i64::try_from(route.physicals.len()).unwrap_or(i64::MAX);
                     route
                         .physicals
@@ -567,11 +1107,7 @@ impl Router {
             };
             if let Some(p) = physical {
                 let k = keycodec::encode_bytes(&keycodec::record_key(p.id, handle));
-                if let Some(r) = p
-                    .regions
-                    .iter()
-                    .find(|r| r.start <= k && (r.end.is_empty() || k < r.end))
-                {
+                if let Some(r) = find_region(&p.regions, &k) {
                     store = r.leader_store;
                     reason = Reason::Point;
                 }
@@ -614,7 +1150,7 @@ impl Router {
     #[must_use]
     pub fn locate_partition(&self, db: &str, table: &str, col: &str, value: i64) -> Option<String> {
         self.partition_backend(db, table, |route| {
-            if route.hash_partition_col.as_deref() != Some(col) {
+            if route.hash_partition_col.as_ref().map(|h| h.name.as_str()) != Some(col) {
                 return None;
             }
             let n = i64::try_from(route.physicals.len()).ok()?;
@@ -622,9 +1158,10 @@ impl Router {
         })
     }
 
-    /// Routes exact ASCII `VARCHAR` values for a single-column `TiDB` `KEY` partition.
-    /// Avoid coercion, truncation and PAD SPACE ambiguity; normal routing handles
-    /// everything else. `TiDB` hashes the collation key with CRC32 IEEE.
+    /// Routes exact byte values for a single-column `TiDB` `KEY` partition.
+    /// Avoid coercion, truncation and `PAD SPACE` ambiguity; normal routing
+    /// handles everything else. `TiDB` hashes the collation key with `CRC32`
+    /// IEEE.
     pub fn locate_ascii_key(
         &self,
         db: &str,
@@ -633,15 +1170,11 @@ impl Router {
         value: &[u8],
     ) -> Option<String> {
         self.partition_backend(db, table, |route| {
-            let key = route.ascii_key_partition.as_ref()?;
-            if key.column != col
-                || value.len() > key.max_len
-                || !value.iter().all(u8::is_ascii)
-                || value.last() == Some(&b' ')
-            {
+            let key = route.key_partition.as_ref()?;
+            if key.column != col {
                 return None;
             }
-            Some(crc32fast::hash(value) as usize % route.physicals.len())
+            key.partition_index(RouteVal::Bytes(value), route.physicals.len())
         })
     }
 
@@ -662,12 +1195,7 @@ impl Router {
         if route.physicals.len() < 2 {
             return None;
         }
-        let p = route.physicals.get(partition(route)?)?;
-        let mut leaders = p.regions.iter().map(|r| r.leader_store);
-        let first = leaders.next().filter(|l| *l != 0)?;
-        if !leaders.all(|l| l == first) {
-            return None;
-        }
+        let first = route.physicals.get(partition(route)?)?.single_leader()?;
         let addr = state
             .backends
             .iter()
@@ -809,22 +1337,25 @@ impl Router {
             .read()
             .ok()
             .and_then(|s| s.tables.get(db).and_then(|t| t.get(table)).cloned());
-        let (handle_col, hash_col, ascii_key_partition, ids, meta_at) = match cached {
+        let (parsed, meta_at) = match cached {
             Some(r) if r.meta_at.elapsed() < TABLE_META_TTL => (
-                r.handle_col,
-                r.hash_partition_col,
-                r.ascii_key_partition,
-                r.physicals.iter().map(|p| p.id).collect::<Vec<_>>(),
+                ParsedTableMeta {
+                    handle_col: r.handle_col,
+                    hash_partition_col: r.hash_partition_col,
+                    key_partition: r.key_partition,
+                    range_columns_partition: r.range_columns_partition,
+                    common_handle_prefix: r.common_handle_prefix,
+                    physical_ids: r.physicals.iter().map(|p| p.id).collect(),
+                },
                 r.meta_at,
             ),
             _ => {
                 let meta = self.status_get(&format!("/schema/{db}/{table}")).await?;
-                let (h, p, k, ids) = parse_table_meta(&meta)?;
-                (h, p, k, ids, Instant::now())
+                (parse_table_meta(&meta)?, Instant::now())
             }
         };
-        let mut physicals = Vec::with_capacity(ids.len());
-        for id in ids {
+        let mut physicals = Vec::with_capacity(parsed.physical_ids.len());
+        for id in parsed.physical_ids {
             let start = keycodec::url_escape(&keycodec::encode_bytes(&keycodec::table_prefix(id)));
             let end = keycodec::url_escape(&keycodec::encode_bytes(&keycodec::table_end(id)));
             let v = self
@@ -847,9 +1378,11 @@ impl Router {
             0
         };
         let route = TableRoute {
-            handle_col,
-            hash_partition_col: hash_col,
-            ascii_key_partition,
+            handle_col: parsed.handle_col,
+            hash_partition_col: parsed.hash_partition_col,
+            key_partition: parsed.key_partition,
+            range_columns_partition: parsed.range_columns_partition,
+            common_handle_prefix: parsed.common_handle_prefix,
             physicals,
             table_leader,
             meta_at,
@@ -965,25 +1498,157 @@ impl Router {
     }
 }
 
-type TableMeta = (
-    Option<String>,
-    Option<String>,
-    Option<AsciiKeyPartition>,
-    Vec<i64>,
-);
+#[derive(Debug, Clone, Default)]
+struct ParsedTableMeta {
+    handle_col: Option<ColRef>,
+    hash_partition_col: Option<ColRef>,
+    key_partition: Option<KeyPartition>,
+    range_columns_partition: Option<RangeColumnsPartition>,
+    common_handle_prefix: Option<KeyPartition>,
+    physical_ids: Vec<i64>,
+}
 
-fn ascii_key_partition(meta: &Json, p: &Json, num_defs: usize) -> Option<AsciiKeyPartition> {
+fn raw_col_offset(col: &Json, fallback: usize) -> usize {
+    col.get("offset")
+        .and_then(Json::as_u64)
+        .and_then(|o| usize::try_from(o).ok())
+        .unwrap_or(fallback)
+}
+
+/// Whether a `/schema/{db}/{table}` column is public (`state == 5`, or absent in
+/// minimal test fixtures) and visible (`hidden != true`), matching `TiDB`'s
+/// `VisibleCols()` used for positional `INSERT INTO t VALUES (...)`.
+fn is_visible_public_col(col: &Json) -> bool {
+    col.get("state")
+        .and_then(Json::as_u64)
+        .is_none_or(|s| s == 5)
+        && col.get("hidden").and_then(Json::as_bool) != Some(true)
+}
+
+/// Returns the 0-based position of `cols[target_idx]` within `TiDB`'s
+/// `VisibleCols()` order (sorted by `offset`, skipping hidden and non-public
+/// columns).
+fn visible_col_offset(cols: &[Json], target_idx: usize) -> Option<usize> {
+    let target = cols.get(target_idx)?;
+    if !is_visible_public_col(target) {
+        return None;
+    }
+    let target_key = (raw_col_offset(target, target_idx), target_idx);
+    let pos = cols
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| is_visible_public_col(c))
+        .filter(|&(i, c)| (raw_col_offset(c, i), i) < target_key)
+        .count();
+    Some(pos)
+}
+
+fn parse_col_kind(ty: &Json) -> Option<(KeyColKind, usize)> {
+    if ty.get("Array").and_then(Json::as_bool) == Some(true) {
+        return None;
+    }
+    let tp = ty.get("Tp")?.as_u64()?;
+    let flag = ty.get("Flag").and_then(Json::as_u64).unwrap_or(0);
+    let unsigned = flag & 32 != 0;
+    let signed_or = |min, max, umax| {
+        if unsigned {
+            KeyColKind::UnsignedInt { max: umax }
+        } else {
+            KeyColKind::SignedInt { min, max }
+        }
+    };
+    match tp {
+        // mysql.TypeVarchar == 15 (covers VARCHAR and VARBINARY).
+        15 => {
+            let charset = ty.get("Charset")?.as_str()?;
+            let collate = ty.get("Collate")?.as_str()?;
+            let flen = usize::try_from(ty.get("Flen")?.as_u64()?).ok()?;
+            let kind = match (charset, collate) {
+                ("ascii", "ascii_bin") | ("latin1", "latin1_bin") => KeyColKind::AsciiBinPad,
+                ("utf8" | "utf8mb3", "utf8_bin" | "utf8mb3_bin") => KeyColKind::Utf8BinPad,
+                ("utf8mb4", "utf8mb4_bin") => KeyColKind::Utf8mb4BinPad,
+                ("utf8mb4", "utf8mb4_0900_bin") => KeyColKind::Utf8mb40900Bin,
+                ("binary", "binary") => KeyColKind::Binary,
+                _ => return None,
+            };
+            Some((kind, flen))
+        }
+        1 => Some((
+            signed_or(i64::from(i8::MIN), i64::from(i8::MAX), u64::from(u8::MAX)),
+            0,
+        )),
+        2 => Some((
+            signed_or(
+                i64::from(i16::MIN),
+                i64::from(i16::MAX),
+                u64::from(u16::MAX),
+            ),
+            0,
+        )),
+        9 => Some((signed_or(-8_388_608, 8_388_607, 16_777_215), 0)),
+        3 => Some((
+            signed_or(
+                i64::from(i32::MIN),
+                i64::from(i32::MAX),
+                u64::from(u32::MAX),
+            ),
+            0,
+        )),
+        8 => Some((signed_or(i64::MIN, i64::MAX, u64::MAX), 0)),
+        _ => None,
+    }
+}
+
+fn find_col_spec(meta: &Json, column: &str) -> Option<KeyPartition> {
+    let cols = meta.get("cols")?.as_array()?;
+    let (idx, col) = cols.iter().enumerate().find(|(_, c)| {
+        is_visible_public_col(c)
+            && c.get("name")
+                .and_then(|n| n.get("L"))
+                .and_then(Json::as_str)
+                == Some(column)
+    })?;
+    if col.get("changing_type").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let (kind, max_len) = parse_col_kind(col.get("type")?)?;
+    Some(KeyPartition {
+        column: column.to_owned(),
+        col_offset: visible_col_offset(cols, idx)?,
+        kind,
+        max_len,
+    })
+}
+
+fn partition_ddl_in_flight(p: &Json) -> bool {
+    if p.get("ddl_state")
+        .and_then(Json::as_u64)
+        .is_some_and(|v| v != 0)
+        || p.get("ddl_action")
+            .and_then(Json::as_u64)
+            .is_some_and(|v| v != 0)
+    {
+        return true;
+    }
+    [
+        "adding_definitions",
+        "dropping_definitions",
+        "new_partition_ids",
+    ]
+    .iter()
+    .any(|name| {
+        p.get(*name)
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+    })
+}
+
+fn key_partition(meta: &Json, p: &Json, num_defs: usize) -> Option<KeyPartition> {
     // TiDB model.PartitionTypeKey == 4. Do not route while partition DDL is
     // changing the set/order, or when the DDL specifies multiple key columns.
     if p.get("type")?.as_u64()? != 4
         || usize::try_from(p.get("num")?.as_u64()?).ok()? != num_defs
         || p.get("definitions")?.as_array()?.len() != num_defs
-        || ["adding_definitions", "dropping_definitions"]
-            .iter()
-            .any(|name| {
-                p.get(*name)
-                    .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
-            })
+        || partition_ddl_in_flight(p)
     {
         return None;
     }
@@ -991,28 +1656,180 @@ fn ascii_key_partition(meta: &Json, p: &Json, num_defs: usize) -> Option<AsciiKe
         return None;
     };
     let column = key.get("L")?.as_str()?;
-    let col = meta.get("cols")?.as_array()?.iter().find(|c| {
-        c.get("name")
-            .and_then(|n| n.get("L"))
-            .and_then(Json::as_str)
-            == Some(column)
-    })?;
-    let ty = col.get("type")?;
-    // mysql.TypeVarchar == 15; collation keys of non-padded ASCII values are
-    // the bytes themselves for ascii_bin in both legacy and new collations.
-    if ty.get("Tp")?.as_u64()? != 15
-        || ty.get("Charset")?.as_str()? != "ascii"
-        || ty.get("Collate")?.as_str()? != "ascii_bin"
+    find_col_spec(meta, column)
+}
+
+fn range_columns_partition(
+    meta: &Json,
+    p: &Json,
+    num_defs: usize,
+) -> Option<RangeColumnsPartition> {
+    // TiDB model.PartitionTypeRange == 1 with single-column `columns`.
+    if p.get("type")?.as_u64()? != 1 || num_defs < 2 || partition_ddl_in_flight(p) {
+        return None;
+    }
+    let defs = p.get("definitions")?.as_array()?;
+    if defs.len() != num_defs {
+        return None;
+    }
+    let [key] = p.get("columns")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let column = key.get("L")?.as_str()?;
+    let col = find_col_spec(meta, column)?;
+    let bounds = match col.kind {
+        k if k.is_bytes() => {
+            let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(defs.len());
+            for (i, d) in defs.iter().enumerate() {
+                let [expr] = d.get("less_than")?.as_array()?.as_slice() else {
+                    return None;
+                };
+                let s = expr.as_str()?.trim();
+                if s.eq_ignore_ascii_case("maxvalue") {
+                    if i + 1 != defs.len() {
+                        return None;
+                    }
+                    out.push(None);
+                    continue;
+                }
+                if s.len() < 2 || !s.starts_with('\'') || !s.ends_with('\'') {
+                    return None;
+                }
+                let raw = &s.as_bytes()[1..s.len() - 1];
+                if raw.contains(&b'\\') || raw.contains(&b'\'') {
+                    return None;
+                }
+                col.validate_bytes(RouteVal::Bytes(raw))?;
+                if col.kind.is_pad_space() && raw.iter().any(|&c| c < b' ') {
+                    return None;
+                }
+                if let Some(p_bytes) = out.last().and_then(Option::as_deref)
+                    && raw <= p_bytes
+                {
+                    return None;
+                }
+                out.push(Some(raw.to_vec()));
+            }
+            RangeBounds::Bytes(out)
+        }
+        KeyColKind::SignedInt { min, max } => {
+            let mut out: Vec<Option<i64>> = Vec::with_capacity(defs.len());
+            let mut prev: Option<i64> = None;
+            for (i, d) in defs.iter().enumerate() {
+                let [expr] = d.get("less_than")?.as_array()?.as_slice() else {
+                    return None;
+                };
+                let s = expr.as_str()?.trim();
+                if s.eq_ignore_ascii_case("maxvalue") {
+                    if i + 1 != defs.len() {
+                        return None;
+                    }
+                    out.push(None);
+                    continue;
+                }
+                let v = s.parse::<i64>().ok()?;
+                if v < min || v > max || prev.is_some_and(|p_v| v <= p_v) {
+                    return None;
+                }
+                out.push(Some(v));
+                prev = Some(v);
+            }
+            RangeBounds::SignedInt(out)
+        }
+        KeyColKind::UnsignedInt { max } => {
+            let mut out: Vec<Option<u64>> = Vec::with_capacity(defs.len());
+            let mut prev: Option<u64> = None;
+            for (i, d) in defs.iter().enumerate() {
+                let [expr] = d.get("less_than")?.as_array()?.as_slice() else {
+                    return None;
+                };
+                let s = expr.as_str()?.trim();
+                if s.eq_ignore_ascii_case("maxvalue") {
+                    if i + 1 != defs.len() {
+                        return None;
+                    }
+                    out.push(None);
+                    continue;
+                }
+                let u = s.parse::<u64>().ok()?;
+                if u > max || prev.is_some_and(|p_u| u <= p_u) {
+                    return None;
+                }
+                out.push(Some(u));
+                prev = Some(u);
+            }
+            RangeBounds::UnsignedInt(out)
+        }
+        _ => return None,
+    };
+    Some(RangeColumnsPartition { col, bounds })
+}
+
+fn common_handle_prefix(meta: &Json) -> Option<KeyPartition> {
+    if meta.get("is_common_handle").and_then(Json::as_bool) != Some(true)
+        || meta.get("pk_is_handle").and_then(Json::as_bool) == Some(true)
     {
         return None;
     }
-    Some(AsciiKeyPartition {
-        column: column.to_owned(),
-        max_len: usize::try_from(ty.get("Flen")?.as_u64()?).ok()?,
+    let pk = meta.get("index_info")?.as_array()?.iter().find(|idx| {
+        idx.get("is_primary").and_then(Json::as_bool) == Some(true)
+            && idx
+                .get("state")
+                .and_then(Json::as_u64)
+                .is_none_or(|s| s == 5)
+    })?;
+    let first = pk.get("idx_cols")?.as_array()?.first()?;
+    if first.get("length").and_then(Json::as_i64) != Some(-1)
+        || first.get("using_changing_type").and_then(Json::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let col_name = first.get("name")?.get("L")?.as_str()?;
+    let spec = find_col_spec(meta, col_name)?;
+    spec.kind.is_bytes().then_some(spec)
+}
+
+fn hash_partition_col(meta: &Json, p: &Json, num_defs: usize) -> Option<ColRef> {
+    // model.PartitionTypeHash == 2; the expression is a bare public column.
+    let num_ok = p
+        .get("num")
+        .and_then(Json::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .is_none_or(|n| n == num_defs);
+    if p.get("type").and_then(Json::as_u64) != Some(2)
+        || partition_ddl_in_flight(p)
+        || !num_ok
+        || p.get("definitions").and_then(Json::as_array).map(Vec::len) != Some(num_defs)
+    {
+        return None;
+    }
+    let name = p
+        .get("expr")
+        .and_then(Json::as_str)
+        .map(|e| e.trim_matches('`').to_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))?;
+    let cols = meta.get("cols")?.as_array()?;
+    let (idx, c) = cols.iter().enumerate().find(|(_, c)| {
+        is_visible_public_col(c)
+            && c.get("name")
+                .and_then(|n| n.get("L"))
+                .and_then(Json::as_str)
+                == Some(name.as_str())
+    })?;
+    let offset = visible_col_offset(cols, idx)?;
+    let unsigned = c
+        .get("type")
+        .and_then(|t| t.get("Flag"))
+        .and_then(Json::as_u64)
+        .is_some_and(|f| f & 32 != 0);
+    Some(ColRef {
+        name,
+        offset,
+        unsigned,
     })
 }
 
-fn parse_table_meta(meta: &Json) -> io::Result<TableMeta> {
+fn parse_table_meta(meta: &Json) -> io::Result<ParsedTableMeta> {
     let id = meta
         .get("id")
         .and_then(Json::as_i64)
@@ -1021,25 +1838,39 @@ fn parse_table_meta(meta: &Json) -> io::Result<TableMeta> {
     if meta.get("pk_is_handle").and_then(Json::as_bool) == Some(true)
         && let Some(cols) = meta.get("cols").and_then(Json::as_array)
     {
-        for c in cols {
+        for (idx, c) in cols.iter().enumerate() {
+            if !is_visible_public_col(c) {
+                continue;
+            }
             let flag = c
                 .get("type")
                 .and_then(|t| t.get("Flag"))
                 .and_then(Json::as_u64)
                 .unwrap_or(0);
-            if flag & 2 != 0 {
-                handle = c
+            if flag & 2 != 0
+                && let Some(name) = c
                     .get("name")
                     .and_then(|n| n.get("L"))
                     .and_then(Json::as_str)
-                    .map(str::to_owned);
+                && let Some(offset) = visible_col_offset(cols, idx)
+            {
+                handle = Some(ColRef {
+                    name: name.to_owned(),
+                    offset,
+                    unsigned: flag & 32 != 0,
+                });
+                break;
             }
         }
     }
     let mut ids = vec![id];
     let mut hash_col = None;
-    let mut key_partition = None;
-    if let Some(p) = meta.get("partition").filter(|p| !p.is_null()) {
+    let mut kp = None;
+    let mut rcp = None;
+    if let Some(p) = meta
+        .get("partition")
+        .filter(|p| !p.is_null() && p.get("enable").and_then(Json::as_bool) != Some(false))
+    {
         let defs: Vec<i64> = p
             .get("definitions")
             .and_then(Json::as_array)
@@ -1052,33 +1883,43 @@ fn parse_table_meta(meta: &Json) -> io::Result<TableMeta> {
         if !defs.is_empty() {
             ids = defs;
         }
-        key_partition = ascii_key_partition(meta, p, ids.len());
-        // model.PartitionTypeHash == 2; the expression is a bare column.
-        if p.get("type").and_then(Json::as_u64) == Some(2) {
-            hash_col = p
-                .get("expr")
-                .and_then(Json::as_str)
-                .map(|e| e.trim_matches('`').to_lowercase())
-                .filter(|e| e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        }
+        kp = key_partition(meta, p, ids.len());
+        rcp = range_columns_partition(meta, p, ids.len());
+        hash_col = hash_partition_col(meta, p, ids.len());
     }
-    Ok((handle, hash_col, key_partition, ids))
+    let ch_prefix = common_handle_prefix(meta);
+    Ok(ParsedTableMeta {
+        handle_col: handle,
+        hash_partition_col: hash_col,
+        key_partition: kp,
+        range_columns_partition: rcp,
+        common_handle_prefix: ch_prefix,
+        physical_ids: ids,
+    })
 }
 
 fn parse_regions(v: &Json) -> Vec<Region> {
     let mut out = Vec::new();
     if let Some(regions) = v.get("regions").and_then(Json::as_array) {
         for r in regions {
-            let start = r
-                .get("start_key")
-                .and_then(Json::as_str)
-                .and_then(keycodec::from_hex)
-                .unwrap_or_default();
-            let end = r
-                .get("end_key")
-                .and_then(Json::as_str)
-                .and_then(keycodec::from_hex)
-                .unwrap_or_default();
+            let start = match r.get("start_key").and_then(Json::as_str) {
+                None | Some("") => Vec::new(),
+                Some(s) => {
+                    let Some(bytes) = keycodec::from_hex(s) else {
+                        continue;
+                    };
+                    bytes
+                }
+            };
+            let end = match r.get("end_key").and_then(Json::as_str) {
+                None | Some("") => Vec::new(),
+                Some(s) => {
+                    let Some(bytes) = keycodec::from_hex(s) else {
+                        continue;
+                    };
+                    bytes
+                }
+            };
             let leader = r
                 .get("leader")
                 .and_then(|l| l.get("store_id"))
@@ -1156,27 +1997,31 @@ mod tests {
     #[test]
     fn table_meta_parsing() {
         let meta: Json = serde_json::from_str(
-            r#"{"id":112,"pk_is_handle":true,"cols":[{"name":{"O":"id","L":"id"},"type":{"Tp":3,"Flag":4099}},{"name":{"O":"k","L":"k"},"type":{"Tp":3,"Flag":1}}],"partition":null}"#,
+            r#"{"id":112,"pk_is_handle":true,"cols":[{"name":{"O":"id","L":"id"},"offset":0,"type":{"Tp":3,"Flag":4099}},{"name":{"O":"k","L":"k"},"offset":1,"type":{"Tp":3,"Flag":1}}],"partition":null}"#,
         )
         .unwrap_or_default();
-        let (h, p, _, ids) = parse_table_meta(&meta).unwrap_or_default();
-        assert_eq!(h.as_deref(), Some("id"));
-        assert_eq!(p, None);
-        assert_eq!(ids, vec![112]);
+        let parsed = parse_table_meta(&meta).unwrap_or_default();
+        assert_eq!(
+            parsed.handle_col.as_ref().map(|h| h.name.as_str()),
+            Some("id")
+        );
+        assert_eq!(parsed.handle_col.as_ref().map(|h| h.offset), Some(0));
+        assert!(parsed.hash_partition_col.is_none());
+        assert_eq!(parsed.physical_ids, vec![112]);
     }
 
     #[test]
     fn locate_by_ascii_key_partition() -> io::Result<()> {
         let meta = serde_json::json!({
             "id": 99,
-            "cols": [{"name":{"L":"ycsb_key"}, "type":{
+            "cols": [{"name":{"L":"ycsb_key"}, "offset":0, "type":{
                 "Tp":15,"Charset":"ascii","Collate":"ascii_bin","Flen":64
             }}],
             "partition": {"type":4,"num":4,"columns":[{"L":"ycsb_key"}],
                 "definitions":[{"id":100},{"id":200},{"id":300},{"id":400}]}
         });
-        let (_, _, ascii_key_partition, ids) = parse_table_meta(&meta)?;
-        assert!(ascii_key_partition.is_some());
+        let parsed = parse_table_meta(&meta)?;
+        assert!(parsed.key_partition.is_some());
         let r = Router::new(vec![], vec![]);
         r.set_backends(
             (1..=4)
@@ -1198,9 +2043,12 @@ mod tests {
                 TableRoute {
                     handle_col: None,
                     hash_partition_col: None,
-                    ascii_key_partition,
+                    key_partition: parsed.key_partition,
+                    range_columns_partition: None,
+                    common_handle_prefix: None,
                     table_leader: 0,
-                    physicals: ids
+                    physicals: parsed
+                        .physical_ids
                         .into_iter()
                         .zip(1..=4)
                         .map(|(id, leader_store)| Physical {
@@ -1234,7 +2082,488 @@ mod tests {
         );
         let mut unsupported = meta;
         unsupported["cols"][0]["type"]["Collate"] = "ascii_general_ci".into();
-        assert!(parse_table_meta(&unsupported)?.2.is_none());
+        assert!(parse_table_meta(&unsupported)?.key_partition.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn route_statement_key_utf8mb4_0900_bin_and_positional() -> io::Result<()> {
+        let meta = serde_json::json!({
+            "id": 500,
+            "is_common_handle": true,
+            "cols": [
+                {"name":{"L":"user_id"},"offset":0,"type":{"Tp":15,"Charset":"utf8mb4","Collate":"utf8mb4_0900_bin","Flen":255}},
+                {"name":{"L":"gasha_id"},"offset":1,"type":{"Tp":8,"Flag":1}}
+            ],
+            "partition": {
+                "type": 4,
+                "num": 4,
+                "columns": [{"L":"user_id"}],
+                "definitions": [{"id":501},{"id":502},{"id":503},{"id":504}]
+            }
+        });
+        let r = Router::new(vec![], vec![]);
+        r.seed_table_for_test(
+            &[
+                ("s1:4000", 1),
+                ("s2:4000", 2),
+                ("s3:4000", 3),
+                ("s4:4000", 4),
+            ],
+            "gasha",
+            "user_gasha_entry",
+            &meta,
+            &[1, 2, 3, 4],
+        )?;
+
+        // Named INSERT (user_id, gasha_id) with trailing-space NO PAD and UTF-8 bytes.
+        for key in [b"u-123456789".as_slice(), b"u-001 ", "ユーザ-1".as_bytes()] {
+            let expected_store = (crc32fast::hash(key) as usize % 4) + 1;
+            let expected_addr = format!("s{expected_store}:4000");
+            assert_eq!(
+                r.route_statement(
+                    Some("gasha"),
+                    (None, "user_gasha_entry"),
+                    &[],
+                    &[
+                        ("user_id", RouteVal::Bytes(key)),
+                        ("gasha_id", RouteVal::Int(1001)),
+                    ],
+                    &[],
+                ),
+                (Some(expected_addr.clone()), Reason::Partition)
+            );
+            // Positional INSERT INTO user_gasha_entry VALUES (?, 1001, ...).
+            assert_eq!(
+                r.route_statement(
+                    Some("gasha"),
+                    (None, "user_gasha_entry"),
+                    &[],
+                    &[],
+                    &[(0, RouteVal::Bytes(key)), (1, RouteVal::Int(1001))],
+                ),
+                (Some(expected_addr), Reason::Partition)
+            );
+        }
+
+        // Invalid UTF-8 or over-length value falls back to Default ONCE (not per extra column).
+        let before = r.counters.route_default.load(Ordering::Relaxed);
+        assert_eq!(
+            r.route_statement(
+                Some("gasha"),
+                (None, "user_gasha_entry"),
+                &[],
+                &[
+                    ("user_id", RouteVal::Bytes(&[0xff, 0xfe])),
+                    ("gasha_id", RouteVal::Int(1001)),
+                    ("draw_count", RouteVal::Int(1)),
+                ],
+                &[],
+            ),
+            (None, Reason::Default)
+        );
+        assert_eq!(r.counters.route_default.load(Ordering::Relaxed), before + 1);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn route_statement_key_int_and_binary_and_utf8_pad() -> io::Result<()> {
+        let make_router = |meta: &Json| -> io::Result<Arc<Router>> {
+            let r = Router::new(vec![], vec![]);
+            r.seed_table_for_test(
+                &[
+                    ("s1:4000", 1),
+                    ("s2:4000", 2),
+                    ("s3:4000", 3),
+                    ("s4:4000", 4),
+                ],
+                "db",
+                "t",
+                meta,
+                &[1, 2, 3, 4],
+            )?;
+            Ok(r)
+        };
+
+        // Signed BIGINT KEY(k).
+        let signed_meta = serde_json::json!({
+            "id": 10,
+            "cols": [{"name":{"L":"k"},"offset":0,"type":{"Tp":8,"Flag":1}}],
+            "partition": {"type":4,"num":4,"columns":[{"L":"k"}],
+                "definitions":[{"id":11},{"id":12},{"id":13},{"id":14}]}
+        });
+        let r = make_router(&signed_meta)?;
+        for v in [-42i64, 0, 999_999] {
+            let expected = format!(
+                "s{}:4000",
+                (crc32fast::hash(v.to_string().as_bytes()) as usize % 4) + 1
+            );
+            assert_eq!(
+                r.route_statement(
+                    Some("db"),
+                    (None, "t"),
+                    &[],
+                    &[("k", RouteVal::Int(v))],
+                    &[]
+                ),
+                (Some(expected), Reason::Partition)
+            );
+        }
+
+        // Unsigned BIGINT KEY(k) including u64 > i64::MAX.
+        let unsigned_meta = serde_json::json!({
+            "id": 20,
+            "cols": [{"name":{"L":"k"},"offset":0,"type":{"Tp":8,"Flag":33}}],
+            "partition": {"type":4,"num":4,"columns":[{"L":"k"}],
+                "definitions":[{"id":21},{"id":22},{"id":23},{"id":24}]}
+        });
+        let r = make_router(&unsigned_meta)?;
+        let expected = format!(
+            "s{}:4000",
+            (crc32fast::hash(u64::MAX.to_string().as_bytes()) as usize % 4) + 1
+        );
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "t"),
+                &[],
+                &[("k", RouteVal::Uint(u64::MAX))],
+                &[]
+            ),
+            (Some(expected), Reason::Partition)
+        );
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "t"),
+                &[],
+                &[("k", RouteVal::Int(-1))],
+                &[]
+            ),
+            (None, Reason::Default)
+        );
+
+        // VARBINARY KEY(k) accepts arbitrary raw bytes including trailing space and 0xff.
+        let bin_meta = serde_json::json!({
+            "id": 30,
+            "cols": [{"name":{"L":"k"},"offset":0,"type":{"Tp":15,"Charset":"binary","Collate":"binary","Flen":16}}],
+            "partition": {"type":4,"num":4,"columns":[{"L":"k"}],
+                "definitions":[{"id":31},{"id":32},{"id":33},{"id":34}]}
+        });
+        let r = make_router(&bin_meta)?;
+        let raw = &[0xffu8, 0x00, b' '];
+        let expected = format!("s{}:4000", (crc32fast::hash(raw) as usize % 4) + 1);
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "t"),
+                &[],
+                &[("k", RouteVal::Bytes(raw))],
+                &[]
+            ),
+            (Some(expected), Reason::Partition)
+        );
+
+        // utf8mb4_bin (PAD SPACE): accepts non-ASCII without trailing space, declines trailing space.
+        let pad_meta = serde_json::json!({
+            "id": 40,
+            "cols": [{"name":{"L":"k"},"offset":0,"type":{"Tp":15,"Charset":"utf8mb4","Collate":"utf8mb4_bin","Flen":16}}],
+            "partition": {"type":4,"num":4,"columns":[{"L":"k"}],
+                "definitions":[{"id":41},{"id":42},{"id":43},{"id":44}]}
+        });
+        let r = make_router(&pad_meta)?;
+        let utf8 = "ユーザ".as_bytes();
+        let expected = format!("s{}:4000", (crc32fast::hash(utf8) as usize % 4) + 1);
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "t"),
+                &[],
+                &[("k", RouteVal::Bytes(utf8))],
+                &[]
+            ),
+            (Some(expected), Reason::Partition)
+        );
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "t"),
+                &[],
+                &[("k", RouteVal::Bytes(b"abc "))],
+                &[]
+            ),
+            (None, Reason::Default)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn route_statement_range_columns() -> io::Result<()> {
+        let range_meta = serde_json::json!({
+            "id": 600,
+            "cols": [{"name":{"L":"user_id"},"offset":0,"type":{"Tp":15,"Charset":"utf8mb4","Collate":"utf8mb4_0900_bin","Flen":255}}],
+            "partition": {
+                "type": 1,
+                "num": 3,
+                "columns": [{"L":"user_id"}],
+                "definitions": [
+                    {"id":601,"less_than":["'u-33'"]},
+                    {"id":602,"less_than":["'u-66'"]},
+                    {"id":603,"less_than":["MAXVALUE"]}
+                ]
+            }
+        });
+        let r = Router::new(vec![], vec![]);
+        r.seed_table_for_test(
+            &[("s1:4000", 1), ("s2:4000", 2), ("s3:4000", 3)],
+            "db",
+            "r_tbl",
+            &range_meta,
+            &[1, 2, 3],
+        )?;
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "r_tbl"),
+                &[],
+                &[("user_id", RouteVal::Bytes(b"u-12"))],
+                &[]
+            ),
+            (Some("s1:4000".into()), Reason::Partition)
+        );
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "r_tbl"),
+                &[],
+                &[("user_id", RouteVal::Bytes(b"u-33"))],
+                &[]
+            ),
+            (Some("s2:4000".into()), Reason::Partition)
+        );
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "r_tbl"),
+                &[],
+                &[("user_id", RouteVal::Bytes(b"u-99"))],
+                &[]
+            ),
+            (Some("s3:4000".into()), Reason::Partition)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn route_statement_common_handle_prefix() -> io::Result<()> {
+        let ch_meta = serde_json::json!({
+            "id": 642,
+            "pk_is_handle": false,
+            "is_common_handle": true,
+            "cols": [
+                {"name":{"L":"user_id"},"offset":0,"type":{"Tp":15,"Charset":"utf8mb4","Collate":"utf8mb4_0900_bin","Flen":255}},
+                {"name":{"L":"gasha_id"},"offset":1,"type":{"Tp":8,"Flag":1}}
+            ],
+            "index_info": [{
+                "is_primary": true,
+                "state": 5,
+                "idx_cols": [{"name":{"L":"user_id"},"offset":0,"length":-1},{"name":{"L":"gasha_id"},"offset":1,"length":-1}]
+            }],
+            "partition": null
+        });
+        let ch_parsed = parse_table_meta(&ch_meta)?;
+        assert!(ch_parsed.common_handle_prefix.is_some());
+        let split_33 = keycodec::from_hex(
+            "7480000000000002FF825F7201752D3333FF00000000FB038000FF0000000000000000FD",
+        )
+        .unwrap_or_default();
+        let split_66 = keycodec::from_hex(
+            "7480000000000002FF825F7201752D3636FF00000000FB038000FF0000000000000000FD",
+        )
+        .unwrap_or_default();
+        let r = Router::new(vec![], vec![]);
+        r.set_backends(
+            (1..=3)
+                .map(|store_id| Backend {
+                    sql_addr: format!("s{store_id}:4000"),
+                    status_addr: String::new(),
+                    store_id,
+                })
+                .collect(),
+        );
+        r.state
+            .write()
+            .map_err(|_| io::Error::other("router state"))?
+            .tables
+            .entry("db".into())
+            .or_default()
+            .insert(
+                "ch_tbl".into(),
+                TableRoute {
+                    handle_col: None,
+                    hash_partition_col: None,
+                    key_partition: None,
+                    range_columns_partition: None,
+                    common_handle_prefix: ch_parsed.common_handle_prefix,
+                    table_leader: 0,
+                    physicals: vec![Physical {
+                        id: 642,
+                        regions: vec![
+                            Region {
+                                start: vec![],
+                                end: split_33.clone(),
+                                leader_store: 1,
+                            },
+                            Region {
+                                start: split_33,
+                                end: split_66.clone(),
+                                leader_store: 2,
+                            },
+                            Region {
+                                start: split_66,
+                                end: vec![],
+                                leader_store: 3,
+                            },
+                        ],
+                    }],
+                    meta_at: Instant::now(),
+                },
+            );
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "ch_tbl"),
+                &[],
+                &[("user_id", RouteVal::Bytes(b"u-123456789"))],
+                &[]
+            ),
+            (Some("s1:4000".into()), Reason::Point)
+        );
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "ch_tbl"),
+                &[],
+                &[("user_id", RouteVal::Bytes(b"u-436829758"))],
+                &[]
+            ),
+            (Some("s2:4000".into()), Reason::Point)
+        );
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "ch_tbl"),
+                &[],
+                &[("user_id", RouteVal::Bytes(b"u-839846963"))],
+                &[]
+            ),
+            (Some("s3:4000".into()), Reason::Point)
+        );
+        // Straddling prefix 'u-33' conservatively falls back to Default.
+        assert_eq!(
+            r.route_statement(
+                Some("db"),
+                (None, "ch_tbl"),
+                &[],
+                &[("user_id", RouteVal::Bytes(b"u-33"))],
+                &[]
+            ),
+            (None, Reason::Default)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_ddl_hidden_cols_and_cross_db_joins() -> io::Result<()> {
+        // 1. Preceding hidden expression-index column and non-public column must
+        //    not shift VisibleCols() positional offset or overwrite handle_col.
+        let meta = serde_json::json!({
+            "id": 800,
+            "pk_is_handle": true,
+            "cols": [
+                {"name":{"L":"a"},"offset":0,"state":5,"hidden":false,"type":{"Tp":8,"Flag":3}},
+                {"name":{"L":"_v$_idx_0"},"offset":1,"state":5,"hidden":true,"type":{"Tp":8,"Flag":1}},
+                {"name":{"L":"_col$_a_0"},"offset":2,"state":3,"hidden":false,"type":{"Tp":8,"Flag":3}},
+                {"name":{"L":"user_id"},"offset":3,"state":5,"hidden":false,"type":{"Tp":15,"Charset":"utf8mb4","Collate":"utf8mb4_0900_bin","Flen":64}}
+            ],
+            "partition": {
+                "enable": true,
+                "type": 4,
+                "num": 2,
+                "columns": [{"L":"user_id"}],
+                "definitions": [{"id":801},{"id":802}]
+            }
+        });
+        let parsed = parse_table_meta(&meta)?;
+        assert_eq!(
+            parsed.handle_col.as_ref().map(|h| h.name.as_str()),
+            Some("a")
+        );
+        assert_eq!(parsed.handle_col.as_ref().map(|h| h.offset), Some(0));
+        // Visible columns are ["a" (0), "user_id" (1)].
+        assert_eq!(parsed.key_partition.as_ref().map(|k| k.col_offset), Some(1));
+
+        // 2. partition.enable == false falls back to table ID and disables partition routing.
+        let mut disabled = meta.clone();
+        disabled["partition"]["enable"] = false.into();
+        let dp = parse_table_meta(&disabled)?;
+        assert_eq!(dp.physical_ids, vec![800]);
+        assert!(dp.key_partition.is_none());
+
+        // 3. ddl_state / ddl_action / new_partition_ids block partition routing for KEY & HASH.
+        for field in ["ddl_state", "ddl_action"] {
+            let mut in_ddl = meta.clone();
+            in_ddl["partition"][field] = 1.into();
+            assert!(parse_table_meta(&in_ddl)?.key_partition.is_none());
+        }
+        let mut trunc = meta.clone();
+        trunc["partition"]["new_partition_ids"] = serde_json::json!([901]);
+        assert!(parse_table_meta(&trunc)?.key_partition.is_none());
+
+        let hash_ddl = serde_json::json!({
+            "id": 810,
+            "cols": [{"name":{"L":"w_id"},"offset":0,"state":5,"type":{"Tp":8,"Flag":1}}],
+            "partition": {"enable":true,"type":2,"num":2,"expr":"`w_id`","ddl_state":2,"definitions":[{"id":811},{"id":812}]}
+        });
+        assert!(parse_table_meta(&hash_ddl)?.hash_partition_col.is_none());
+
+        // 4. Cross-DB comma join resolves unqualified join table against session default_db.
+        let r = Router::new(vec![], vec![]);
+        let hash_meta = serde_json::json!({
+            "id": 820,
+            "cols": [{"name":{"L":"w_id"},"offset":0,"state":5,"type":{"Tp":8,"Flag":1}}],
+            "partition": {"enable":true,"type":2,"num":2,"expr":"`w_id`","definitions":[{"id":821},{"id":822}]}
+        });
+        r.seed_table_for_test(
+            &[("s1:4000", 1), ("s2:4000", 2)],
+            "app_db",
+            "t2",
+            &hash_meta,
+            &[1, 2],
+        )?;
+        assert_eq!(
+            r.route_statement(
+                Some("app_db"),
+                (Some("other_db"), "t1"),
+                &[(None, "t2")],
+                &[("w_id", RouteVal::Int(1))],
+                &[],
+            ),
+            (Some("s2:4000".into()), Reason::Partition)
+        );
+        // With no session default_db, unqualified join table does NOT inherit other_db.
+        assert_eq!(
+            r.route_statement(
+                None,
+                (Some("other_db"), "t1"),
+                &[(None, "t2")],
+                &[("w_id", RouteVal::Int(1))],
+                &[],
+            ),
+            (None, Reason::Default)
+        );
         Ok(())
     }
 
@@ -1259,8 +2588,14 @@ mod tests {
                 "district".into(),
                 TableRoute {
                     handle_col: None,
-                    hash_partition_col: Some("d_w_id".into()),
-                    ascii_key_partition: None,
+                    hash_partition_col: Some(ColRef {
+                        name: "d_w_id".into(),
+                        offset: 1,
+                        unsigned: false,
+                    }),
+                    key_partition: None,
+                    range_columns_partition: None,
+                    common_handle_prefix: None,
                     physicals: vec![
                         Physical {
                             id: 100,
@@ -1291,9 +2626,20 @@ mod tests {
         assert_eq!(r.locate_partition("tpcc", "district", "d_w_id", 5), None);
         assert_eq!(r.locate_partition("tpcc", "district", "d_id", 3), None);
         assert_eq!(r.locate_partition("tpcc", "missing", "d_w_id", 3), None);
+        // INSERT via route_statement also routes on HASH partition column.
+        assert_eq!(
+            r.route_statement(
+                Some("tpcc"),
+                (None, "district"),
+                &[],
+                &[("d_w_id", RouteVal::Int(3))],
+                &[]
+            ),
+            (Some("s1:1".into()), Reason::Partition)
+        );
         r.drain("s2:1");
         assert_eq!(r.locate_partition("tpcc", "district", "d_w_id", 4), None);
-        assert_eq!(r.counters.route_partition.load(Ordering::Relaxed), 2);
+        assert_eq!(r.counters.route_partition.load(Ordering::Relaxed), 3);
     }
 
     #[test]
@@ -1316,9 +2662,15 @@ mod tests {
             s.tables.entry("test".into()).or_default().insert(
                 "t".into(),
                 TableRoute {
-                    handle_col: Some("id".into()),
+                    handle_col: Some(ColRef {
+                        name: "id".into(),
+                        offset: 0,
+                        unsigned: false,
+                    }),
                     hash_partition_col: None,
-                    ascii_key_partition: None,
+                    key_partition: None,
+                    range_columns_partition: None,
+                    common_handle_prefix: None,
                     physicals: vec![Physical {
                         id: 10,
                         regions: vec![
