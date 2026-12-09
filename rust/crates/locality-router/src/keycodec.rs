@@ -32,6 +32,31 @@ pub fn record_prefix(table_id: i64) -> Vec<u8> {
     k
 }
 
+/// Memcomparable `TiKV` key range `[lo, hi)` covering every `CommonHandle`
+/// record of `table_id` whose leading primary-key column encodes to `col_bytes`
+/// (binary-collation `VARCHAR`/`VARBINARY`, `codec.BytesFlag = 0x01`).
+///
+/// Because [`encode_bytes`] terminates every encoded byte slice with a marker
+/// byte in `0xf7..=0xfe`, incrementing that final byte yields a strict upper
+/// bound for all multi-column handles starting with `col_bytes` without
+/// overlapping any lexicographically greater prefix.
+#[must_use]
+pub fn common_handle_bytes_prefix_range(table_id: i64, col_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let enc_col = encode_bytes(col_bytes);
+    let mut raw = Vec::with_capacity(12 + enc_col.len());
+    raw.push(b't');
+    raw.extend_from_slice(&encode_i64(table_id));
+    raw.extend_from_slice(b"_r");
+    raw.push(0x01); // codec.BytesFlag
+    raw.extend_from_slice(&enc_col);
+    let lo = encode_bytes(&raw);
+    if let Some(last) = raw.last_mut() {
+        *last = last.wrapping_add(1);
+    }
+    let hi = encode_bytes(&raw);
+    (lo, hi)
+}
+
 /// Raw key just after the record range of `table_id` (`t{table_id}_s`).
 #[must_use]
 pub fn record_end(table_id: i64) -> Vec<u8> {
@@ -139,5 +164,38 @@ mod tests {
     fn hex_and_escape() {
         assert_eq!(from_hex("7480ff"), Some(vec![0x74, 0x80, 0xff]));
         assert_eq!(url_escape(&[b't', 0x80, b' ']), "t%80%20");
+    }
+
+    #[test]
+    fn common_handle_bytes_prefix_range_matches_tidb() {
+        // Real TiDB SPLIT TABLE t_ch (id=642) BY ('u-33', 0), ('u-66', 0) PD boundaries:
+        let split_33 =
+            from_hex("7480000000000002FF825F7201752D3333FF00000000FB038000FF0000000000000000FD")
+                .unwrap_or_default();
+        let split_66 =
+            from_hex("7480000000000002FF825F7201752D3636FF00000000FB038000FF0000000000000000FD")
+                .unwrap_or_default();
+
+        // 'u-436829758' falls strictly inside [split_33, split_66).
+        let (lo, hi) = common_handle_bytes_prefix_range(642, b"u-436829758");
+        assert!(lo < hi);
+        assert!(split_33 <= lo && hi <= split_66);
+
+        // 'u-123456789' falls strictly before split_33.
+        let (lo_12, hi_12) = common_handle_bytes_prefix_range(642, b"u-123456789");
+        assert!(lo_12 < hi_12 && hi_12 <= split_33);
+
+        // 'u-839846963' falls strictly after split_66.
+        let (lo_83, hi_83) = common_handle_bytes_prefix_range(642, b"u-839846963");
+        assert!(split_66 <= lo_83 && lo_83 < hi_83);
+
+        // Exact split prefix 'u-33' straddles split_33 (('u-33', -1) < split_33 <= ('u-33', 0)),
+        // so hi > split_33 and lo < split_33 (caller conservatively declines to route).
+        let (lo_eq, hi_eq) = common_handle_bytes_prefix_range(642, b"u-33");
+        assert!(lo_eq < split_33 && hi_eq > split_33);
+
+        // 8-byte exact multiple (trailing marker 0xf7).
+        let (lo_8, hi_8) = common_handle_bytes_prefix_range(642, b"u-444444");
+        assert!(lo_8 < hi_8 && split_33 <= lo_8 && hi_8 <= split_66);
     }
 }

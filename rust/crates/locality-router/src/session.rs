@@ -58,7 +58,7 @@ use tokio::time::timeout;
 
 use crate::classify::{self, Classified, Kill, Kind, Value};
 use crate::kill::{self, SessionHandle};
-use crate::router::{Reason, Router};
+use crate::router::{Reason, RouteVal, Router};
 use crate::wire::{self, HandshakeResponse, PacketConn, PacketKind, cap, cmd, status};
 
 /// Timeout of one backend dial. Linux sends a SYN at 0, 1 and 3 s
@@ -66,8 +66,8 @@ use crate::wire::{self, HandshakeResponse, PacketConn, PacketKind, cap, cmd, sta
 /// out, so two lost SYNs failed the dial. 5 s lets the third SYN complete.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const CLASSIFY_CACHE_LIMIT: usize = 512;
-/// A classified statement and its INSERT point candidates.
-type Entry = (Classified, Vec<(String, Value)>);
+const MAX_PIPELINE_PACKETS: usize = 32;
+const MAX_PIPELINE_BYTES: usize = 32 * 1024;
 
 /// `BackendConn::synced` of a connection whose state is unknown.
 const UNSYNCED: u64 = u64::MAX;
@@ -137,8 +137,8 @@ impl BackendConn {
 /// A binary-protocol prepared statement, owned by the router.
 struct Stmt {
     sql: Vec<u8>,
-    /// Classification and INSERT point candidates.
-    entry: Arc<Entry>,
+    /// Classification of the prepared SQL.
+    entry: Arc<Classified>,
     num_params: usize,
     /// Parameter types from the last `COM_STMT_EXECUTE` that sent them.
     types: Option<Vec<u8>>,
@@ -207,7 +207,7 @@ pub struct Session {
     set_option: Option<Vec<u8>>,
     option_version: u64,
     observed: Observed,
-    cache: HashMap<Vec<u8>, Arc<Entry>>,
+    cache: HashMap<Vec<u8>, Arc<Classified>>,
     handle: Arc<SessionHandle>,
     /// Connection ID the client saw in the handshake.
     client_conn_id: u32,
@@ -554,20 +554,14 @@ impl Session {
 
     // ---- classification and routing -------------------------------------
 
-    fn classify_cached(&mut self, sql: &[u8]) -> Arc<Entry> {
+    fn classify_cached(&mut self, sql: &[u8]) -> Arc<Classified> {
         const MAX_CLASSIFY_CACHE_SQL_LEN: usize = 4096;
         if sql.len() <= MAX_CLASSIFY_CACHE_SQL_LEN
             && let Some(c) = self.cache.get(sql)
         {
             return Arc::clone(c);
         }
-        let c = classify::classify(sql);
-        let cands = if c.kind == Kind::Insert {
-            classify::insert_candidates(sql)
-        } else {
-            Vec::new()
-        };
-        let entry = Arc::new((c, cands));
+        let entry = Arc::new(classify::classify(sql));
         if sql.len() <= MAX_CLASSIFY_CACHE_SQL_LEN {
             if self.cache.len() >= CLASSIFY_CACHE_LIMIT {
                 self.cache.clear();
@@ -580,65 +574,41 @@ impl Session {
     fn route(
         &self,
         c: &Classified,
-        candidates: &[(String, Value)],
-        exec: Option<&[Option<RouteValue<'_>>]>,
+        exec: Option<&[Option<RouteVal<'_>>]>,
     ) -> (Option<String>, Reason) {
-        let Some((db, table)) = &c.table else {
+        let Some((tdb, table)) = &c.table else {
             return (None, Reason::Default);
         };
-        let Some(db) = db.as_deref().or(self.db.as_deref()) else {
+        let Some(default_db) = tdb.as_deref().or(self.db.as_deref()) else {
             return (None, Reason::Default);
         };
-        // Partition groups: an equality on the HASH partition column of any
-        // table of the statement (`FROM customer, warehouse WHERE w_id = ?`)
-        // selects one partition, whose Region is shared by all member tables.
-        for t in std::iter::once(table).chain(c.join_tables.iter().map(|(_, t)| t)) {
-            let tdb = c
-                .join_tables
-                .iter()
-                .find(|(_, n)| n == t)
-                .and_then(|(d, _)| d.as_deref())
-                .unwrap_or(db);
-            for p in &c.points {
-                let addr = match route_value(&p.value, exec) {
-                    Some(RouteValue::Int(v)) => self.router.locate_partition(tdb, t, &p.column, v),
-                    Some(RouteValue::Bytes(v)) if c.join_tables.is_empty() => {
-                        self.router.locate_ascii_key(tdb, t, &p.column, v)
-                    }
-                    _ => None,
-                };
-                if let Some(addr) = addr {
-                    return (Some(addr), Reason::Partition);
-                }
+        let mut named =
+            InlineBuf::<_, INLINE_ROUTE_PARAMS>::new(("", RouteVal::Int(0)), c.points.len());
+        for p in &c.points {
+            if let Some(v) = route_value(&p.value, exec) {
+                named.push((p.column.as_str(), v));
             }
         }
-        for (col, v) in candidates {
-            if let Some(RouteValue::Bytes(v)) = route_value(v, exec)
-                && let Some(addr) = self.router.locate_ascii_key(db, table, col, v)
-            {
-                return (Some(addr), Reason::Partition);
+        let mut positional = InlineBuf::<_, INLINE_ROUTE_PARAMS>::new(
+            (0usize, RouteVal::Int(0)),
+            c.positional_points.len(),
+        );
+        for (idx, v) in &c.positional_points {
+            if let Some(rv) = route_value(v, exec) {
+                positional.push((*idx, rv));
             }
         }
-        let point = c
-            .point
-            .as_ref()
-            .and_then(|p| match route_value(&p.value, exec) {
-                Some(RouteValue::Int(v)) => Some((p.column.as_str(), v)),
-                _ => None,
-            });
-        let (addr, reason) = self.router.locate(db, table, point);
-        if addr.is_none() && !candidates.is_empty() {
-            // INSERT: the first column may not be the handle; try the others.
-            for (col, v) in candidates {
-                if let Some(RouteValue::Int(value)) = route_value(v, exec) {
-                    let (a, r) = self.router.locate(db, table, Some((col, value)));
-                    if r == Reason::Point {
-                        return (a, r);
-                    }
-                }
-            }
+        let mut joins = InlineBuf::<_, INLINE_ROUTE_PARAMS>::new((None, ""), c.join_tables.len());
+        for (jdb, jt) in &c.join_tables {
+            joins.push((jdb.as_deref(), jt.as_str()));
         }
-        (addr, reason)
+        self.router.route_statement(
+            default_db,
+            (tdb.as_deref(), table.as_str()),
+            joins.as_slice(),
+            named.as_slice(),
+            positional.as_slice(),
+        )
     }
 
     /// Closes idle connections to draining backends and, at a transaction
@@ -966,8 +936,7 @@ impl Session {
     // ---- statements -----------------------------------------------------
 
     async fn on_query(&mut self, pkt: &[u8]) -> io::Result<()> {
-        let entry = self.classify_cached(&pkt[1..]);
-        let (c, cands) = (&entry.0, &entry.1);
+        let c = self.classify_cached(&pkt[1..]);
         if let Some(k) = c.kill {
             return self.on_kill(k).await;
         }
@@ -990,7 +959,7 @@ impl Session {
                 }
                 _ => {}
             }
-            let (addr, _) = self.route(c, cands, None);
+            let (addr, _) = self.route(&c, None);
             if addr.is_some() {
                 self.router
                     .counters
@@ -1005,7 +974,7 @@ impl Session {
         if !self.send_with_prelude(pkt).await? {
             return Ok(());
         }
-        self.relay_statement(false, c).await
+        self.relay_statement(false, &c).await
     }
 
     /// `KILL [TIDB] [CONNECTION | QUERY] id`: if `id` belongs to a session of
@@ -1328,8 +1297,17 @@ impl Session {
     /// reads and drops it with `discard`. Returns whether it ended without an
     /// error.
     async fn relay_result(&mut self, cursor: bool, discard: bool) -> io::Result<bool> {
+        self.relay_result_opts(cursor, discard, !discard).await
+    }
+
+    async fn relay_result_opts(
+        &mut self,
+        cursor: bool,
+        discard: bool,
+        flush: bool,
+    ) -> io::Result<bool> {
         let mut p = std::mem::take(&mut self.relay_buf);
-        let res = self.relay_result_into(cursor, discard, &mut p).await;
+        let res = self.relay_result_into(cursor, discard, flush, &mut p).await;
         if p.capacity() > 64 * 1024 {
             p = Vec::with_capacity(4096);
         }
@@ -1342,6 +1320,7 @@ impl Session {
         &mut self,
         cursor: bool,
         discard: bool,
+        flush: bool,
         p: &mut Vec<u8>,
     ) -> io::Result<bool> {
         let deprecate_eof = self.deprecate_eof();
@@ -1439,7 +1418,7 @@ impl Session {
                 }
             }
         }
-        if !discard {
+        if !discard && flush {
             self.client.flush().await?;
         }
         Ok(ok)
@@ -1556,6 +1535,39 @@ impl Session {
         }
     }
 
+    fn ensure_execute_types(&mut self, id: u32, layout: Option<(usize, usize)>, pkt: &mut Vec<u8>) {
+        // A connection that has not seen this statement's parameter types
+        // needs them even when the client omitted them.
+        let Some((at, n)) = layout else {
+            return;
+        };
+        let cur = &mut self.backends[self.cur];
+        if pkt.get(at) == Some(&1) {
+            if !cur.typed.contains(&id) {
+                cur.typed.insert(id);
+            }
+        } else if pkt.get(at) == Some(&0)
+            && !cur.typed.contains(&id)
+            && let Some(types) = self.stmts.get(&id).and_then(|st| st.types.as_deref())
+            && types.len() == 2 * n
+        {
+            pkt[at] = 1;
+            pkt.splice((at + 1)..=at, types.iter().copied());
+            cur.typed.insert(id);
+        }
+    }
+
+    fn can_pipeline_execute(&self, cursor: bool, entry: Option<&Classified>) -> bool {
+        !cursor
+            && !self.sticky
+            && self.backends[self.cur].in_trans()
+            && self.pending_begin.is_none()
+            && self.prelude.is_empty()
+            && self.verify_from.is_none()
+            && !matches!(entry.map(|c| c.kind), Some(Kind::Commit | Kind::Rollback))
+            && self.client.peek_buffered_packet().is_some()
+    }
+
     async fn on_execute(&mut self, pkt: &mut Vec<u8>) -> io::Result<()> {
         if pkt.len() < 10 {
             self.forward(pkt).await?;
@@ -1583,9 +1595,8 @@ impl Session {
         let entry = self.stmts.get(&id).map(|st| Arc::clone(&st.entry));
         let held = self.pending_begin.is_some();
         if (self.at_boundary() || held)
-            && let Some(e) = &entry
+            && let Some(c) = &entry
         {
-            let c = &e.0;
             // Prepared BEGIN / COMMIT / ROLLBACK (sysbench prepares them):
             // same holding rules as for COM_QUERY.
             match c.kind {
@@ -1611,8 +1622,9 @@ impl Session {
             }
             let addr = {
                 let types = self.stmts.get(&id).and_then(|st| st.types.as_deref());
-                let values = layout.and_then(|(at, n)| route_params_fast(pkt, at, n, types));
-                let (addr, _) = self.route(c, &e.1, values.as_ref().map(RouteParams::as_slice));
+                let values =
+                    layout.and_then(|(at, n)| route_params_fast(pkt, at, n, types, c.max_param));
+                let (addr, _) = self.route(c, values.as_ref().map(InlineBuf::as_slice));
                 addr
             };
             if addr.is_some() {
@@ -1627,31 +1639,146 @@ impl Session {
             return Ok(());
         }
         self.map_stmt_id(pkt);
-        // A connection that has not seen this statement's parameter types
-        // needs them even when the client omitted them.
-        if let Some((at, n)) = layout {
-            let cur = &mut self.backends[self.cur];
-            if pkt.get(at) == Some(&1) {
-                if !cur.typed.contains(&id) {
-                    cur.typed.insert(id);
-                }
-            } else if pkt.get(at) == Some(&0)
-                && !cur.typed.contains(&id)
-                && let Some(types) = self.stmts.get(&id).and_then(|st| st.types.as_deref())
-                && types.len() == 2 * n
-            {
-                pkt[at] = 1;
-                pkt.splice((at + 1)..=at, types.iter().copied());
-                cur.typed.insert(id);
-            }
+        self.ensure_execute_types(id, layout, pkt);
+        if self.can_pipeline_execute(cursor, entry.as_deref()) {
+            return self.execute_pipelined_batch(pkt, entry).await;
         }
         if !self.send_with_prelude(pkt).await? {
             return Ok(());
         }
         match entry {
-            Some(e) => self.relay_statement(cursor, &e.0).await,
+            Some(c) => self.relay_statement(cursor, &c).await,
             None => self.relay_result(cursor, false).await.map(|_| ()),
         }
+    }
+
+    /// Consumes and writes the next eligible buffered packet to `cur` as part
+    /// of a pipelined in-transaction batch. Returns `Ok(Some((resp_seq, class, stop)))`
+    /// when a packet was staged, or `Ok(None)` when the batch must end before it.
+    async fn try_stage_pipelined(
+        &mut self,
+        pkt: &mut Vec<u8>,
+        total_bytes: &mut usize,
+    ) -> io::Result<Option<(u8, Option<Arc<Classified>>, bool)>> {
+        let Some(peek) = self.client.peek_buffered_packet() else {
+            return Ok(None);
+        };
+        if *total_bytes + peek.len() + 4 > MAX_PIPELINE_BYTES {
+            return Ok(None);
+        }
+        match peek.first() {
+            Some(&cmd::STMT_EXECUTE) => {
+                if peek.len() < 10 || peek[5] != 0 {
+                    return Ok(None);
+                }
+                let next_id = stmt_id(peek).unwrap_or(0);
+                let Some(&backend_id) = self.backends[self.cur].stmt_ids.get(&next_id) else {
+                    return Ok(None);
+                };
+                let Some(st) = self.stmts.get(&next_id) else {
+                    return Ok(None);
+                };
+                if st.entry.kind == Kind::Begin {
+                    return Ok(None);
+                }
+                let num_params = st.num_params;
+                let next_entry = Arc::clone(&st.entry);
+                let at = 10 + num_params.div_ceil(8);
+                if num_params > 0 {
+                    match peek.get(at) {
+                        Some(&1) => {}
+                        Some(&0) if self.backends[self.cur].typed.contains(&next_id) => {}
+                        _ => return Ok(None),
+                    }
+                }
+                self.client.reset_seq();
+                self.client.read_into(pkt).await?;
+                let resp_seq = self.client.seq;
+                if num_params > 0 && pkt.get(at) == Some(&1) {
+                    if let Some(st) = self.stmts.get_mut(&next_id)
+                        && let Some(t) = pkt.get(at + 1..at + 1 + 2 * num_params)
+                        && st.types.as_deref() != Some(t)
+                    {
+                        st.types = Some(t.to_vec());
+                    }
+                    self.backends[self.cur].typed.insert(next_id);
+                }
+                set_stmt_id(pkt, backend_id);
+                let b = &mut self.backends[self.cur].conn;
+                b.reset_seq();
+                b.write(pkt).await?;
+                *total_bytes += pkt.len() + 4;
+                let stop = matches!(next_entry.kind, Kind::Commit | Kind::Rollback);
+                Ok(Some((resp_seq, Some(next_entry), stop)))
+            }
+            Some(&cmd::QUERY) => {
+                let mut sql_buf = [0u8; 64];
+                let sql_len = peek.len().saturating_sub(1);
+                if sql_len == 0 || sql_len > sql_buf.len() {
+                    return Ok(None);
+                }
+                sql_buf[..sql_len].copy_from_slice(&peek[1..]);
+                let c = self.classify_cached(&sql_buf[..sql_len]);
+                if !matches!(c.kind, Kind::Commit | Kind::Rollback)
+                    || c.dirty
+                    || c.kill.is_some()
+                    || c.use_db.is_some()
+                {
+                    return Ok(None);
+                }
+                self.client.reset_seq();
+                self.client.read_into(pkt).await?;
+                let resp_seq = self.client.seq;
+                let b = &mut self.backends[self.cur].conn;
+                b.reset_seq();
+                b.write(pkt).await?;
+                *total_bytes += pkt.len() + 4;
+                Ok(Some((resp_seq, Some(c), true)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Forwards an already-prepared in-transaction `COM_STMT_EXECUTE` together
+    /// with any complete, eligible packets already buffered from a pipelined
+    /// client (`COM_STMT_EXECUTE` and trailing `COMMIT`/`ROLLBACK`) in one
+    /// backend write/flush and one client flush.
+    async fn execute_pipelined_batch(
+        &mut self,
+        pkt: &mut Vec<u8>,
+        first_entry: Option<Arc<Classified>>,
+    ) -> io::Result<()> {
+        let mut items: Vec<(u8, Option<Arc<Classified>>)> = Vec::with_capacity(16);
+        let mut total_bytes = pkt.len() + 4;
+        {
+            let b = &mut self.backends[self.cur].conn;
+            b.reset_seq();
+            b.write(pkt).await?;
+        }
+        items.push((self.client.seq, first_entry));
+
+        while items.len() < MAX_PIPELINE_PACKETS {
+            let Some((resp_seq, entry, stop)) =
+                self.try_stage_pipelined(pkt, &mut total_bytes).await?
+            else {
+                break;
+            };
+            items.push((resp_seq, entry));
+            if stop {
+                break;
+            }
+        }
+
+        self.backends[self.cur].conn.flush().await?;
+        for (resp_seq, classified) in items {
+            self.client.seq = resp_seq;
+            self.observed = Observed::default();
+            self.relay_result_opts(false, false, false).await?;
+            if let Some(c) = classified {
+                self.after_statement(&c);
+            }
+        }
+        self.client.flush().await
     }
 
     async fn on_close(&mut self, pkt: &[u8]) -> io::Result<()> {
@@ -1892,43 +2019,37 @@ fn states_diff(a: &Json, b: &Json) -> String {
     out.join(", ")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RouteValue<'a> {
-    Int(i64),
-    Bytes(&'a [u8]),
-}
-
 fn route_value<'a>(
     value: &'a Value,
-    params: Option<&[Option<RouteValue<'a>>]>,
-) -> Option<RouteValue<'a>> {
+    params: Option<&[Option<RouteVal<'a>>]>,
+) -> Option<RouteVal<'a>> {
     match value {
-        Value::Literal(n) => Some(RouteValue::Int(*n)),
-        Value::Ascii(s) => Some(RouteValue::Bytes(s)),
+        Value::Literal(n) => Some(RouteVal::Int(*n)),
+        Value::Bytes(s) => Some(RouteVal::Bytes(s)),
         Value::Param(i) => params?.get(*i).copied().flatten(),
     }
 }
 
 const INLINE_ROUTE_PARAMS: usize = 8;
 
-enum RouteParams<'a> {
-    Inline([Option<RouteValue<'a>>; INLINE_ROUTE_PARAMS], usize),
-    Heap(Vec<Option<RouteValue<'a>>>),
+enum InlineBuf<T: Copy, const N: usize> {
+    Inline([T; N], usize),
+    Heap(Vec<T>),
 }
 
-impl<'a> RouteParams<'a> {
-    fn new(n: usize) -> Self {
-        if n <= INLINE_ROUTE_PARAMS {
-            Self::Inline([None; INLINE_ROUTE_PARAMS], 0)
+impl<T: Copy, const N: usize> InlineBuf<T, N> {
+    fn new(fill: T, cap: usize) -> Self {
+        if cap <= N {
+            Self::Inline([fill; N], 0)
         } else {
-            Self::Heap(Vec::with_capacity(n))
+            Self::Heap(Vec::with_capacity(cap))
         }
     }
 
     #[inline]
-    fn push(&mut self, v: Option<RouteValue<'a>>) {
+    fn push(&mut self, v: T) {
         match self {
-            Self::Inline(arr, len) if *len < INLINE_ROUTE_PARAMS => {
+            Self::Inline(arr, len) if *len < N => {
                 arr[*len] = v;
                 *len += 1;
             }
@@ -1943,7 +2064,7 @@ impl<'a> RouteParams<'a> {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[Option<RouteValue<'a>>] {
+    fn as_slice(&self) -> &[T] {
         match self {
             Self::Inline(arr, len) => &arr[..*len],
             Self::Heap(vec) => vec.as_slice(),
@@ -1951,14 +2072,19 @@ impl<'a> RouteParams<'a> {
     }
 }
 
+type RouteParams<'a> = InlineBuf<Option<RouteVal<'a>>, INLINE_ROUTE_PARAMS>;
+
 /// Decodes routing values of `COM_STMT_EXECUTE` without copying string data,
-/// using a stack buffer for up to 8 parameters.
+/// using a stack buffer for up to 8 parameters and stopping once `max_param`
+/// has been decoded.
 fn route_params_fast<'a>(
     pkt: &'a [u8],
     bound_at: usize,
     n: usize,
     cached_types: Option<&[u8]>,
+    max_param: Option<usize>,
 ) -> Option<RouteParams<'a>> {
+    let limit = max_param?.checked_add(1)?.min(n);
     let bitmap = pkt.get(10..10 + n.div_ceil(8))?;
     let bound = *pkt.get(bound_at)?;
     let (types, mut pos) = if bound == 1 {
@@ -1969,23 +2095,23 @@ fn route_params_fast<'a>(
     } else {
         (cached_types?.get(..2 * n)?, bound_at + 1)
     };
-    let mut out = RouteParams::new(n);
-    for i in 0..n {
+    let mut out = RouteParams::new(None, limit);
+    for i in 0..limit {
         if bitmap[i / 8] & (1 << (i % 8)) != 0 {
             out.push(None);
             continue;
         }
         let tp = types[2 * i];
         let unsigned = types[2 * i + 1] & 0x80 != 0;
-        let (v, width): (Option<i64>, usize) = match tp {
+        let (v, width): (Option<RouteVal<'a>>, usize) = match tp {
             0x01 => {
                 let b = *pkt.get(pos)?;
                 (
-                    Some(if unsigned {
+                    Some(RouteVal::Int(if unsigned {
                         i64::from(b)
                     } else {
                         i64::from(b.cast_signed())
-                    }),
+                    })),
                     1,
                 )
             }
@@ -1993,11 +2119,11 @@ fn route_params_fast<'a>(
                 let b = pkt.get(pos..pos + 2)?;
                 let raw = u16::from_le_bytes([b[0], b[1]]);
                 (
-                    Some(if unsigned {
+                    Some(RouteVal::Int(if unsigned {
                         i64::from(raw)
                     } else {
                         i64::from(raw.cast_signed())
-                    }),
+                    })),
                     2,
                 )
             }
@@ -2005,43 +2131,42 @@ fn route_params_fast<'a>(
                 let b = pkt.get(pos..pos + 4)?;
                 let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                 (
-                    Some(if unsigned {
+                    Some(RouteVal::Int(if unsigned {
                         i64::from(raw)
                     } else {
                         i64::from(raw.cast_signed())
-                    }),
+                    })),
                     4,
                 )
             }
             0x08 => {
                 let b = pkt.get(pos..pos + 8)?;
                 let raw = u64::from_le_bytes(b.try_into().ok()?);
-                (
-                    i64::try_from(raw).ok().or(if unsigned {
-                        None
-                    } else {
-                        Some(raw.cast_signed())
-                    }),
-                    8,
-                )
+                let rv = if unsigned {
+                    i64::try_from(raw)
+                        .map(RouteVal::Int)
+                        .unwrap_or(RouteVal::Uint(raw))
+                } else {
+                    RouteVal::Int(raw.cast_signed())
+                };
+                (Some(rv), 8)
             }
             0x04 => (None, 4),
             0x05 => (None, 8),
             0x06 => (None, 0),
             0x07 | 0x0a | 0x0b | 0x0c => (None, 1 + usize::from(*pkt.get(pos)?)),
             _ => {
-                // Length-encoded (strings, decimals, blobs, JSON). Only the
-                // three string types are eligible for an ASCII KEY route.
+                // Length-encoded (strings, blobs, decimals, JSON).
                 let mut p2 = pos;
                 let len = usize::try_from(wire::lenenc_int(pkt, &mut p2)?).ok()?;
                 let end = p2.checked_add(len)?;
                 let bytes = pkt.get(p2..end)?;
-                out.push(matches!(tp, 0x0f | 0xfd | 0xfe).then_some(RouteValue::Bytes(bytes)));
+                out.push(matches!(tp, 0x0f | 0xf9..=0xfe).then_some(RouteVal::Bytes(bytes)));
                 pos = end;
                 continue;
             }
         };
-        out.push(v.map(RouteValue::Int));
+        out.push(v);
         pos += width;
         if pos > pkt.len() {
             return None;
@@ -2056,8 +2181,9 @@ fn route_params<'a>(
     bound_at: usize,
     n: usize,
     cached_types: Option<&[u8]>,
-) -> Option<Vec<Option<RouteValue<'a>>>> {
-    route_params_fast(pkt, bound_at, n, cached_types).map(|p| p.as_slice().to_vec())
+) -> Option<Vec<Option<RouteVal<'a>>>> {
+    let max_param = n.checked_sub(1);
+    route_params_fast(pkt, bound_at, n, cached_types, max_param).map(|p| p.as_slice().to_vec())
 }
 
 #[cfg(test)]
@@ -2114,10 +2240,7 @@ mod tests {
         let at = 10 + 1;
         assert_eq!(
             route_params(&p, at, 2, None),
-            Some(vec![
-                Some(RouteValue::Int(42)),
-                Some(RouteValue::Bytes(b"ab"))
-            ])
+            Some(vec![Some(RouteVal::Int(42)), Some(RouteVal::Bytes(b"ab"))])
         );
         assert_eq!(route_params(&p[..p.len() - 1], at, 2, None), None);
         let types = p[at + 1..at + 5].to_vec();
@@ -2127,7 +2250,7 @@ mod tests {
         p.drain(at + 1..at + 5);
         assert_eq!(
             route_params(&p, at, 2, Some(&types)),
-            Some(vec![None, Some(RouteValue::Bytes(b"ab"))])
+            Some(vec![None, Some(RouteVal::Bytes(b"ab"))])
         );
         assert_eq!(route_params(&p, at, 2, Some(&types[..2])), None);
 
@@ -2146,10 +2269,403 @@ mod tests {
             }
             let got = route_params(&pkt, 10 + bmlen, n, None);
             let want: Vec<_> = (0..n)
-                .map(|i| Some(RouteValue::Int(i64::try_from(i).unwrap_or(0) + 100)))
+                .map(|i| Some(RouteVal::Int(i64::try_from(i).unwrap_or(0) + 100)))
                 .collect();
             assert_eq!(got, Some(want));
         }
+
+        // BLOB (0xfc), STRING (0xfe), unsigned u64 > i64::MAX, and early-stop at max_param=0 on 510 params.
+        let mut wide = vec![0x17, 8, 0, 0, 0, 0, 1, 0, 0, 0];
+        let n = 510usize;
+        let bmlen = n.div_ceil(8);
+        wide.resize(10 + bmlen, 0);
+        wide.push(1);
+        wide.extend_from_slice(&[0xfc, 0x00]); // param 0: BLOB
+        wide.extend_from_slice(&[0x08, 0x80]); // param 1: UNSIGNED LONGLONG
+        for _ in 2..n {
+            wide.extend_from_slice(&[0xfe, 0x00]); // STRING
+        }
+        wide.push(11);
+        wide.extend_from_slice(b"u-123456789");
+        wide.extend_from_slice(&u64::MAX.to_le_bytes());
+        // Intentionally omit remaining 508 parameter values: early stop must succeed without reading them!
+        let early = route_params_fast(&wide, 10 + bmlen, n, None, Some(1));
+        assert_eq!(
+            early.as_ref().map(InlineBuf::as_slice),
+            Some(
+                [
+                    Some(RouteVal::Bytes(b"u-123456789")),
+                    Some(RouteVal::Uint(u64::MAX))
+                ]
+                .as_slice()
+            )
+        );
+        assert!(route_params_fast(&wide, 10 + bmlen, n, None, None).is_none());
+    }
+
+    #[test]
+    fn routes_applibot_gasha_odku_execute_packet() {
+        // Exact first prepared statement from applibot-gasha-repro Scenario 2.
+        let sql = b"INSERT INTO user_gasha_entry (user_id,gasha_id,gasha_entry_id,draw_count,total_draw_count,last_reset_time,last_executed_time,created_time,updated_time,lock_version) VALUES (?,1001,100101,1,1,?,?,?,?,0) ON DUPLICATE KEY UPDATE draw_count=draw_count+1,total_draw_count=total_draw_count+1,last_executed_time=VALUES(last_executed_time),updated_time=VALUES(updated_time),lock_version=lock_version+1";
+        let c = classify::classify(sql);
+        assert_eq!(c.kind, Kind::Insert);
+        assert_eq!(c.table, Some((None, "user_gasha_entry".into())));
+        assert_eq!(c.max_param, Some(4));
+
+        // Exact COM_STMT_EXECUTE payload layout sent by dw_linux_amd64 (5 MYSQL_TYPE_STRING params).
+        let user = b"u-436829758";
+        let ts = b"2026-12-09 10:00:00";
+        let mut pkt = vec![0x17, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0x00, 1];
+        for _ in 0..5 {
+            pkt.extend_from_slice(&[0xfe, 0x00]); // MYSQL_TYPE_STRING
+        }
+        pkt.push(u8::try_from(user.len()).unwrap_or(0));
+        pkt.extend_from_slice(user);
+        for _ in 0..4 {
+            pkt.push(u8::try_from(ts.len()).unwrap_or(0));
+            pkt.extend_from_slice(ts);
+        }
+        let values = route_params_fast(&pkt, 11, 5, None, c.max_param);
+        assert_eq!(
+            values
+                .as_ref()
+                .and_then(|v| v.as_slice().first())
+                .copied()
+                .flatten(),
+            Some(RouteVal::Bytes(user))
+        );
+    }
+
+    /// Mock `MySQL` backend for end-to-end pipelined routing tests.
+    #[allow(clippy::too_many_lines)]
+    async fn spawn_mock_backend(
+        conn_id: u32,
+        exec_log: Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> io::Result<String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let log = Arc::clone(&exec_log);
+                tokio::spawn(async move {
+                    let mut conn = PacketConn::new(stream);
+                    // Minimal MySQL 8.0 greeting with DEPRECATE_EOF + PROTOCOL_41 + PLUGIN_AUTH.
+                    let caps: u32 = cap::PROTOCOL_41
+                        | cap::SECURE_CONNECTION
+                        | cap::PLUGIN_AUTH
+                        | cap::CONNECT_WITH_DB
+                        | cap::DEPRECATE_EOF;
+                    let mut g = Vec::new();
+                    g.push(10); // protocol version
+                    g.extend_from_slice(b"8.0.11-TiDB\0");
+                    g.extend_from_slice(&conn_id.to_le_bytes());
+                    g.extend_from_slice(&[1u8; 8]); // auth-plugin-data-1
+                    g.push(0); // filler
+                    g.extend_from_slice(&((caps & 0xffff) as u16).to_le_bytes());
+                    g.push(45); // charset
+                    g.extend_from_slice(&status::AUTOCOMMIT.to_le_bytes());
+                    g.extend_from_slice(&(((caps >> 16) & 0xffff) as u16).to_le_bytes());
+                    g.push(21); // auth len
+                    g.extend_from_slice(&[0u8; 10]);
+                    g.extend_from_slice(&[2u8; 12]);
+                    g.push(0);
+                    g.extend_from_slice(b"mysql_native_password\0");
+                    conn.seq = 0;
+                    if conn.send(&g).await.is_err() {
+                        return;
+                    }
+                    if conn.read().await.is_err() {
+                        return;
+                    }
+                    // Auth OK.
+                    if conn
+                        .send(&wire::ok_packet(status::AUTOCOMMIT))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut in_trans = false;
+                    let mut next_stmt = 1u32;
+                    loop {
+                        conn.reset_seq();
+                        let Ok(pkt) = conn.read().await else {
+                            break;
+                        };
+                        let Some(&c) = pkt.first() else { break };
+                        let st = status::AUTOCOMMIT | if in_trans { status::IN_TRANS } else { 0 };
+                        match c {
+                            cmd::QUIT => break,
+                            cmd::QUERY => {
+                                let sql = String::from_utf8_lossy(&pkt[1..]).to_uppercase();
+                                if sql.starts_with("SET SESSION TIDB_ONE_SESSION_TRACK")
+                                    || sql.starts_with("SET SESSION_STATES")
+                                {
+                                    let _ = conn.send(&wire::ok_packet(st)).await;
+                                } else if sql == "SHOW SESSION_STATES" {
+                                    // 2-column result set: (states, token).
+                                    let _ = conn.write(&[2]).await;
+                                    let _ = conn
+                                        .write(
+                                            b"\x03def\0\0\0\x01s\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0",
+                                        )
+                                        .await;
+                                    let _ = conn
+                                        .write(
+                                            b"\x03def\0\0\0\x01t\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0",
+                                        )
+                                        .await;
+                                    let mut row = Vec::new();
+                                    row.push(2);
+                                    row.extend_from_slice(b"{}");
+                                    row.push(3);
+                                    row.extend_from_slice(b"tok");
+                                    let _ = conn.write(&row).await;
+                                    let _ = conn
+                                        .write(&[
+                                            0xfe,
+                                            0,
+                                            0,
+                                            (st & 0xff) as u8,
+                                            (st >> 8) as u8,
+                                            0,
+                                            0,
+                                        ])
+                                        .await;
+                                    let _ = conn.flush().await;
+                                } else if sql == "BEGIN" {
+                                    in_trans = true;
+                                    if let Ok(mut guard) = log.lock() {
+                                        guard.push(b'B');
+                                    }
+                                    let _ = conn
+                                        .send(&wire::ok_packet(
+                                            status::AUTOCOMMIT | status::IN_TRANS,
+                                        ))
+                                        .await;
+                                } else if sql == "COMMIT" {
+                                    in_trans = false;
+                                    if let Ok(mut guard) = log.lock() {
+                                        guard.push(b'C');
+                                    }
+                                    let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                                } else {
+                                    let _ = conn.send(&wire::ok_packet(st)).await;
+                                }
+                            }
+                            cmd::STMT_PREPARE => {
+                                let sql = &pkt[1..];
+                                let mut nparams = 0u16;
+                                for &b in sql {
+                                    if b == b'?' {
+                                        nparams = nparams.saturating_add(1);
+                                    }
+                                }
+                                let id = next_stmt;
+                                next_stmt += 1;
+                                let mut ok = vec![0x00];
+                                ok.extend_from_slice(&id.to_le_bytes());
+                                ok.extend_from_slice(&0u16.to_le_bytes()); // ncols
+                                ok.extend_from_slice(&nparams.to_le_bytes());
+                                ok.push(0);
+                                ok.extend_from_slice(&0u16.to_le_bytes());
+                                let _ = conn.write(&ok).await;
+                                for _ in 0..nparams {
+                                    let _ = conn
+                                        .write(
+                                            b"\x03def\0\0\0\x01?\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0",
+                                        )
+                                        .await;
+                                }
+                                let _ = conn.flush().await;
+                            }
+                            cmd::STMT_EXECUTE => {
+                                if let Ok(mut guard) = log.lock() {
+                                    guard.push(b'E');
+                                }
+                                let _ = conn.send(&wire::ok_packet(st)).await;
+                            }
+                            _ => {
+                                let _ = conn.send(&wire::ok_packet(st)).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn pipelined_insert_odku_routes_to_partition_leader_and_batches() -> io::Result<()> {
+        let log1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let addr1 = spawn_mock_backend(101, Arc::clone(&log1)).await?;
+        let addr2 = spawn_mock_backend(102, Arc::clone(&log2)).await?;
+
+        // Configure a 2-partition utf8mb4_0900_bin KEY(user_id) table across store 1 and store 2.
+        let r = Router::new(vec![], vec![]);
+        let meta = serde_json::json!({
+            "id": 700,
+            "cols": [
+                {"name":{"L":"user_id"},"offset":0,"type":{"Tp":15,"Charset":"utf8mb4","Collate":"utf8mb4_0900_bin","Flen":255}},
+                {"name":{"L":"v"},"offset":1,"type":{"Tp":8,"Flag":1}}
+            ],
+            "partition": {
+                "type": 4,
+                "num": 2,
+                "columns": [{"L":"user_id"}],
+                "definitions": [{"id":701},{"id":702}]
+            }
+        });
+        r.seed_table_for_test(
+            &[(&addr1, 1), (&addr2, 2)],
+            "gasha",
+            "user_gasha_entry",
+            &meta,
+            &[1, 2],
+        )?;
+
+        // Pick two user IDs hashing to partition 1 (store 2) and partition 0 (store 1).
+        let u_for_s2 = (0u32..100)
+            .map(|i| format!("u-{i:09}"))
+            .find(|u| crc32fast::hash(u.as_bytes()) as usize % 2 == 1)
+            .unwrap_or_default();
+        let u_for_s1 = (0u32..100)
+            .map(|i| format!("u-{i:09}"))
+            .find(|u| crc32fast::hash(u.as_bytes()) as usize % 2 == 0)
+            .unwrap_or_default();
+
+        // Start proxy session listening on a local port, initially connected to addr1.
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_addr = proxy_listener.local_addr()?;
+        let r2 = Arc::clone(&r);
+        let init_addr = addr1.clone();
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((client_stream, _)) = proxy_listener.accept().await
+                && let Ok(Some(sess)) = Session::handshake(r2, client_stream, init_addr).await
+            {
+                let _ = sess.run().await;
+            }
+        });
+
+        let mut cli = PacketConn::new(TcpStream::connect(proxy_addr).await?);
+        let greeting = cli.read().await?;
+        assert_eq!(greeting.first(), Some(&10));
+        // Minimal handshake response selecting db "gasha".
+        let caps: u32 = cap::PROTOCOL_41
+            | cap::SECURE_CONNECTION
+            | cap::PLUGIN_AUTH
+            | cap::CONNECT_WITH_DB
+            | cap::DEPRECATE_EOF;
+        let mut hs = Vec::new();
+        hs.extend_from_slice(&caps.to_le_bytes());
+        hs.extend_from_slice(&(16u32 << 20).to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&[0u8; 23]);
+        hs.extend_from_slice(b"root\0");
+        hs.push(0); // empty auth
+        hs.extend_from_slice(b"gasha\0");
+        hs.extend_from_slice(b"mysql_native_password\0");
+        cli.seq = 1;
+        cli.send(&hs).await?;
+        let auth_ok = cli.read().await?;
+        assert_eq!(wire::kind(&auth_ok), PacketKind::Ok);
+
+        // Prepare stmt 1 (INSERT ODKU) and stmt 2 (SELECT ROW_COUNT()).
+        let mut prep1 = vec![cmd::STMT_PREPARE];
+        prep1.extend_from_slice(
+            b"INSERT INTO user_gasha_entry (user_id, v) VALUES (?, 1) ON DUPLICATE KEY UPDATE v=v+1",
+        );
+        cli.reset_seq();
+        cli.send(&prep1).await?;
+        let p1_ok = cli.read().await?;
+        assert_eq!(wire::kind(&p1_ok), PacketKind::Ok);
+        let _param_def = cli.read().await?;
+
+        let mut prep2 = vec![cmd::STMT_PREPARE];
+        prep2.extend_from_slice(b"SELECT ROW_COUNT()");
+        cli.reset_seq();
+        cli.send(&prep2).await?;
+        let p2_ok = cli.read().await?;
+        assert_eq!(wire::kind(&p2_ok), PacketKind::Ok);
+
+        let make_exec1 = |user: &str| {
+            let mut p = vec![cmd::STMT_EXECUTE, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0xfe, 0];
+            p.push(u8::try_from(user.len()).unwrap_or(0));
+            p.extend_from_slice(user.as_bytes());
+            p
+        };
+        let exec2 = vec![cmd::STMT_EXECUTE, 2, 0, 0, 0, 0, 1, 0, 0, 0];
+
+        // Send a full pipelined transaction for u_for_s2 (must switch from addr1 -> addr2!):
+        // BEGIN + exec1 + exec2 + exec1 + COMMIT in ONE TCP flush!
+        for pkt in [
+            query_packet(b"BEGIN"),
+            make_exec1(&u_for_s2),
+            exec2.clone(),
+            make_exec1(&u_for_s2),
+            query_packet(b"COMMIT"),
+        ] {
+            cli.reset_seq();
+            cli.write(&pkt).await?;
+        }
+        cli.flush().await?;
+        for _ in 0..5 {
+            let resp = cli.read().await?;
+            assert_eq!(wire::kind(&resp), PacketKind::Ok);
+        }
+
+        // Send a second pipelined transaction for u_for_s1 (must switch warm back to addr1!).
+        for pkt in [
+            query_packet(b"BEGIN"),
+            make_exec1(&u_for_s1),
+            exec2.clone(),
+            query_packet(b"COMMIT"),
+        ] {
+            cli.reset_seq();
+            cli.write(&pkt).await?;
+        }
+        cli.flush().await?;
+        for _ in 0..4 {
+            let resp = cli.read().await?;
+            assert_eq!(wire::kind(&resp), PacketKind::Ok);
+        }
+
+        // Run one more pipelined tx on addr2 (now all statements are warm & prepared on addr2).
+        for pkt in [
+            query_packet(b"BEGIN"),
+            make_exec1(&u_for_s2),
+            exec2,
+            make_exec1(&u_for_s2),
+            query_packet(b"COMMIT"),
+        ] {
+            cli.reset_seq();
+            cli.write(&pkt).await?;
+        }
+        cli.flush().await?;
+        for _ in 0..5 {
+            let resp = cli.read().await?;
+            assert_eq!(wire::kind(&resp), PacketKind::Ok);
+        }
+
+        cli.reset_seq();
+        cli.send(&[cmd::QUIT]).await?;
+        let _ = proxy_task.await;
+
+        assert_eq!(r.counters.route_partition.load(Ordering::Relaxed), 3);
+        assert_eq!(r.counters.txn_routed.load(Ordering::Relaxed), 3);
+        // Backend 2 ran the 2 transactions for u_for_s2: B, E, E, E, C twice.
+        let l2 = log2.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(l2, b"BEEECBEEEC".to_vec());
+        // Backend 1 ran the 1 transaction for u_for_s1: B, E, E, C.
+        let l1 = log1.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(l1, b"BEEC".to_vec());
+        // Check that warm switch happened on tx 2 & 3 (only 1 dial + 2 warm switches).
+        assert_eq!(r.counters.switch_dial.load(Ordering::Relaxed), 1);
+        assert_eq!(r.counters.switch_warm.load(Ordering::Relaxed), 2);
+        Ok(())
     }
 
     #[test]

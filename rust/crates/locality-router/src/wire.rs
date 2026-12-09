@@ -287,6 +287,21 @@ impl PacketConn {
         Ok(!self.reader.fill_buf().await?.is_empty())
     }
 
+    /// Returns the payload of the next complete single-frame packet already
+    /// sitting in the read buffer without performing any I/O.
+    #[must_use]
+    pub fn peek_buffered_packet(&self) -> Option<&[u8]> {
+        let buf = self.reader.buffer();
+        if buf.len() < 4 {
+            return None;
+        }
+        let len = usize::from(buf[0]) | (usize::from(buf[1]) << 8) | (usize::from(buf[2]) << 16);
+        if len == MAX_PACKET || buf.len() < 4 + len {
+            return None;
+        }
+        Some(&buf[4..4 + len])
+    }
+
     /// Queues one logical packet; call [`PacketConn::flush`] to send.
     ///
     /// # Errors
