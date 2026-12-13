@@ -59,14 +59,32 @@ fn want(w: &mut HashSet<(String, String)>, item: (String, String)) {
 }
 
 /// The `TiDB` status API path of a table's schema. Database and table names
-/// come from client SQL (a quoted identifier may hold spaces, `/`, `?` or
-/// CR LF), so they are percent-encoded: `TiDB` decodes them back.
+/// come from client SQL (a quoted identifier may hold spaces, `?`, `#`, `/`
+/// or CR LF), so they are percent-encoded to keep the HTTP request line
+/// well-formed. `TiDB`'s Gorilla `mux` status router matches routes after
+/// percent-decoding the path, so encoded spaces, `?`, `#`, etc. round-trip,
+/// while names containing `/` (or `.` / `..` segments) return 404/301 and
+/// fall back to default (current-backend) routing.
 fn schema_path(db: &str, table: &str) -> String {
     format!(
         "/schema/{}/{}",
         keycodec::url_escape(db.as_bytes()),
         keycodec::url_escape(table.as_bytes())
     )
+}
+
+/// Escapes a Prometheus text-format label value (`\`, `"`, `\n`).
+fn prom_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Why a backend is draining.
@@ -1493,12 +1511,18 @@ impl Router {
                 &format!("kind=\"{kind}\""),
             );
         }
+        self.render_topology_metrics(&mut s);
+        s
+    }
+
+    fn render_topology_metrics(&self, s: &mut String) {
         if let Ok(st) = self.state.read() {
             for b in &st.backends {
                 let _ = writeln!(
                     s,
                     "tiproxy_locality_backend{{addr=\"{}\",store_id=\"{}\"}} 1",
-                    b.sql_addr, b.store_id
+                    prom_escape(&b.sql_addr),
+                    b.store_id
                 );
             }
         }
@@ -1506,7 +1530,8 @@ impl Router {
             for (a, n) in c.iter() {
                 let _ = writeln!(
                     s,
-                    "tiproxy_locality_backend_connections{{addr=\"{a}\"}} {}",
+                    "tiproxy_locality_backend_connections{{addr=\"{}\"}} {}",
+                    prom_escape(a),
                     n.load(Ordering::Relaxed)
                 );
             }
@@ -1515,23 +1540,25 @@ impl Router {
             for (a, d) in d.iter().filter(|(_, d)| d.active()) {
                 let _ = writeln!(
                     s,
-                    "tiproxy_locality_backend_draining{{addr=\"{a}\",requested=\"{}\"}} 1",
+                    "tiproxy_locality_backend_draining{{addr=\"{}\",requested=\"{}\"}} 1",
+                    prom_escape(a),
                     d.api
                 );
             }
         }
         if let Ok(st) = self.state.read() {
             for (db, ts) in &st.tables {
+                let db_esc = prom_escape(db);
                 for (t, r) in ts {
                     let _ = writeln!(
                         s,
-                        "tiproxy_locality_table_leader{{db=\"{db}\",table=\"{t}\"}} {}",
+                        "tiproxy_locality_table_leader{{db=\"{db_esc}\",table=\"{}\"}} {}",
+                        prom_escape(t),
                         r.table_leader
                     );
                 }
             }
         }
-        s
     }
 }
 
@@ -2978,5 +3005,30 @@ mod tests {
             let _ = r.locate("d", &format!("missing{i}"), None);
         }
         assert_eq!(r.wanted.read().map(|w| w.len()).unwrap_or(0), MAX_WANTED);
+    }
+
+    #[test]
+    fn render_metrics_escapes_quoted_identifiers() -> io::Result<()> {
+        let r = Router::new(vec![], vec![]);
+        let meta = serde_json::json!({ "id": 42 });
+        r.seed_table_for_test(
+            &[("127.0.0.1:4000", 1)],
+            "d\"b\\1",
+            "t\"1\nx 9",
+            &meta,
+            &[1],
+        )?;
+        let rendered = r.render_metrics();
+        assert!(
+            rendered
+                .lines()
+                .any(|l| l == r#"tiproxy_locality_table_leader{db="d\"b\\1",table="t\"1\nx 9"} 1"#),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.lines().any(|l| l.starts_with("x 9")),
+            "{rendered}"
+        );
+        Ok(())
     }
 }
