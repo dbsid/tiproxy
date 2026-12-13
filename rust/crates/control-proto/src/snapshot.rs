@@ -739,6 +739,22 @@ impl SnapshotStore {
             .map(|(_, server)| server)
     }
 
+    /// Loads and validates a detached client TLS policy for a process-local
+    /// connection pool, retaining the validated material for reuse.
+    ///
+    /// # Errors
+    ///
+    /// Returns a bounded validation error on invalid policy or material.
+    pub fn prepare_client_tls(
+        &self,
+        field: &str,
+        policy: &TlsPolicy,
+        now: UnixTime,
+    ) -> Result<ValidatedTlsPolicy, SnapshotError> {
+        self.validate_tls(field, Some(policy), now, false)
+            .map(|(client, _)| client)
+    }
+
     /// Phase two: publishes a staged snapshot. The staged token still
     /// holds the store's writer reservation, so **no concurrent writer
     /// can have advanced the store between the phases** — the commit

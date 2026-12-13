@@ -11,10 +11,17 @@ repository.workspace = true
 default = []
 
 [dependencies]
+control-proto = { workspace = true }
 crc32fast = { workspace = true }
+proxy-io = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

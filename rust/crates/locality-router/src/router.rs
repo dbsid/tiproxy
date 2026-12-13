@@ -36,6 +36,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::keycodec;
+use crate::tls::{Stream, TlsConfig};
 
 /// Label that carries the ID of the `TiKV` store embedded in a tidb-one server.
 pub const STORE_ID_LABEL: &str = "tidb_one_store_id";
@@ -686,6 +687,8 @@ pub struct SessionOptions {
     /// After every switch, compare `SHOW SESSION_STATES` of the old and the new
     /// connection (testing only; adds round trips).
     pub verify_session_states: bool,
+    /// TLS identities and trust roots loaded before listening.
+    pub tls: TlsConfig,
 }
 
 impl Default for SessionOptions {
@@ -694,6 +697,7 @@ impl Default for SessionOptions {
             session_track: true,
             pipeline_begin: true,
             verify_session_states: false,
+            tls: TlsConfig::default(),
         }
     }
 }
@@ -984,9 +988,14 @@ impl Router {
     async fn probe_backends(&self) {
         let mut probes = tokio::task::JoinSet::new();
         for b in self.backends() {
+            let tls = self.options.tls.cluster.clone();
             probes.spawn(async move {
                 let ok = matches!(
-                    timeout(PROBE_TIMEOUT, http_get(&b.status_addr, "/status")).await,
+                    timeout(
+                        PROBE_TIMEOUT,
+                        http_get(&b.status_addr, "/status", tls.as_ref())
+                    )
+                    .await,
                     Ok(Ok(_))
                 );
                 (b.sql_addr, ok)
@@ -1300,7 +1309,7 @@ impl Router {
         let mut addrs: Vec<String> = self.backends().into_iter().map(|b| b.status_addr).collect();
         addrs.extend(self.seeds.iter().cloned());
         for a in addrs {
-            match http_get_json(&a, path).await {
+            match http_get_json(&a, path, self.options.tls.cluster.as_ref()).await {
                 Ok(v) => return Ok(v),
                 Err(e) => last = e,
             }
@@ -1311,7 +1320,7 @@ impl Router {
     async fn pd_get(&self, path: &str) -> io::Result<Json> {
         let mut last = io::Error::other("no PD address");
         for a in &self.pd {
-            match http_get_json(a, path).await {
+            match http_get_json(a, path, self.options.tls.cluster.as_ref()).await {
                 Ok(v) => return Ok(v),
                 Err(e) => last = e,
             }
@@ -2001,8 +2010,12 @@ fn parse_regions(v: &Json) -> Vec<Region> {
 }
 
 /// Minimal HTTP/1.1 GET returning a JSON body (handles chunked encoding).
-async fn http_get_json(addr: &str, path: &str) -> io::Result<Json> {
-    let body = timeout(HTTP_TIMEOUT, http_get(addr, path))
+async fn http_get_json(
+    addr: &str,
+    path: &str,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> io::Result<Json> {
+    let body = timeout(HTTP_TIMEOUT, http_get(addr, path, tls))
         .await
         .map_err(|_| {
             io::Error::new(
@@ -2013,7 +2026,11 @@ async fn http_get_json(addr: &str, path: &str) -> io::Result<Json> {
     serde_json::from_slice(&body).map_err(|e| io::Error::other(format!("GET {addr}{path}: {e}")))
 }
 
-async fn http_get(addr: &str, path: &str) -> io::Result<Vec<u8>> {
+async fn http_get(
+    addr: &str,
+    path: &str,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> io::Result<Vec<u8>> {
     // A space or control character would end the request line early and
     // let the rest of `path` become headers or a second request.
     if path.bytes().any(|c| c <= b' ' || c == 0x7f) {
@@ -2022,11 +2039,16 @@ async fn http_get(addr: &str, path: &str) -> io::Result<Vec<u8>> {
             format!("refusing HTTP path {path:?}"),
         ));
     }
-    let mut s = TcpStream::connect(addr).await?;
+    let socket = TcpStream::connect(addr).await?;
+    let mut s = match tls {
+        Some(config) => Stream::connect(socket, addr, config).await?,
+        None => Stream::Plain(socket),
+    };
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     s.write_all(req.as_bytes()).await?;
+    s.flush().await?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).await?;
     let split = buf
@@ -2881,6 +2903,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_pd_and_probes_use_mutual_tls() -> io::Result<()> {
+        let tls = crate::tls::test_config("127.0.0.1", true)?;
+        let server = tls
+            .frontend
+            .clone()
+            .ok_or_else(|| io::Error::other("missing TLS server"))?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let info = json!({"all_servers_info": {"one": {
+            "ip": "127.0.0.1", "listening_port": 4000, "status_port": addr.port()
+        }}})
+        .to_string();
+        let endpoint = tokio::spawn(async move {
+            for (path, body) in [
+                ("/info/all", info.as_str()),
+                ("/status", "{}"),
+                ("/pd/api/v1/regions/key", "{}"),
+            ] {
+                let (socket, _) = listener.accept().await?;
+                let mut stream = Stream::accept(socket, Vec::new(), &server).await?;
+                let mut buf = [0; 512];
+                let n = stream.read(&mut buf).await?;
+                assert!(buf[..n].starts_with(format!("GET {path} HTTP/1.1").as_bytes()));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await?;
+                stream.shutdown().await?;
+            }
+            Ok::<_, io::Error>(())
+        });
+        let r = Router::with_options(
+            vec![addr.to_string()],
+            vec![addr.to_string()],
+            SessionOptions {
+                tls,
+                ..SessionOptions::default()
+            },
+        );
+        r.refresh_backends().await?;
+        r.probe_backends().await;
+        r.pd_get("/pd/api/v1/regions/key").await?;
+        endpoint.await.map_err(io::Error::other)??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn restart_ends_requested_drain() -> io::Result<()> {
         // A status endpoint that can be switched between down and up.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -2993,7 +3063,7 @@ mod tests {
         assert!(!request.contains("\r\nPOST"), "{request:?}");
 
         // Unescaped paths are refused before anything is sent.
-        let err = http_get(&status, "/schema/a b/c").await.err();
+        let err = http_get(&status, "/schema/a b/c", None).await.err();
         assert_eq!(err.map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
         Ok(())
     }

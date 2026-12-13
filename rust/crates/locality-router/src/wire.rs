@@ -5,12 +5,18 @@
 //! or writes itself. Everything else is relayed unchanged.
 
 use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Waker};
+
+use crate::tls::Stream;
+use rustls::{ClientConfig, ServerConfig};
 
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    BufWriter,
 };
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 /// Largest payload of one physical packet.
 pub const MAX_PACKET: usize = 0x00ff_ffff;
@@ -110,8 +116,7 @@ fn invalid(msg: &str) -> io::Error {
 
 /// One side of a `MySQL` connection with buffered, sequence-tracked framing.
 pub struct PacketConn {
-    reader: BufReader<OwnedReadHalf>,
-    writer: BufWriter<OwnedWriteHalf>,
+    io: BufReader<BufWriter<Stream>>,
     /// Sequence number of the next packet to write.
     pub seq: u8,
     /// Remote address, for logging.
@@ -125,13 +130,53 @@ impl PacketConn {
             .peer_addr()
             .map_or_else(|_| "?".to_owned(), |a| a.to_string());
         let _ = stream.set_nodelay(true);
-        let (r, w) = stream.into_split();
+        Self::from_stream(Stream::Plain(stream), 0, peer)
+    }
+
+    fn from_stream(stream: Stream, seq: u8, peer: String) -> Self {
         Self {
-            reader: BufReader::with_capacity(64 << 10, r),
-            writer: BufWriter::with_capacity(64 << 10, w),
-            seq: 0,
+            io: BufReader::with_capacity(64 << 10, BufWriter::with_capacity(64 << 10, stream)),
+            seq,
             peer,
         }
+    }
+
+    /// Consume the plaintext transport, preserving any prefetched `ClientHello`.
+    fn into_plain(self) -> io::Result<(TcpStream, Vec<u8>, u8, String)> {
+        let prefix = self.io.buffer().to_vec();
+        let writer = self.io.into_inner();
+        if !writer.buffer().is_empty() {
+            return Err(invalid("unflushed bytes before TLS"));
+        }
+        let Stream::Plain(socket) = writer.into_inner() else {
+            return Err(invalid("duplicate TLS upgrade"));
+        };
+        Ok((socket, prefix, self.seq, self.peer))
+    }
+
+    pub(crate) async fn accept_tls(self, config: &Arc<ServerConfig>) -> io::Result<Self> {
+        let (socket, prefix, seq, peer) = self.into_plain()?;
+        Ok(Self::from_stream(
+            Stream::accept(socket, prefix, config).await?,
+            seq,
+            peer,
+        ))
+    }
+
+    pub(crate) async fn connect_tls(
+        self,
+        addr: &str,
+        config: &Arc<ClientConfig>,
+    ) -> io::Result<Self> {
+        let (socket, prefix, seq, peer) = self.into_plain()?;
+        if !prefix.is_empty() {
+            return Err(invalid("unexpected bytes before backend TLS handshake"));
+        }
+        Ok(Self::from_stream(
+            Stream::connect(socket, addr, config).await?,
+            seq,
+            peer,
+        ))
     }
 
     /// Reads one logical packet and returns its payload.
@@ -153,14 +198,14 @@ impl PacketConn {
     pub async fn read_into(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         out.clear();
         loop {
-            let buf = self.reader.fill_buf().await?;
+            let buf = self.io.fill_buf().await?;
             if buf.len() >= 4 {
                 let len =
                     usize::from(buf[0]) | (usize::from(buf[1]) << 8) | (usize::from(buf[2]) << 16);
                 if buf.len() >= 4 + len {
                     self.seq = buf[3].wrapping_add(1);
                     out.extend_from_slice(&buf[4..4 + len]);
-                    self.reader.consume(4 + len);
+                    self.io.consume(4 + len);
                     if len < MAX_PACKET {
                         return Ok(());
                     }
@@ -170,7 +215,7 @@ impl PacketConn {
                     continue;
                 }
             }
-            let len = read_physical(&mut self.reader, out, &mut self.seq).await?;
+            let len = read_physical(&mut self.io, out, &mut self.seq).await?;
             if len < MAX_PACKET {
                 return Ok(());
             }
@@ -181,7 +226,7 @@ impl PacketConn {
     }
 
     /// Relays `count` logical packets unchanged from `self` to `dst`, copying
-    /// directly out of `self.reader`'s buffer whenever sequence numbers match
+    /// directly out of `self.io`'s buffer whenever sequence numbers match
     /// and packets are contiguous in the buffer.
     ///
     /// # Errors
@@ -199,7 +244,7 @@ impl PacketConn {
             let mut next_src_seq = self.seq;
             let mut next_dst_seq = dst.seq;
             {
-                let buf = self.reader.fill_buf().await?;
+                let buf = self.io.fill_buf().await?;
                 while relayed < count && buf.len() - span >= 4 {
                     let hdr = &buf[span..span + 4];
                     let len = usize::from(hdr[0])
@@ -214,11 +259,11 @@ impl PacketConn {
                     relayed += 1;
                 }
                 if span > 0 {
-                    dst.writer.write_all(&buf[..span]).await?;
+                    dst.io.write_all(&buf[..span]).await?;
                 }
             }
             if relayed > 0 {
-                self.reader.consume(span);
+                self.io.consume(span);
                 self.seq = next_src_seq;
                 dst.seq = next_dst_seq;
                 count -= relayed;
@@ -232,7 +277,7 @@ impl PacketConn {
     }
 
     /// Relays any buffered single-frame row packets (neither EOF `0xfe` nor
-    /// ERR `0xff`) directly from `self.reader` to `dst.writer` when sequence
+    /// ERR `0xff`) directly from `self.io` to `dst.io` when sequence
     /// numbers match, stopping before the next EOF/ERR or unbuffered frame.
     ///
     /// # Errors
@@ -244,7 +289,7 @@ impl PacketConn {
             let mut next_src_seq = self.seq;
             let mut next_dst_seq = dst.seq;
             {
-                let buf = self.reader.fill_buf().await?;
+                let buf = self.io.fill_buf().await?;
                 while buf.len() - span >= 4 {
                     let hdr = &buf[span..span + 4];
                     let len = usize::from(hdr[0])
@@ -264,13 +309,13 @@ impl PacketConn {
                     span += 4 + len;
                 }
                 if span > 0 {
-                    dst.writer.write_all(&buf[..span]).await?;
+                    dst.io.write_all(&buf[..span]).await?;
                 }
             }
             if span == 0 {
                 return Ok(());
             }
-            self.reader.consume(span);
+            self.io.consume(span);
             self.seq = next_src_seq;
             dst.seq = next_dst_seq;
         }
@@ -284,7 +329,7 @@ impl PacketConn {
     ///
     /// Read errors.
     pub async fn wait_data(&mut self) -> io::Result<bool> {
-        Ok(!self.reader.fill_buf().await?.is_empty())
+        Ok(!self.io.fill_buf().await?.is_empty())
     }
 
     /// Returns whether an idle connection can take a new command, without
@@ -292,34 +337,35 @@ impl PacketConn {
     /// sent anything since the last response. A server that drops an idle
     /// connection (`wait_timeout`, a restart) sends FIN, sometimes after an
     /// error packet; writing a command there succeeds and only the read fails.
-    /// Unsolicited bytes are consumed: the connection is unusable then.
+    /// Unsolicited bytes make the connection unusable.
     ///
     /// It relies on the runtime having seen the FIN, which is the case for
     /// one that arrived while the connection sat idle.
     #[must_use]
     pub fn is_idle_open(&mut self) -> bool {
-        if !self.reader.buffer().is_empty() {
+        if !self.io.buffer().is_empty() {
             return false;
         }
-        let mut b = [0u8; 1];
-        match self.reader.get_ref().try_read(&mut b) {
-            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
-            // End of stream (0) or bytes nobody asked for.
-            Ok(_) => false,
+        if let Stream::Plain(socket) = self.io.get_ref().get_ref() {
+            return matches!(socket.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
         }
+        // Poll above TLS so tickets and fragmented records neither consume
+        // bytes from the raw socket nor make a healthy backend look stale.
+        let mut cx = Context::from_waker(Waker::noop());
+        Pin::new(&mut self.io).poll_fill_buf(&mut cx).is_pending()
     }
 
     /// Returns whether unread bytes are already buffered in the reader.
     #[must_use]
     pub fn has_buffered_data(&self) -> bool {
-        !self.reader.buffer().is_empty()
+        !self.io.buffer().is_empty()
     }
 
     /// Returns the payload of the next complete single-frame packet already
     /// sitting in the read buffer without performing any I/O.
     #[must_use]
     pub fn peek_buffered_packet(&self) -> Option<&[u8]> {
-        let buf = self.reader.buffer();
+        let buf = self.io.buffer();
         if buf.len() < 4 {
             return None;
         }
@@ -347,8 +393,8 @@ impl PacketConn {
                 self.seq,
             ];
             self.seq = self.seq.wrapping_add(1);
-            self.writer.write_all(&header).await?;
-            self.writer.write_all(&rest[..n]).await?;
+            self.io.write_all(&header).await?;
+            self.io.write_all(&rest[..n]).await?;
             rest = &rest[n..];
             if n < MAX_PACKET {
                 return Ok(());
@@ -362,7 +408,7 @@ impl PacketConn {
     ///
     /// Write errors.
     pub async fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush().await
+        self.io.flush().await
     }
 
     /// Writes one packet and flushes.
@@ -644,9 +690,13 @@ pub struct HandshakeResponse {
 }
 
 impl HandshakeResponse {
+    pub(crate) fn flags(p: &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(p.get(..4)?.try_into().ok()?))
+    }
+
     /// Parses a `HandshakeResponse41`.
     pub fn parse(p: &[u8]) -> Option<Self> {
-        let caps = u32::from_le_bytes(p.get(0..4)?.try_into().ok()?);
+        let caps = Self::flags(p)?;
         if caps & cap::PROTOCOL_41 == 0 {
             return None;
         }

@@ -24,6 +24,7 @@ pub mod keycodec;
 pub mod kill;
 pub mod router;
 pub mod session;
+mod tls;
 pub mod wire;
 
 use std::future::Future;
@@ -36,6 +37,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 pub use router::{Router, SessionOptions};
+pub use tls::TlsConfig;
 
 /// First and longest wait after a failed `accept()` (Go's `net/http` uses the
 /// same backoff).
@@ -67,6 +69,7 @@ pub struct Options {
 ///
 /// An unknown flag, a missing or invalid value, or missing required flags.
 pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String> {
+    let mut tls = tls::TlsArgs::default();
     let mut o = Options {
         listen: "0.0.0.0:6000".to_owned(),
         status: None,
@@ -83,7 +86,11 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
             .collect::<Vec<_>>()
     };
     while let Some(flag) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
+        let mut value = || {
+            args.next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
         match flag.as_str() {
             "--listen" => o.listen = value()?,
             "--status" => o.status = Some(value()?),
@@ -102,6 +109,16 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
                 }
                 o.worker_threads = n;
             }
+            "--frontend-tls-cert" => tls.frontend.certificate_path = value()?,
+            "--frontend-tls-key" => tls.frontend.private_key_path = value()?,
+            "--frontend-tls-ca" => tls.frontend.ca_path = value()?,
+            "--require-secure-transport" => tls.require_secure_transport = true,
+            "--backend-tls-ca" => tls.backend.ca_path = value()?,
+            "--backend-tls-cert" => tls.backend.certificate_path = value()?,
+            "--backend-tls-key" => tls.backend.private_key_path = value()?,
+            "--cluster-tls-ca" => tls.cluster.ca_path = value()?,
+            "--cluster-tls-cert" => tls.cluster.certificate_path = value()?,
+            "--cluster-tls-key" => tls.cluster.private_key_path = value()?,
             "--no-session-track" => o.session.session_track = false,
             "--no-pipeline-begin" => o.session.pipeline_begin = false,
             "--verify-session-states" => o.session.verify_session_states = true,
@@ -111,6 +128,7 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
     if o.tidb_status.is_empty() || o.pd.is_empty() {
         return Err("--tidb-status and --pd are required".to_owned());
     }
+    o.session.tls = tls.build().map_err(|e| e.to_string())?;
     Ok(o)
 }
 

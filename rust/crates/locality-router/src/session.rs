@@ -3,8 +3,8 @@
 
 //! One client session with transaction-level backend routing.
 //!
-//! The client authenticates against one backend (relayed byte for byte, so
-//! every auth plugin works). At each transaction boundary the first statement
+//! The client authenticates against one backend. TLS is negotiated independently
+//! on each hop. At each transaction boundary the first statement
 //! of the next transaction picks the backend next to the Region leader of its
 //! first table (by primary-key Region, else the table's affinity leader). A
 //! `BEGIN` is held until that statement arrives.
@@ -319,6 +319,62 @@ fn set_stmt_id(pkt: &mut [u8], id: u32) {
     }
 }
 
+/// Complete the optional `MySQL` `SSLRequest` upgrade before reading credentials.
+async fn read_login(
+    mut client: PacketConn,
+    tls: &crate::TlsConfig,
+) -> io::Result<(PacketConn, Vec<u8>)> {
+    let mut response = client.read().await?;
+    if response.len() == 32
+        && HandshakeResponse::flags(&response).is_some_and(|caps| caps & cap::SSL != 0)
+    {
+        let config = tls
+            .frontend
+            .as_ref()
+            .ok_or_else(|| other("frontend TLS is disabled"))?;
+        client = client.accept_tls(config).await?;
+        response = client.read().await?;
+    } else if tls.require_secure_transport {
+        let err = wire::err_packet(
+            3159,
+            b"HY000",
+            "Connections using insecure transport are prohibited",
+        );
+        client.send(&err).await?;
+        return Err(other("frontend TLS is required"));
+    }
+    Ok((client, response))
+}
+
+/// Send credentials only after establishing the configured transport. This
+/// path is shared by initial login and every session-token migration.
+async fn send_login(
+    mut backend: PacketConn,
+    addr: &str,
+    server_caps: u32,
+    mut response: Vec<u8>,
+    tls: &crate::TlsConfig,
+) -> io::Result<PacketConn> {
+    let header = response
+        .get_mut(..32)
+        .ok_or_else(|| other("short handshake response"))?;
+    let caps =
+        HandshakeResponse::flags(header).ok_or_else(|| other("missing capabilities"))? & !cap::SSL;
+    backend.seq = 1;
+    if let Some(config) = &tls.backend {
+        if server_caps & cap::SSL == 0 {
+            return Err(other(format!("TLS required but not offered by {addr}")));
+        }
+        header[..4].copy_from_slice(&(caps | cap::SSL).to_le_bytes());
+        backend.send(header).await?;
+        backend = backend.connect_tls(addr, config).await?;
+    } else {
+        header[..4].copy_from_slice(&caps.to_le_bytes());
+    }
+    backend.send(&response).await?;
+    Ok(backend)
+}
+
 impl Session {
     /// Authenticates `client` through `backend_addr` and returns the session,
     /// or `None` if the backend rejected the login.
@@ -332,24 +388,25 @@ impl Session {
         backend_addr: String,
     ) -> io::Result<Option<Self>> {
         let mut client = PacketConn::new(client);
-        let (backend_addr, mut backend, mut greeting) =
-            dial_for_session(&router, backend_addr).await?;
+        let (backend_addr, backend, mut greeting) = dial_for_session(&router, backend_addr).await?;
         let g = wire::Greeting::parse(&greeting).ok_or_else(|| other("bad backend greeting"))?;
-        // The router speaks plain, uncompressed MySQL to both sides.
-        let server_caps =
+        let tls = &router.options.tls;
+        let mut server_caps =
             g.capabilities & !(cap::SSL | cap::COMPRESS | cap::ZSTD | cap::QUERY_ATTRIBUTES);
+        if tls.frontend.is_some() {
+            server_caps |= cap::SSL;
+        }
         g.set_capabilities(&mut greeting, server_caps);
         client.seq = 0;
         client.send(&greeting).await?;
-        let resp = client.read().await?;
+        let (mut client, resp) = read_login(client, tls).await?;
         let hs = HandshakeResponse::parse(&resp)
             .ok_or_else(|| other("unsupported handshake response"))?;
-        backend.seq = 1;
-        backend.send(&resp).await?;
-        // Relay the authentication exchange until the backend decides.
+        let mut backend = send_login(backend, &backend_addr, g.capabilities, resp, tls).await?;
+        // Each side tracks its own sequence: only one side may have sent
+        // an SSLRequest. This remains true across auth switch and fast auth.
         let st = loop {
             let p = backend.read().await?;
-            client.seq = backend.seq.wrapping_sub(1);
             client.send(&p).await?;
             match p.first() {
                 Some(0x00) => break wire::ok_status(&p).unwrap_or(status::AUTOCOMMIT),
@@ -357,7 +414,6 @@ impl Session {
                 Some(0x01) if p.get(1) == Some(&0x03) => {} // fast auth OK, server continues
                 _ => {
                     let reply = client.read().await?;
-                    backend.seq = client.seq.wrapping_sub(1);
                     backend.send(&reply).await?;
                 }
             }
@@ -960,8 +1016,8 @@ impl Session {
         let resp = self
             .hs
             .encode(caps, "tidb_session_token", token, db.as_deref());
-        conn.seq = 1;
-        conn.send(&resp).await?;
+        let mut conn =
+            send_login(conn, addr, g.capabilities, resp, &self.router.options.tls).await?;
         loop {
             let p = conn.read().await?;
             match p.first() {
@@ -3310,13 +3366,28 @@ mod tests {
         log: CmdLog,
         idle_close: Option<Duration>,
     ) -> io::Result<String> {
+        spawn_state_backend_tls(first_conn_id, log, idle_close, None).await
+    }
+
+    async fn spawn_state_backend_tls(
+        first_conn_id: u32,
+        log: CmdLog,
+        idle_close: Option<Duration>,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> io::Result<String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?.to_string();
         tokio::spawn(async move {
             let mut conn_id = first_conn_id;
             while let Ok((stream, _)) = listener.accept().await {
                 let log = Arc::clone(&log);
-                tokio::spawn(serve_state_conn(stream, conn_id, log, idle_close));
+                tokio::spawn(serve_state_conn(
+                    stream,
+                    conn_id,
+                    log,
+                    idle_close,
+                    tls.clone(),
+                ));
                 conn_id += 1;
             }
         });
@@ -3370,10 +3441,45 @@ mod tests {
         id: u32,
         log: CmdLog,
         idle_close: Option<Duration>,
+        tls: Option<Arc<rustls::ServerConfig>>,
     ) -> io::Result<()> {
         let mut conn = PacketConn::new(stream);
-        conn.send(&mock_greeting(id)).await?;
-        let hs_pkt = conn.read().await?;
+        let mut greeting = mock_greeting(id);
+        if tls.is_some() {
+            let g = wire::Greeting::parse(&greeting).ok_or_else(|| other("bad greeting"))?;
+            g.set_capabilities(&mut greeting, g.capabilities | cap::SSL);
+        }
+        conn.send(&greeting).await?;
+        let hs_pkt = if let Some(config) = tls {
+            let request = conn.read().await?;
+            assert_eq!(request.len(), 32);
+            assert_eq!(conn.seq, 2);
+            assert_ne!(
+                HandshakeResponse::flags(&request).unwrap_or_default() & cap::SSL,
+                0
+            );
+            conn = conn.accept_tls(&config).await?;
+            let packet = conn.read().await?;
+            assert_eq!(conn.seq, 3);
+            assert_eq!(packet.get(..32), Some(request.as_slice()));
+            if let Some(hs) = parse_mock_handshake(&packet) {
+                if hs.plugin == b"tidb_session_token" {
+                    log_push(&log, format!("{id} TLS session token"));
+                } else {
+                    conn.send(b"\xfemysql_native_password\0").await?;
+                    assert_eq!(conn.read().await?, b"answer");
+                    assert_eq!(conn.seq, 5);
+                }
+            }
+            packet
+        } else {
+            let packet = conn.read().await?;
+            assert_eq!(
+                HandshakeResponse::flags(&packet).unwrap_or_default() & cap::SSL,
+                0
+            );
+            packet
+        };
         let mut cur_user = b"root".to_vec();
         if let Some(hs) = parse_mock_handshake(&hs_pkt) {
             if hs.plugin == b"tidb_session_token"
@@ -3632,8 +3738,15 @@ mod tests {
 
     /// Logs in as root to database `d` through the router at `addr`.
     async fn connect_client(addr: std::net::SocketAddr) -> io::Result<PacketConn> {
+        connect_client_tls(addr, None).await
+    }
+
+    async fn connect_client_tls(
+        addr: std::net::SocketAddr,
+        tls: Option<&Arc<rustls::ClientConfig>>,
+    ) -> io::Result<PacketConn> {
         let mut cli = PacketConn::new(TcpStream::connect(addr).await?);
-        cli.read().await?;
+        let greeting = cli.read().await?;
         let caps: u32 = cap::PROTOCOL_41
             | cap::SECURE_CONNECTION
             | cap::PLUGIN_AUTH
@@ -3645,13 +3758,27 @@ mod tests {
         hs.extend_from_slice(&(16u32 << 20).to_le_bytes());
         hs.push(45);
         hs.extend_from_slice(&[0u8; 23]);
+        if let Some(config) = tls {
+            let g = wire::Greeting::parse(&greeting).ok_or_else(|| other("bad greeting"))?;
+            assert_ne!(g.capabilities & cap::SSL, 0);
+            hs[..4].copy_from_slice(&(caps | cap::SSL).to_le_bytes());
+            cli.send(&hs).await?;
+            cli = cli.connect_tls(&addr.to_string(), config).await?;
+        }
         hs.extend_from_slice(b"root\0");
         hs.push(0);
         hs.extend_from_slice(b"d\0");
         hs.extend_from_slice(b"mysql_native_password\0");
-        cli.seq = 1;
         cli.send(&hs).await?;
-        let ok = cli.read().await?;
+        let mut expected = cli.seq + 1;
+        let mut ok = cli.read().await?;
+        assert_eq!(cli.seq, expected);
+        if ok.first() == Some(&0xfe) {
+            cli.send(b"answer").await?;
+            expected += 2;
+            ok = cli.read().await?;
+            assert_eq!(cli.seq, expected);
+        }
         if wire::kind(&ok) != PacketKind::Ok {
             return Err(other(format!("login: {}", err_text(&ok))));
         }
@@ -3727,6 +3854,144 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         Err(other("the session did not move"))
+    }
+
+    #[tokio::test]
+    async fn tls_independent_hops_auth_switch_and_session_migration() -> io::Result<()> {
+        for (front, back, mutual) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let mut tls = crate::tls::test_config("127.0.0.1", mutual)?;
+            let server = if back { tls.frontend.clone() } else { None };
+            let client = if front { tls.backend.clone() } else { None };
+            if !front {
+                tls.frontend = None;
+            }
+            if !back {
+                tls.backend = None;
+            }
+            let a = spawn_state_backend_tls(98001, new_log(), None, server.clone()).await?;
+            let log = new_log();
+            let b = spawn_state_backend_tls(98002, Arc::clone(&log), None, server).await?;
+            let r = Router::with_options(
+                vec![],
+                vec![],
+                SessionOptions {
+                    tls,
+                    ..SessionOptions::default()
+                },
+            );
+            seed_tables(&r, &[(&a, 1), (&b, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(r, a).await?;
+            let mut cli = connect_client_tls(proxy, client.as_ref()).await?;
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert_eq!(
+                logged(&log)
+                    .iter()
+                    .filter(|s| s.contains("TLS session token"))
+                    .count(),
+                usize::from(back)
+            );
+            assert_eq!(
+                logged(&log)
+                    .iter()
+                    .filter(|s| s.contains("SELECT * FROM t2"))
+                    .count(),
+                2
+            );
+            quit(cli, task).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frontend_tls_can_be_optional_or_required_without_client_cert() -> io::Result<()> {
+        let mut tls = crate::tls::test_config("127.0.0.1", false)?;
+        let client = tls.backend.take();
+        let a = spawn_state_backend(98005, new_log(), None).await?;
+        for required in [false, true] {
+            tls.require_secure_transport = required;
+            let r = Router::with_options(
+                vec![],
+                vec![],
+                SessionOptions {
+                    tls: tls.clone(),
+                    ..SessionOptions::default()
+                },
+            );
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), a.clone()).await?;
+            let login = connect_client(proxy).await;
+            if required {
+                assert!(login.is_err());
+                assert!(task.await.map_err(io::Error::other)?.is_err());
+            } else {
+                quit(login?, task).await;
+            }
+            let (proxy, task) = spawn_proxy(r, a.clone()).await?;
+            let cli = connect_client_tls(proxy, client.as_ref()).await?;
+            quit(cli, task).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn frontend_mtls_rejects_plain_and_missing_or_untrusted_identity() -> io::Result<()> {
+        let tls = crate::tls::test_config("127.0.0.1", true)?;
+        let config = tls
+            .backend
+            .as_ref()
+            .ok_or_else(|| other("missing client policy"))?;
+        let mut no_cert = config.as_ref().clone();
+        let no_identity = crate::tls::test_config("127.0.0.1", false)?
+            .backend
+            .ok_or_else(|| other("missing client config"))?;
+        no_cert.client_auth_cert_resolver = Arc::clone(&no_identity.client_auth_cert_resolver);
+        let mut untrusted = config.as_ref().clone();
+        let other_identity = crate::tls::test_config("127.0.0.1", true)?
+            .backend
+            .ok_or_else(|| other("missing client config"))?;
+        untrusted.client_auth_cert_resolver = Arc::clone(&other_identity.client_auth_cert_resolver);
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                tls,
+                ..SessionOptions::default()
+            },
+        );
+        let a = spawn_state_backend(98101, new_log(), None).await?;
+        for client in [None, Some(Arc::new(no_cert)), Some(Arc::new(untrusted))] {
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), a.clone()).await?;
+            assert!(connect_client_tls(proxy, client.as_ref()).await.is_err());
+            assert!(task.await.map_err(io::Error::other)?.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backend_tls_refuses_plain_and_wrong_san() -> io::Result<()> {
+        let tls = crate::tls::test_config("wrong-name.test", false)?;
+        let wrong_name =
+            spawn_state_backend_tls(98201, new_log(), None, tls.frontend.clone()).await?;
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                tls,
+                ..SessionOptions::default()
+            },
+        );
+        let plain = spawn_state_backend(98202, new_log(), None).await?;
+        for backend in [plain, wrong_name] {
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), backend).await?;
+            assert!(connect_client(proxy).await.is_err());
+            assert!(task.await.map_err(io::Error::other)?.is_err());
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -4333,7 +4598,8 @@ mod tests {
             if let Ok((stream, _)) = listener_b.accept().await {
                 drop(listener_b);
                 let _ =
-                    serve_state_conn(stream, 8200, log_b2, Some(Duration::from_millis(150))).await;
+                    serve_state_conn(stream, 8200, log_b2, Some(Duration::from_millis(150)), None)
+                        .await;
             }
         });
         let r = Router::new(vec![], vec![]);
