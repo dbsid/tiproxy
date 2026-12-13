@@ -1381,6 +1381,7 @@ impl Router {
         if let Some(all) = info.get("all_servers_info").and_then(Json::as_object) {
             for s in all.values() {
                 let ip = s.get("ip").and_then(Json::as_str).unwrap_or("127.0.0.1");
+                let host = join_host(ip);
                 let port = s
                     .get("listening_port")
                     .and_then(Json::as_u64)
@@ -1393,8 +1394,8 @@ impl Router {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
                 backends.push(Backend {
-                    sql_addr: format!("{ip}:{port}"),
-                    status_addr: format!("{ip}:{status}"),
+                    sql_addr: format!("{host}:{port}"),
+                    status_addr: format!("{host}:{status}"),
                     store_id,
                 });
             }
@@ -2093,6 +2094,16 @@ async fn http_get_json(
     })
 }
 
+const MAX_HTTP_RESPONSE_BYTES: usize = 64 << 20;
+
+fn join_host(ip: &str) -> String {
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{ip}]")
+    } else {
+        ip.to_owned()
+    }
+}
+
 async fn http_get(
     addr: &str,
     path: &str,
@@ -2117,7 +2128,13 @@ async fn http_get(
     s.write_all(req.as_bytes()).await?;
     s.flush().await?;
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await?;
+    (&mut s)
+        .take(MAX_HTTP_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .await?;
+    if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(io::Error::other("HTTP response exceeded size limit"));
+    }
     let split = buf
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -3176,6 +3193,62 @@ mod tests {
         r.refresh_backends().await?;
         r.probe_backends().await;
         r.check_pd().await?;
+        endpoint.await.map_err(io::Error::other)??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_brackets_bare_ipv6_hosts_from_info_all() -> io::Result<()> {
+        assert_eq!(join_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(join_host("sql-0.tidb"), "sql-0.tidb");
+        assert_eq!(join_host("::1"), "[::1]");
+        assert_eq!(join_host("[::1]"), "[::1]");
+
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return Ok(());
+        };
+        let tls = crate::tls::test_config("::1", true)?;
+        let server = tls
+            .frontend
+            .clone()
+            .ok_or_else(|| io::Error::other("missing TLS server"))?;
+        let addr = listener.local_addr()?;
+        let info = json!({"all_servers_info": {"one": {
+            "ip": "::1", "listening_port": 4000, "status_port": addr.port()
+        }}})
+        .to_string();
+        let endpoint = tokio::spawn(async move {
+            for (path, body) in [("/info/all", info.as_str()), ("/status", "{}")] {
+                let (socket, _) = listener.accept().await?;
+                let mut stream = Stream::accept(socket, Vec::new(), &server).await?;
+                let mut buf = [0; 512];
+                let n = stream.read(&mut buf).await?;
+                assert!(buf[..n].starts_with(format!("GET {path} HTTP/1.1").as_bytes()));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await?;
+                stream.shutdown().await?;
+            }
+            Ok::<_, io::Error>(())
+        });
+        let r = Router::with_options(
+            vec![addr.to_string()],
+            vec![],
+            SessionOptions {
+                tls,
+                ..SessionOptions::default()
+            },
+        );
+        r.refresh_backends().await?;
+        assert_eq!(r.backends()[0].sql_addr, "[::1]:4000");
+        assert_eq!(
+            r.backends()[0].status_addr,
+            format!("[::1]:{}", addr.port())
+        );
+        r.probe_backends().await;
+        assert!(!r.is_draining("[::1]:4000"));
         endpoint.await.map_err(io::Error::other)??;
         Ok(())
     }
