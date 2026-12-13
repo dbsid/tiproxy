@@ -7,7 +7,7 @@ keeps the previous plaintext behavior.
 | Connection | Enable TLS | Require a client certificate |
 | --- | --- | --- |
 | MySQL client → router | Set `--frontend-tls-cert` and `--frontend-tls-key`. Add `--require-secure-transport` to reject plaintext logins. | Set `--frontend-tls-ca` to verify every client against that CA. This also rejects plaintext logins. |
-| Router → TiDB SQL | Set `--backend-tls-ca`. This applies to first login, migration with a session token, and redial. | Configure TiDB to require client authentication and present the router's `--backend-tls-cert` and `--backend-tls-key`. |
+| Router → TiDB SQL | Set `--backend-tls-ca` to encrypt all backend connections. Add `--backend-tls-mode follow-client` to match each client's transport. | Configure TiDB to require client authentication and present the router's `--backend-tls-cert` and `--backend-tls-key`. |
 | Router → TiDB status and PD | Set `--cluster-tls-ca` to use HTTPS for discovery, schema and Region lookups, and health checks. | Configure the services to require client authentication and set `--cluster-tls-cert` and `--cluster-tls-key`. |
 
 Use PEM files. The router reads and validates the files before it starts
@@ -15,8 +15,37 @@ listening. Restart the router to load new files. The TLS version floor is
 1.2. A configured outbound connection verifies the server chain against its
 CA and checks the DNS name or IP address against the certificate SAN.
 Include the addresses advertised through TiDB's `/info/all` in the appropriate
-certificates. Keep seed addresses in `HOST:PORT` form. Failed TLS handshakes
-end the connection without a plaintext retry.
+certificates. Failed TLS handshakes end the connection without a plaintext retry.
+
+## Backend transport
+
+| `--backend-tls-mode` | Plaintext client | TLS client | Required settings |
+| --- | --- | --- | --- |
+| `disabled` | Plaintext | Plaintext | Omit all backend TLS files. |
+| `required` | TLS | TLS | Backend CA |
+| `follow-client` | Plaintext | TLS | Backend CA and frontend certificate and key |
+
+Omitting the mode preserves the old behavior. A backend CA selects `required`
+and no backend TLS files selects `disabled`. With `follow-client`, the router
+uses the actual frontend handshake to select the transport for every login,
+session-token migration and redial in the session. To allow both client types,
+omit `--require-secure-transport` and `--frontend-tls-ca`, and configure TiDB
+and the relevant SQL accounts to allow plaintext logins.
+
+## Discovery and startup
+
+Both `--pd` and `--tidb-status` accept comma-separated `host:port` seeds and
+HTTP(S) origins. Bare seeds use HTTPS when `--cluster-tls-ca` is set. Explicit
+schemes must agree with that setting. URLs accept an optional trailing slash
+and default to port 443 for HTTPS or 80 for HTTP. Use brackets for IPv6.
+Credentials, non-root paths, queries and fragments are rejected.
+
+Before binding either listener the router probes all PD seeds concurrently
+with a one-Region scan of `/pd/api/v1/regions/key`. One valid response is
+sufficient. Each round allows three seconds for network I/O. If every seed
+fails, the router waits one second and retries once, then exits with the
+endpoint errors. Routing prefers the last working PD and tries the others
+on failure.
 
 ## Example with mutual TLS on all three connections
 
@@ -24,7 +53,7 @@ end the connection without a plaintext retry.
 tiproxy-rs locality-router \
   --listen 0.0.0.0:6000 --status 127.0.0.1:3080 \
   --tidb-status tidb1.example.com:10080,tidb2.example.com:10080 \
-  --pd pd1.example.com:2379 \
+  --pd https://pd1.example.com:2379,https://pd2.example.com:2379 \
   --frontend-tls-cert router.pem --frontend-tls-key router-key.pem \
   --frontend-tls-ca client-ca.pem --require-secure-transport \
   --backend-tls-ca sql-ca.pem \

@@ -13,6 +13,7 @@ default = []
 [dependencies]
 control-proto = { workspace = true }
 crc32fast = { workspace = true }
+http = { workspace = true, features = ["std"] }
 proxy-io = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }

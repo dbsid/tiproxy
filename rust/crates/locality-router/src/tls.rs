@@ -24,7 +24,20 @@ pub struct TlsConfig {
     pub(crate) frontend: Option<Arc<ServerConfig>>,
     pub(crate) require_secure_transport: bool,
     pub(crate) backend: Option<Arc<ClientConfig>>,
+    follow_client: bool,
     pub(crate) cluster: Option<Arc<ClientConfig>>,
+}
+
+impl TlsConfig {
+    /// Resolve once after the frontend handshake. The caller supplies the
+    /// actual transport state, independent of the client's capability flags.
+    pub(crate) fn backend_for(&self, frontend_tls: bool) -> Option<Arc<ClientConfig>> {
+        if self.follow_client && !frontend_tls {
+            None
+        } else {
+            self.backend.clone()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -32,6 +45,7 @@ pub(crate) struct TlsArgs {
     pub frontend: TlsPolicy,
     pub require_secure_transport: bool,
     pub backend: TlsPolicy,
+    pub(crate) backend_mode: Option<String>,
     pub cluster: TlsPolicy,
 }
 
@@ -47,6 +61,35 @@ impl TlsArgs {
                 "--require-secure-transport needs --frontend-tls-cert and --frontend-tls-key",
             ));
         }
+        let follow_client = match (
+            self.backend_mode.as_deref(),
+            !self.backend.ca_path.is_empty(),
+        ) {
+            (None, _) | (Some("disabled"), false) | (Some("required"), true) => false,
+            (Some("disabled"), true) => {
+                return Err(io::Error::other(
+                    "--backend-tls-mode disabled conflicts with --backend-tls-ca",
+                ));
+            }
+            (Some("required" | "follow-client"), false) => {
+                return Err(io::Error::other(
+                    "--backend-tls-mode required or follow-client needs --backend-tls-ca",
+                ));
+            }
+            (Some("follow-client"), true) => {
+                if frontend.is_none() {
+                    return Err(io::Error::other(
+                        "--backend-tls-mode follow-client needs --frontend-tls-cert and --frontend-tls-key",
+                    ));
+                }
+                true
+            }
+            _ => {
+                return Err(io::Error::other(
+                    "--backend-tls-mode must be disabled, required or follow-client",
+                ));
+            }
+        };
         let outbound = |name: &str, policy: &TlsPolicy| {
             if policy.ca_path.is_empty() {
                 if !policy.certificate_path.is_empty() || !policy.private_key_path.is_empty() {
@@ -68,6 +111,7 @@ impl TlsArgs {
             require_secure_transport: self.require_secure_transport
                 || !self.frontend.ca_path.is_empty(),
             backend: outbound("backend", &self.backend)?,
+            follow_client,
             cluster: outbound("cluster", &self.cluster)?,
         })
     }
@@ -159,6 +203,15 @@ impl AsyncWrite for Stream {
 
 #[cfg(test)]
 pub(crate) fn test_config(san: &str, mutual: bool) -> io::Result<TlsConfig> {
+    test_config_with_mode(san, mutual, None)
+}
+
+#[cfg(test)]
+pub(crate) fn test_config_with_mode(
+    san: &str,
+    mutual: bool,
+    mode: Option<&str>,
+) -> io::Result<TlsConfig> {
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
@@ -203,6 +256,9 @@ pub(crate) fn test_config(san: &str, mutual: bool) -> io::Result<TlsConfig> {
             "--cluster-tls-ca",
             &ca,
         ];
+        if let Some(mode) = mode {
+            args.extend(["--backend-tls-mode", mode]);
+        }
         if mutual {
             args.extend([
                 "--frontend-tls-ca",
@@ -228,11 +284,38 @@ pub(crate) fn test_config(san: &str, mutual: bool) -> io::Result<TlsConfig> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn backend_modes_and_legacy_defaults() -> std::io::Result<()> {
+        for extra in ["", "--backend-tls-mode disabled"] {
+            let args = format!("--pd p:1 --tidb-status t:2 {extra}");
+            let tls = crate::parse_options(args.split_whitespace().map(str::to_owned))
+                .map_err(std::io::Error::other)?
+                .session
+                .tls;
+            assert!(tls.backend_for(false).is_none());
+            assert!(tls.backend_for(true).is_none());
+        }
+        for mode in [None, Some("required"), Some("follow-client")] {
+            let tls = super::test_config_with_mode("127.0.0.1", false, mode)?;
+            assert_eq!(
+                tls.backend_for(false).is_some(),
+                mode != Some("follow-client")
+            );
+            assert!(tls.backend_for(true).is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn incomplete_tls_settings_fail_before_listening() {
         for flags in [
             "--require-secure-transport",
             "--frontend-tls-key key",
             "--frontend-tls-ca ca",
+            "--backend-tls-mode unknown",
+            "--backend-tls-mode required",
+            "--backend-tls-mode follow-client",
+            "--backend-tls-mode follow-client --backend-tls-ca ca",
+            "--backend-tls-mode disabled --backend-tls-ca ca",
             "--backend-tls-cert cert --backend-tls-key key",
             "--cluster-tls-cert cert --cluster-tls-key key",
             "--cluster-tls-ca not-a-ca",

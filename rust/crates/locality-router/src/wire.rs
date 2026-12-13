@@ -141,6 +141,10 @@ impl PacketConn {
         }
     }
 
+    pub(crate) fn is_tls(&self) -> bool {
+        matches!(self.io.get_ref().get_ref(), Stream::Secure(_))
+    }
+
     /// Consume the plaintext transport, preserving any prefetched `ClientHello`.
     fn into_plain(self) -> io::Result<(TcpStream, Vec<u8>, u8, String)> {
         let prefix = self.io.buffer().to_vec();
