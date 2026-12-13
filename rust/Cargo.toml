@@ -76,7 +76,7 @@ locality-router = { path = "crates/locality-router", version = "0.1.0" }
 mysql-wire = { path = "crates/mysql-wire", version = "0.1.0" }
 proxy-io = { path = "crates/proxy-io", version = "0.1.0" }
 serde = { version = "=1.0.228", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "=1.0.151", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 session-core = { path = "crates/session-core", version = "0.1.0" }
 prost = { version = "=0.14.1", default-features = false, features = ["derive", "std"] }
 rcgen = { version = "=0.14.9", default-features = false, features = ["pem", "ring"] }
