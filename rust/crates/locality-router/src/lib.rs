@@ -17,13 +17,15 @@
 //!    round robin.
 //!
 //! Run it with `tiproxy-rs locality-router --listen ADDR --status ADDR
-//! --tidb-status HOST:PORT[,..] --pd HOST:PORT[,..]`.
+//! --tidb-status HOST:PORT[,..] --pd HOST:PORT[,..]`. The seeds can also be
+//! HTTP(S) origins matching the cluster TLS settings.
 
 pub mod classify;
 pub mod keycodec;
 pub mod kill;
 pub mod router;
 pub mod session;
+mod tls;
 pub mod wire;
 
 use std::future::Future;
@@ -36,6 +38,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 pub use router::{Router, SessionOptions};
+pub use tls::TlsConfig;
 
 /// First and longest wait after a failed `accept()` (Go's `net/http` uses the
 /// same backoff).
@@ -61,12 +64,64 @@ pub struct Options {
     pub session: SessionOptions,
 }
 
+// Convert each origin to the same host:port used for TCP, the HTTP Host
+// header and TLS name verification. Never discard a conflicting scheme.
+fn cluster_endpoint(value: &str, tls: bool) -> Result<String, &'static str> {
+    let (authority, default_port) = match value.trim().split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => {
+            if !tls {
+                return Err("https:// requires --cluster-tls-ca");
+            }
+            (rest.strip_suffix('/').unwrap_or(rest), Some(443))
+        }
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => {
+            if tls {
+                return Err("http:// conflicts with --cluster-tls-ca");
+            }
+            (rest.strip_suffix('/').unwrap_or(rest), Some(80))
+        }
+        Some(_) => return Err("expected http:// or https://"),
+        None => (value.trim(), None),
+    };
+    if authority.contains(['@', '/', '?', '#']) {
+        return Err("credentials, paths, queries and fragments are not supported");
+    }
+    let addr = authority
+        .parse::<http::uri::Authority>()
+        .map_err(|_| "expected host:port or an HTTP(S) origin")?;
+    let host = addr.host();
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "invalid IPv6 address")?;
+    } else if rustls::pki_types::ServerName::try_from(host).is_err() {
+        return Err("invalid host name");
+    }
+    let port = if host == authority {
+        default_port.ok_or("host:port requires a port")?
+    } else {
+        addr.port_u16().filter(|p| *p != 0).ok_or("invalid port")?
+    };
+    Ok(format!("{host}:{port}"))
+}
+
+fn cluster_endpoints(flag: &str, list: &str, tls: bool) -> Result<Vec<String>, String> {
+    list.split(',')
+        .enumerate()
+        .map(|(i, endpoint)| {
+            // A malformed URI might contain credentials. Report its position only.
+            cluster_endpoint(endpoint, tls)
+                .map_err(|reason| format!("{flag} endpoint {}: {reason}", i + 1))
+        })
+        .collect()
+}
+
 /// Parses `--flag value` pairs.
 ///
 /// # Errors
 ///
 /// An unknown flag, a missing or invalid value, or missing required flags.
 pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String> {
+    let mut tls = tls::TlsArgs::default();
     let mut o = Options {
         listen: "0.0.0.0:6000".to_owned(),
         status: None,
@@ -76,19 +131,19 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
         worker_threads: 1,
         session: SessionOptions::default(),
     };
-    let list = |v: String| {
-        v.split(',')
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
+    let mut tidb_status = String::new();
+    let mut pd = String::new();
     while let Some(flag) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
+        let mut value = || {
+            args.next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
         match flag.as_str() {
             "--listen" => o.listen = value()?,
             "--status" => o.status = Some(value()?),
-            "--tidb-status" => o.tidb_status = list(value()?),
-            "--pd" => o.pd = list(value()?),
+            "--tidb-status" => tidb_status = value()?,
+            "--pd" => pd = value()?,
             "--refresh-ms" => {
                 let ms: u64 = value()?.parse().map_err(|e| format!("--refresh-ms: {e}"))?;
                 o.refresh = Duration::from_millis(ms.max(100));
@@ -102,15 +157,30 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
                 }
                 o.worker_threads = n;
             }
+            "--frontend-tls-cert" => tls.frontend.certificate_path = value()?,
+            "--frontend-tls-key" => tls.frontend.private_key_path = value()?,
+            "--frontend-tls-ca" => tls.frontend.ca_path = value()?,
+            "--require-secure-transport" => tls.require_secure_transport = true,
+            "--backend-tls-mode" => tls.backend_mode = Some(value()?),
+            "--backend-tls-ca" => tls.backend.ca_path = value()?,
+            "--backend-tls-cert" => tls.backend.certificate_path = value()?,
+            "--backend-tls-key" => tls.backend.private_key_path = value()?,
+            "--cluster-tls-ca" => tls.cluster.ca_path = value()?,
+            "--cluster-tls-cert" => tls.cluster.certificate_path = value()?,
+            "--cluster-tls-key" => tls.cluster.private_key_path = value()?,
             "--no-session-track" => o.session.session_track = false,
             "--no-pipeline-begin" => o.session.pipeline_begin = false,
             "--verify-session-states" => o.session.verify_session_states = true,
             other => return Err(format!("unknown flag {other}")),
         }
     }
-    if o.tidb_status.is_empty() || o.pd.is_empty() {
+    if tidb_status.is_empty() || pd.is_empty() {
         return Err("--tidb-status and --pd are required".to_owned());
     }
+    let secure = !tls.cluster.ca_path.is_empty();
+    o.tidb_status = cluster_endpoints("--tidb-status", &tidb_status, secure)?;
+    o.pd = cluster_endpoints("--pd", &pd, secure)?;
+    o.session.tls = tls.build().map_err(|e| e.to_string())?;
     Ok(o)
 }
 
@@ -142,9 +212,12 @@ where
 ///
 /// # Errors
 ///
-/// Failing to bind the listen or status address.
+/// No usable PD Region API, or failing to bind a listen or status address.
 pub async fn run(o: Options) -> io::Result<()> {
-    let router = Router::with_options(o.tidb_status.clone(), o.pd.clone(), o.session.clone());
+    let router = Router::with_options(o.tidb_status, o.pd, o.session);
+    // SQL login needs only TiDB status. Require actual Region lookups to
+    // work before advertising either SQL or management readiness.
+    router.check_pd().await?;
     tokio::spawn(Arc::clone(&router).refresh_loop(o.refresh));
     if let Some(addr) = &o.status {
         let listener = TcpListener::bind(addr).await?;
@@ -334,6 +407,69 @@ mod tests {
         assert_eq!(peer, c.local_addr()?);
         assert_eq!(errors.load(Ordering::Relaxed), 0);
         Ok(())
+    }
+
+    #[test]
+    fn cluster_origins_preserve_ports_and_tls_policy() {
+        assert_eq!(
+            cluster_endpoints(
+                "--pd",
+                "https://pd-0:2379/, pd-1:2381,HTTPS://[::1]:2379,https://pd-2",
+                true
+            ),
+            Ok(vec![
+                "pd-0:2379".to_owned(),
+                "pd-1:2381".to_owned(),
+                "[::1]:2379".to_owned(),
+                "pd-2:443".to_owned()
+            ])
+        );
+        assert_eq!(
+            cluster_endpoint("http://pd/", false),
+            Ok("pd:80".to_owned())
+        );
+        assert_eq!(
+            cluster_endpoint("127.0.0.1:2379", false),
+            Ok("127.0.0.1:2379".to_owned())
+        );
+        assert!(cluster_endpoint("http://pd:2379", true).is_err());
+        assert!(cluster_endpoint("https://pd:2379", false).is_err());
+        for bad in [
+            "",
+            "pd",
+            ":2379",
+            "pd:0",
+            "pd:65536",
+            "[bad]:123",
+            "a b:1",
+            "ftp://pd:2379",
+            "http://",
+            "http://pd:foo",
+            "http://pd:",
+            "http://u@pd:2379",
+            "http://pd:2379/api",
+            "http://pd?query",
+            "http://pd/#fragment",
+        ] {
+            assert!(cluster_endpoint(bad, false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn invalid_pd_origin_identifies_flag_and_position_without_echoing_userinfo() {
+        let args = [
+            "--tidb-status",
+            "t:2",
+            "--pd",
+            "p:1,http://name:private@p:2",
+        ];
+        let err = parse_options(args.into_iter().map(str::to_owned))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            err.contains("--pd endpoint 2") && !err.contains("private"),
+            "{err}"
+        );
     }
 
     #[test]

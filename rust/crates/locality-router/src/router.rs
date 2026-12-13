@@ -36,6 +36,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::keycodec;
+use crate::tls::{Stream, TlsConfig};
 
 /// Label that carries the ID of the `TiKV` store embedded in a tidb-one server.
 pub const STORE_ID_LABEL: &str = "tidb_one_store_id";
@@ -686,6 +687,8 @@ pub struct SessionOptions {
     /// After every switch, compare `SHOW SESSION_STATES` of the old and the new
     /// connection (testing only; adds round trips).
     pub verify_session_states: bool,
+    /// TLS identities and trust roots loaded before listening.
+    pub tls: TlsConfig,
 }
 
 impl Default for SessionOptions {
@@ -694,6 +697,7 @@ impl Default for SessionOptions {
             session_track: true,
             pipeline_begin: true,
             verify_session_states: false,
+            tls: TlsConfig::default(),
         }
     }
 }
@@ -702,6 +706,8 @@ impl Default for SessionOptions {
 pub struct Router {
     seeds: Vec<String>,
     pd: Vec<String>,
+    /// Try the last healthy PD first when refreshing the next table.
+    preferred_pd: AtomicUsize,
     state: RwLock<State>,
     wanted: RwLock<HashSet<(String, String)>>,
     rr: AtomicUsize,
@@ -733,6 +739,7 @@ impl Router {
         Arc::new(Self {
             seeds,
             pd,
+            preferred_pd: AtomicUsize::new(0),
             state: RwLock::new(State::default()),
             wanted: RwLock::new(HashSet::new()),
             rr: AtomicUsize::new(0),
@@ -984,9 +991,14 @@ impl Router {
     async fn probe_backends(&self) {
         let mut probes = tokio::task::JoinSet::new();
         for b in self.backends() {
+            let tls = self.options.tls.cluster.clone();
             probes.spawn(async move {
                 let ok = matches!(
-                    timeout(PROBE_TIMEOUT, http_get(&b.status_addr, "/status")).await,
+                    timeout(
+                        PROBE_TIMEOUT,
+                        http_get(&b.status_addr, "/status", tls.as_ref())
+                    )
+                    .await,
                     Ok(Ok(_))
                 );
                 (b.sql_addr, ok)
@@ -1300,19 +1312,63 @@ impl Router {
         let mut addrs: Vec<String> = self.backends().into_iter().map(|b| b.status_addr).collect();
         addrs.extend(self.seeds.iter().cloned());
         for a in addrs {
-            match http_get_json(&a, path).await {
+            match http_get_json(&a, path, self.options.tls.cluster.as_ref()).await {
                 Ok(v) => return Ok(v),
-                Err(e) => last = e,
+                Err(e) => last = io::Error::new(e.kind(), format!("GET {a}{path}: {e}")),
             }
         }
         Err(last)
     }
 
-    async fn pd_get(&self, path: &str) -> io::Result<Json> {
+    /// Check the Region API before listening. PD may still be bootstrapping,
+    /// so retry once. Each round is bounded by one HTTP timeout, regardless of
+    /// how many PD addresses are unreachable.
+    pub(crate) async fn check_pd(&self) -> io::Result<()> {
+        if self.pd.is_empty() {
+            return Err(io::Error::other("no PD address"));
+        }
+        if self.check_pd_once().await.is_err() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.check_pd_once().await?;
+        }
+        Ok(())
+    }
+
+    async fn check_pd_once(&self) -> io::Result<()> {
+        let mut probes = tokio::task::JoinSet::new();
+        for (index, addr) in self.pd.iter().enumerate() {
+            let addr = addr.clone();
+            let tls = self.options.tls.cluster.clone();
+            probes.spawn(async move { (index, pd_regions(&addr, "", "", 1, tls.as_ref()).await) });
+        }
+        let mut errors = Vec::new();
+        while let Some(result) = probes.join_next().await {
+            let (index, result) = result.map_err(io::Error::other)?;
+            match result {
+                Ok(_) => {
+                    self.preferred_pd.store(index, Ordering::Relaxed);
+                    return Ok(()); // Dropping the set cancels outstanding probes.
+                }
+                Err(e) => errors.push(e.to_string()),
+            }
+        }
+        Err(io::Error::other(format!(
+            "PD Region API check failed: {}",
+            errors.join("; ")
+        )))
+    }
+
+    async fn table_regions(&self, start: &str, end: &str) -> io::Result<Vec<Region>> {
+        let first = self.preferred_pd.load(Ordering::Relaxed);
         let mut last = io::Error::other("no PD address");
-        for a in &self.pd {
-            match http_get_json(a, path).await {
-                Ok(v) => return Ok(v),
+        for offset in 0..self.pd.len() {
+            let index = (first + offset) % self.pd.len();
+            let addr = &self.pd[index];
+            match pd_regions(addr, start, end, 4096, self.options.tls.cluster.as_ref()).await {
+                Ok(regions) => {
+                    self.preferred_pd.store(index, Ordering::Relaxed);
+                    return Ok(regions);
+                }
                 Err(e) => last = e,
             }
         }
@@ -1325,6 +1381,7 @@ impl Router {
         if let Some(all) = info.get("all_servers_info").and_then(Json::as_object) {
             for s in all.values() {
                 let ip = s.get("ip").and_then(Json::as_str).unwrap_or("127.0.0.1");
+                let host = join_host(ip);
                 let port = s
                     .get("listening_port")
                     .and_then(Json::as_u64)
@@ -1337,8 +1394,8 @@ impl Router {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
                 backends.push(Backend {
-                    sql_addr: format!("{ip}:{port}"),
-                    status_addr: format!("{ip}:{status}"),
+                    sql_addr: format!("{host}:{port}"),
+                    status_addr: format!("{host}:{status}"),
                     store_id,
                 });
             }
@@ -1411,14 +1468,9 @@ impl Router {
         for id in parsed.physical_ids {
             let start = keycodec::url_escape(&keycodec::encode_bytes(&keycodec::table_prefix(id)));
             let end = keycodec::url_escape(&keycodec::encode_bytes(&keycodec::table_end(id)));
-            let v = self
-                .pd_get(&format!(
-                    "/pd/api/v1/regions/key?key={start}&end_key={end}&limit=4096"
-                ))
-                .await?;
             physicals.push(Physical {
                 id,
-                regions: parse_regions(&v),
+                regions: self.table_regions(&start, &end).await?,
             });
         }
         let mut leaders = physicals
@@ -1962,58 +2014,101 @@ fn parse_table_meta(meta: &Json) -> io::Result<ParsedTableMeta> {
     })
 }
 
-fn parse_regions(v: &Json) -> Vec<Region> {
-    let mut out = Vec::new();
-    if let Some(regions) = v.get("regions").and_then(Json::as_array) {
-        for r in regions {
-            let start = match r.get("start_key").and_then(Json::as_str) {
-                None | Some("") => Vec::new(),
-                Some(s) => {
-                    let Some(bytes) = keycodec::from_hex(s) else {
-                        continue;
-                    };
-                    bytes
-                }
-            };
-            let end = match r.get("end_key").and_then(Json::as_str) {
-                None | Some("") => Vec::new(),
-                Some(s) => {
-                    let Some(bytes) = keycodec::from_hex(s) else {
-                        continue;
-                    };
-                    bytes
-                }
-            };
-            let leader = r
-                .get("leader")
-                .and_then(|l| l.get("store_id"))
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            out.push(Region {
-                start,
-                end,
-                leader_store: leader,
-            });
+/// Both startup and table refreshes use PD's read-only range scan, including
+/// the same cluster identity and response validation.
+async fn pd_regions(
+    addr: &str,
+    start: &str,
+    end: &str,
+    limit: usize,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> io::Result<Vec<Region>> {
+    let path = format!("/pd/api/v1/regions/key?key={start}&end_key={end}&limit={limit}");
+    http_get_json(addr, &path, tls)
+        .await
+        .and_then(|v| parse_regions(&v, limit))
+        .map_err(|e| io::Error::new(e.kind(), format!("PD {addr}: {e}")))
+}
+
+fn parse_regions(v: &Json, limit: usize) -> io::Result<Vec<Region>> {
+    let regions = v
+        .get("regions")
+        .and_then(Json::as_array)
+        .ok_or_else(|| io::Error::other("expected a regions array"))?;
+    if v.get("count").and_then(Json::as_u64) != Some(regions.len() as u64) || regions.len() > limit
+    {
+        return Err(io::Error::other("invalid Region count"));
+    }
+    let mut out = Vec::with_capacity(regions.len());
+    for r in regions {
+        if r.get("id").and_then(Json::as_u64).unwrap_or(0) == 0 {
+            return Err(io::Error::other("invalid Region ID"));
         }
+        let key = |name: &str| {
+            r.get(name)
+                .and_then(Json::as_str)
+                .and_then(keycodec::from_hex)
+                .ok_or_else(|| io::Error::other(format!("invalid Region {name}")))
+        };
+        let start = key("start_key")?;
+        let end = key("end_key")?;
+        if !end.is_empty() && start >= end {
+            return Err(io::Error::other("invalid Region range"));
+        }
+        // PD may report no leader during an election.
+        let leader_store = match r.get("leader") {
+            None | Some(Json::Null) => 0,
+            Some(Json::Object(peer)) => match peer.get("store_id") {
+                None => 0,
+                Some(id) => id
+                    .as_u64()
+                    .ok_or_else(|| io::Error::other("invalid leader store ID"))?,
+            },
+            _ => return Err(io::Error::other("invalid Region leader")),
+        };
+        out.push(Region {
+            start,
+            end,
+            leader_store,
+        });
     }
     out.sort_by(|a, b| a.start.cmp(&b.start));
-    out
+    Ok(out)
 }
 
 /// Minimal HTTP/1.1 GET returning a JSON body (handles chunked encoding).
-async fn http_get_json(addr: &str, path: &str) -> io::Result<Json> {
-    let body = timeout(HTTP_TIMEOUT, http_get(addr, path))
+async fn http_get_json(
+    addr: &str,
+    path: &str,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> io::Result<Json> {
+    let body = timeout(HTTP_TIMEOUT, http_get(addr, path, tls))
         .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("GET {addr}{path} timed out"),
-            )
-        })??;
-    serde_json::from_slice(&body).map_err(|e| io::Error::other(format!("GET {addr}{path}: {e}")))
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "GET timed out"))??;
+    serde_json::from_slice(&body).map_err(|e| {
+        io::Error::other(format!(
+            "invalid JSON at line {} column {}",
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
-async fn http_get(addr: &str, path: &str) -> io::Result<Vec<u8>> {
+const MAX_HTTP_RESPONSE_BYTES: usize = 64 << 20;
+
+fn join_host(ip: &str) -> String {
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("[{ip}]")
+    } else {
+        ip.to_owned()
+    }
+}
+
+async fn http_get(
+    addr: &str,
+    path: &str,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> io::Result<Vec<u8>> {
     // A space or control character would end the request line early and
     // let the rest of `path` become headers or a second request.
     if path.bytes().any(|c| c <= b' ' || c == 0x7f) {
@@ -2022,22 +2117,37 @@ async fn http_get(addr: &str, path: &str) -> io::Result<Vec<u8>> {
             format!("refusing HTTP path {path:?}"),
         ));
     }
-    let mut s = TcpStream::connect(addr).await?;
+    let socket = TcpStream::connect(addr).await?;
+    let mut s = match tls {
+        Some(config) => Stream::connect(socket, addr, config).await?,
+        None => Stream::Plain(socket),
+    };
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     s.write_all(req.as_bytes()).await?;
+    s.flush().await?;
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).await?;
+    (&mut s)
+        .take(MAX_HTTP_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .await?;
+    if buf.len() > MAX_HTTP_RESPONSE_BYTES {
+        return Err(io::Error::other("HTTP response exceeded size limit"));
+    }
     let split = buf
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| io::Error::other("bad HTTP response"))?;
     let head = String::from_utf8_lossy(&buf[..split]).to_lowercase();
     let body = &buf[split + 4..];
-    let code = head.split_whitespace().nth(1).unwrap_or("");
-    if code != "200" {
-        return Err(io::Error::other(format!("GET {addr}{path}: HTTP {code}")));
+    let code = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| io::Error::other("invalid HTTP status"))?;
+    if code != 200 {
+        return Err(io::Error::other(format!("HTTP {code}")));
     }
     if head.contains("transfer-encoding: chunked") {
         let mut out = Vec::new();
@@ -2880,6 +2990,269 @@ mod tests {
         assert!(r.is_draining("a:1"));
     }
 
+    const EMPTY_REGIONS: &str = r#"{"count":0,"regions":[]}"#;
+    const ONE_REGION: &str =
+        r#"{"count":1,"regions":[{"id":1,"start_key":"","end_key":"","leader":{"store_id":8}}]}"#;
+
+    #[test]
+    fn pd_requires_a_well_formed_region_scan() -> io::Result<()> {
+        for bad in [
+            json!({}),
+            json!({"count":0, "regions":null}),
+            json!({"count":1, "regions":[]}),
+            json!({"count":1, "regions":[{}]}),
+            json!({"count":1, "regions":[{"id":1, "start_key":"zz", "end_key":""}]}),
+            json!({"count":1, "regions":[{"id":1, "start_key":"", "end_key":"", "leader":false}]}),
+        ] {
+            assert!(parse_regions(&bad, 1).is_err());
+        }
+        let electing =
+            json!({"count":1, "regions":[{"id":1, "start_key":"", "end_key":"FF", "leader":{}}]});
+        assert_eq!(parse_regions(&electing, 1)?[0].leader_store, 0);
+        Ok(())
+    }
+
+    async fn reply_pd(
+        listener: &tokio::net::TcpListener,
+        status: u16,
+        body: &str,
+    ) -> io::Result<()> {
+        let (mut socket, _) = timeout(HTTP_TIMEOUT, listener.accept()).await??;
+        let mut buf = [0; 512];
+        let n = socket.read(&mut buf).await?;
+        assert!(buf[..n].starts_with(b"GET /pd/api/v1/regions/key?"));
+        let reply = format!(
+            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await
+    }
+
+    #[tokio::test]
+    async fn pd_retries_during_bootstrap() -> io::Result<()> {
+        let pd = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let r = Router::new(vec![], vec![pd.local_addr()?.to_string()]);
+        tokio::try_join!(r.check_pd(), async {
+            reply_pd(&pd, 500, "not bootstrapped").await?;
+            reply_pd(&pd, 200, EMPTY_REGIONS).await
+        })?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pd_reports_each_invalid_endpoint_without_its_body() -> io::Result<()> {
+        let a = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let b = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let c = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let r = Router::new(
+            vec![],
+            vec![
+                a.local_addr()?.to_string(),
+                b.local_addr()?.to_string(),
+                c.local_addr()?.to_string(),
+            ],
+        );
+        let (result, ra, rb, rc) = tokio::join!(
+            r.check_pd_once(),
+            reply_pd(&a, 200, "private-response"),
+            reply_pd(&b, 200, r#"{"message":"private-response"}"#),
+            reply_pd(&c, 403, "private-response"),
+        );
+        ra?;
+        rb?;
+        rc?;
+        let error = result
+            .err()
+            .ok_or_else(|| io::Error::other("accepted invalid PD"))?
+            .to_string();
+        for addr in &r.pd {
+            assert!(error.contains(addr));
+        }
+        assert!(error.contains("invalid JSON"));
+        assert!(error.contains("regions array"));
+        assert!(error.contains("HTTP 403"));
+        assert!(!error.contains("private-response"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pd_startup_skips_stalled_endpoint() -> io::Result<()> {
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let healthy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let r = Router::new(
+            vec![],
+            vec![
+                stalled.local_addr()?.to_string(),
+                healthy.local_addr()?.to_string(),
+            ],
+        );
+        timeout(Duration::from_secs(2), async {
+            tokio::try_join!(r.check_pd(), reply_pd(&healthy, 200, EMPTY_REGIONS))
+        })
+        .await??;
+        assert_eq!(r.preferred_pd.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pd_refresh_fails_over_on_wrong_json_structure() -> io::Result<()> {
+        let wrong = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let healthy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let r = Router::new(
+            vec![],
+            vec![
+                wrong.local_addr()?.to_string(),
+                healthy.local_addr()?.to_string(),
+            ],
+        );
+        let (regions, (), ()) = tokio::try_join!(
+            r.table_regions("a", "b"),
+            reply_pd(&wrong, 200, "{}"),
+            reply_pd(&healthy, 200, ONE_REGION),
+        )?;
+        assert_eq!(regions[0].leader_store, 8);
+        assert_eq!(r.preferred_pd.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pd_rejects_wrong_server_identity() -> io::Result<()> {
+        let tls = crate::tls::test_config("other.example", true)?;
+        let server = tls
+            .frontend
+            .clone()
+            .ok_or_else(|| io::Error::other("missing TLS server"))?;
+        let pd = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = pd.local_addr()?.to_string();
+        let r = Router::with_options(
+            vec![],
+            vec![addr.clone()],
+            SessionOptions {
+                tls,
+                ..SessionOptions::default()
+            },
+        );
+        let (result, handshake) = tokio::join!(r.check_pd_once(), async {
+            let (socket, _) = pd.accept().await?;
+            Stream::accept(socket, Vec::new(), &server).await
+        });
+        assert!(handshake.is_err());
+        let error = result
+            .err()
+            .ok_or_else(|| io::Error::other("accepted wrong PD identity"))?
+            .to_string();
+        assert!(error.contains(&addr));
+        assert!(error.contains("TLS"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_pd_and_probes_use_mutual_tls() -> io::Result<()> {
+        let tls = crate::tls::test_config("127.0.0.1", true)?;
+        let server = tls
+            .frontend
+            .clone()
+            .ok_or_else(|| io::Error::other("missing TLS server"))?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let info = json!({"all_servers_info": {"one": {
+            "ip": "127.0.0.1", "listening_port": 4000, "status_port": addr.port()
+        }}})
+        .to_string();
+        let endpoint = tokio::spawn(async move {
+            for (path, body) in [
+                ("/info/all", info.as_str()),
+                ("/status", "{}"),
+                (
+                    "/pd/api/v1/regions/key?key=&end_key=&limit=1",
+                    EMPTY_REGIONS,
+                ),
+            ] {
+                let (socket, _) = listener.accept().await?;
+                let mut stream = Stream::accept(socket, Vec::new(), &server).await?;
+                let mut buf = [0; 512];
+                let n = stream.read(&mut buf).await?;
+                assert!(buf[..n].starts_with(format!("GET {path} HTTP/1.1").as_bytes()));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await?;
+                stream.shutdown().await?;
+            }
+            Ok::<_, io::Error>(())
+        });
+        let r = Router::with_options(
+            vec![addr.to_string()],
+            vec![addr.to_string()],
+            SessionOptions {
+                tls,
+                ..SessionOptions::default()
+            },
+        );
+        r.refresh_backends().await?;
+        r.probe_backends().await;
+        r.check_pd().await?;
+        endpoint.await.map_err(io::Error::other)??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn discovery_brackets_bare_ipv6_hosts_from_info_all() -> io::Result<()> {
+        assert_eq!(join_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(join_host("sql-0.tidb"), "sql-0.tidb");
+        assert_eq!(join_host("::1"), "[::1]");
+        assert_eq!(join_host("[::1]"), "[::1]");
+
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return Ok(());
+        };
+        let tls = crate::tls::test_config("::1", true)?;
+        let server = tls
+            .frontend
+            .clone()
+            .ok_or_else(|| io::Error::other("missing TLS server"))?;
+        let addr = listener.local_addr()?;
+        let info = json!({"all_servers_info": {"one": {
+            "ip": "::1", "listening_port": 4000, "status_port": addr.port()
+        }}})
+        .to_string();
+        let endpoint = tokio::spawn(async move {
+            for (path, body) in [("/info/all", info.as_str()), ("/status", "{}")] {
+                let (socket, _) = listener.accept().await?;
+                let mut stream = Stream::accept(socket, Vec::new(), &server).await?;
+                let mut buf = [0; 512];
+                let n = stream.read(&mut buf).await?;
+                assert!(buf[..n].starts_with(format!("GET {path} HTTP/1.1").as_bytes()));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await?;
+                stream.shutdown().await?;
+            }
+            Ok::<_, io::Error>(())
+        });
+        let r = Router::with_options(
+            vec![addr.to_string()],
+            vec![],
+            SessionOptions {
+                tls,
+                ..SessionOptions::default()
+            },
+        );
+        r.refresh_backends().await?;
+        assert_eq!(r.backends()[0].sql_addr, "[::1]:4000");
+        assert_eq!(
+            r.backends()[0].status_addr,
+            format!("[::1]:{}", addr.port())
+        );
+        r.probe_backends().await;
+        assert!(!r.is_draining("[::1]:4000"));
+        endpoint.await.map_err(io::Error::other)??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn restart_ends_requested_drain() -> io::Result<()> {
         // A status endpoint that can be switched between down and up.
@@ -2993,7 +3366,7 @@ mod tests {
         assert!(!request.contains("\r\nPOST"), "{request:?}");
 
         // Unescaped paths are refused before anything is sent.
-        let err = http_get(&status, "/schema/a b/c").await.err();
+        let err = http_get(&status, "/schema/a b/c", None).await.err();
         assert_eq!(err.map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
         Ok(())
     }

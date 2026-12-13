@@ -23,6 +23,9 @@ boundaries and build policy remain stable.
 - `dataplane` composes the four libraries without moving hot-path traffic into
   the control plane. Its listener, admission, and registry contracts are
   documented in [`crates/dataplane/README.md`](crates/dataplane/README.md).
+- [`locality-router`](crates/locality-router/README.md) implements transaction
+  routing for TiDB One and supports independent TLS settings for MySQL clients,
+  SQL backends and cluster discovery.
 - `tiproxy-rs` is the deployable executable.
 
 Every crate has empty default features. New optional behavior must be additive,
