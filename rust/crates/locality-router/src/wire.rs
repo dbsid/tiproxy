@@ -287,6 +287,28 @@ impl PacketConn {
         Ok(!self.reader.fill_buf().await?.is_empty())
     }
 
+    /// Returns whether an idle connection can take a new command, without
+    /// waiting: nothing is left unread and the peer has neither closed it nor
+    /// sent anything since the last response. A server that drops an idle
+    /// connection (`wait_timeout`, a restart) sends FIN, sometimes after an
+    /// error packet; writing a command there succeeds and only the read fails.
+    /// Unsolicited bytes are consumed: the connection is unusable then.
+    ///
+    /// It relies on the runtime having seen the FIN, which is the case for
+    /// one that arrived while the connection sat idle.
+    #[must_use]
+    pub fn is_idle_open(&mut self) -> bool {
+        if !self.reader.buffer().is_empty() {
+            return false;
+        }
+        let mut b = [0u8; 1];
+        match self.reader.get_ref().try_read(&mut b) {
+            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+            // End of stream (0) or bytes nobody asked for.
+            Ok(_) => false,
+        }
+    }
+
     /// Returns whether unread bytes are already buffered in the reader.
     #[must_use]
     pub fn has_buffered_data(&self) -> bool {
@@ -750,6 +772,49 @@ mod tests {
             listener.accept().await.map(|(s, _)| s)
         })?;
         Ok((PacketConn::new(c), PacketConn::new(s)))
+    }
+
+    /// Polls `f` until it returns true or about a second passes.
+    async fn eventually(mut f: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn idle_open_detects_closed_and_unsolicited() -> io::Result<()> {
+        // A connection after a complete exchange is idle and open.
+        let (mut idle, mut idle_peer) = tcp_pair().await?;
+        idle_peer.send(b"resp").await?;
+        assert_eq!(idle.read().await?, b"resp");
+        assert!(idle.is_idle_open());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(idle.is_idle_open(), "a quiet open connection stays usable");
+
+        // The server sends something unasked (an error before closing).
+        idle_peer
+            .send(&err_packet(4031, b"HY000", "inactivity timeout"))
+            .await?;
+        assert!(eventually(|| !idle.is_idle_open()).await);
+
+        // The server closes the connection (wait_timeout, restart).
+        let (mut closed, closed_peer) = tcp_pair().await?;
+        drop(closed_peer);
+        assert!(eventually(|| !closed.is_idle_open()).await);
+
+        // Unread data already buffered.
+        let (mut buffered, mut buffered_peer) = tcp_pair().await?;
+        buffered_peer.write(b"one").await?;
+        buffered_peer.write(b"two").await?;
+        buffered_peer.flush().await?;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(buffered.read().await?, b"one");
+        assert!(!buffered.is_idle_open());
+        Ok(())
     }
 
     #[tokio::test]
