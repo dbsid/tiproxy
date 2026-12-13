@@ -46,6 +46,46 @@ const TABLE_META_TTL: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Consecutive failed probes after which a backend drains.
 const PROBE_FAILURES: u32 = 2;
+/// Most tables waiting for their first refresh. The set is drained every
+/// refresh; the cap keeps a client that names many tables that do not exist
+/// from making one refresh cycle (and the probes in it) arbitrarily long.
+const MAX_WANTED: usize = 1024;
+
+/// Asks the refresh loop to load a table it does not know yet.
+fn want(w: &mut HashSet<(String, String)>, item: (String, String)) {
+    if w.len() < MAX_WANTED {
+        w.insert(item);
+    }
+}
+
+/// The `TiDB` status API path of a table's schema. Database and table names
+/// come from client SQL (a quoted identifier may hold spaces, `?`, `#`, `/`
+/// or CR LF), so they are percent-encoded to keep the HTTP request line
+/// well-formed. `TiDB`'s Gorilla `mux` status router matches routes after
+/// percent-decoding the path, so encoded spaces, `?`, `#`, etc. round-trip,
+/// while names containing `/` (or `.` / `..` segments) return 404/301 and
+/// fall back to default (current-backend) routing.
+fn schema_path(db: &str, table: &str) -> String {
+    format!(
+        "/schema/{}/{}",
+        keycodec::url_escape(db.as_bytes()),
+        keycodec::url_escape(table.as_bytes())
+    )
+}
+
+/// Escapes a Prometheus text-format label value (`\`, `"`, `\n`).
+fn prom_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
 /// Why a backend is draining.
 #[derive(Debug, Clone, Default)]
@@ -568,6 +608,12 @@ pub struct Counters {
     pub session_errors: AtomicU64,
     /// Sessions moved off a draining backend.
     pub drain_moved: AtomicU64,
+    /// Failed `accept()` calls on the `MySQL` or status listener (retried).
+    pub accept_errors: AtomicU64,
+    /// Idle backend connections found closed by the server (for example
+    /// `wait_timeout`) when a session switched back to them; replaced by a
+    /// new connection instead of receiving the statement.
+    pub stale_conns: AtomicU64,
 }
 
 /// Switch kinds, index into `Counters::switch_seconds`.
@@ -757,7 +803,14 @@ impl Router {
                     leader_store,
                 }],
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // Like `refresh_table`: one leader for every Region leads the table.
+        let first = partition_leaders.first().copied().unwrap_or(0);
+        let table_leader = if partition_leaders.iter().all(|&l| l == first) {
+            first
+        } else {
+            0
+        };
         s.tables.entry(db.into()).or_default().insert(
             table.into(),
             TableRoute {
@@ -767,7 +820,7 @@ impl Router {
                 range_columns_partition: parsed.range_columns_partition,
                 common_handle_prefix: parsed.common_handle_prefix,
                 physicals,
-                table_leader: 0,
+                table_leader,
                 meta_at: Instant::now(),
             },
         );
@@ -1048,10 +1101,10 @@ impl Router {
             && let Ok(mut w) = self.wanted.write()
         {
             if missing_primary && let Some(db) = primary_db {
-                w.insert((db.to_owned(), table.1.to_owned()));
+                want(&mut w, (db.to_owned(), table.1.to_owned()));
             }
             for item in missing_joins {
-                w.insert(item);
+                want(&mut w, item);
             }
         }
 
@@ -1083,7 +1136,7 @@ impl Router {
         let Some(route) = state.tables.get(db).and_then(|t| t.get(table)) else {
             drop(state);
             if let Ok(mut w) = self.wanted.write() {
-                w.insert((db.to_owned(), table.to_owned()));
+                want(&mut w, (db.to_owned(), table.to_owned()));
             }
             self.counters.route_default.fetch_add(1, Ordering::Relaxed);
             return (None, Reason::Default);
@@ -1188,7 +1241,7 @@ impl Router {
         let Some(route) = state.tables.get(db).and_then(|t| t.get(table)) else {
             drop(state);
             if let Ok(mut w) = self.wanted.write() {
-                w.insert((db.to_owned(), table.to_owned()));
+                want(&mut w, (db.to_owned(), table.to_owned()));
             }
             return None;
         };
@@ -1350,7 +1403,7 @@ impl Router {
                 r.meta_at,
             ),
             _ => {
-                let meta = self.status_get(&format!("/schema/{db}/{table}")).await?;
+                let meta = self.status_get(&schema_path(db, table)).await?;
                 (parse_table_meta(&meta)?, Instant::now())
             }
         };
@@ -1444,6 +1497,8 @@ impl Router {
         put("handshake_failed_total", "", &c.handshake_failed);
         put("session_errors_total", "", &c.session_errors);
         put("drain_moved_total", "", &c.drain_moved);
+        put("accept_errors_total", "", &c.accept_errors);
+        put("stale_conns_total", "", &c.stale_conns);
         let _ = writeln!(
             s,
             "tiproxy_locality_backend_conns {}",
@@ -1456,12 +1511,18 @@ impl Router {
                 &format!("kind=\"{kind}\""),
             );
         }
+        self.render_topology_metrics(&mut s);
+        s
+    }
+
+    fn render_topology_metrics(&self, s: &mut String) {
         if let Ok(st) = self.state.read() {
             for b in &st.backends {
                 let _ = writeln!(
                     s,
                     "tiproxy_locality_backend{{addr=\"{}\",store_id=\"{}\"}} 1",
-                    b.sql_addr, b.store_id
+                    prom_escape(&b.sql_addr),
+                    b.store_id
                 );
             }
         }
@@ -1469,7 +1530,8 @@ impl Router {
             for (a, n) in c.iter() {
                 let _ = writeln!(
                     s,
-                    "tiproxy_locality_backend_connections{{addr=\"{a}\"}} {}",
+                    "tiproxy_locality_backend_connections{{addr=\"{}\"}} {}",
+                    prom_escape(a),
                     n.load(Ordering::Relaxed)
                 );
             }
@@ -1478,23 +1540,25 @@ impl Router {
             for (a, d) in d.iter().filter(|(_, d)| d.active()) {
                 let _ = writeln!(
                     s,
-                    "tiproxy_locality_backend_draining{{addr=\"{a}\",requested=\"{}\"}} 1",
+                    "tiproxy_locality_backend_draining{{addr=\"{}\",requested=\"{}\"}} 1",
+                    prom_escape(a),
                     d.api
                 );
             }
         }
         if let Ok(st) = self.state.read() {
             for (db, ts) in &st.tables {
+                let db_esc = prom_escape(db);
                 for (t, r) in ts {
                     let _ = writeln!(
                         s,
-                        "tiproxy_locality_table_leader{{db=\"{db}\",table=\"{t}\"}} {}",
+                        "tiproxy_locality_table_leader{{db=\"{db_esc}\",table=\"{}\"}} {}",
+                        prom_escape(t),
                         r.table_leader
                     );
                 }
             }
         }
-        s
     }
 }
 
@@ -1950,6 +2014,14 @@ async fn http_get_json(addr: &str, path: &str) -> io::Result<Json> {
 }
 
 async fn http_get(addr: &str, path: &str) -> io::Result<Vec<u8>> {
+    // A space or control character would end the request line early and
+    // let the rest of `path` become headers or a second request.
+    if path.bytes().any(|c| c <= b' ' || c == 0x7f) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing HTTP path {path:?}"),
+        ));
+    }
     let mut s = TcpStream::connect(addr).await?;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
@@ -2859,5 +2931,104 @@ mod tests {
         assert_eq!(a["draining"], true);
         assert_eq!(a["drain_requested"], true);
         assert_eq!(j[1]["connections"], 0);
+    }
+
+    #[test]
+    fn schema_path_escapes_names() {
+        assert_eq!(schema_path("db1", "t_1"), "/schema/db1/t_1");
+        assert_eq!(
+            schema_path("数据", "a b/c?d#e"),
+            "/schema/%E6%95%B0%E6%8D%AE/a%20b%2Fc%3Fd%23e"
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_lookup_cannot_inject_http_requests() -> io::Result<()> {
+        // A status port that records the raw bytes it receives.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let status = listener.local_addr()?.to_string();
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let seen2 = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut chunk = [0u8; 4096];
+                // Collect everything the client sends, pipelined or not.
+                while let Ok(Ok(n)) = timeout(Duration::from_millis(100), s.read(&mut chunk)).await
+                {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut g) = seen2.lock() {
+                        g.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let r = Router::new(vec![status.clone()], vec![]);
+        // A backtick-quoted table name may hold CR LF: it used to end the
+        // request line and smuggle a second request to the status port.
+        let res = r
+            .refresh_table(
+                "d b",
+                "t HTTP/1.1\r\nHost: x\r\n\r\nPOST /settings?log_level=debug",
+            )
+            .await;
+        assert!(res.is_err(), "the mock answers 404");
+        let request = seen
+            .lock()
+            .map(|g| String::from_utf8_lossy(&g).into_owned())
+            .unwrap_or_default();
+        assert!(
+            request.starts_with(
+                "GET /schema/d%20b/t%20HTTP%2F1.1%0D%0AHost%3A%20x%0D%0A%0D%0APOST%20%2Fsettings%3Flog_level%3Ddebug HTTP/1.1\r\n"
+            ),
+            "{request:?}"
+        );
+        assert_eq!(request.matches("HTTP/1.1").count(), 1, "{request:?}");
+        assert!(!request.contains("\r\nPOST"), "{request:?}");
+
+        // Unescaped paths are refused before anything is sent.
+        let err = http_get(&status, "/schema/a b/c").await.err();
+        assert_eq!(err.map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+        Ok(())
+    }
+
+    #[test]
+    fn wanted_tables_are_capped() {
+        let r = Router::new(vec![], vec![]);
+        for i in 0..MAX_WANTED + 100 {
+            let _ = r.locate("d", &format!("missing{i}"), None);
+        }
+        assert_eq!(r.wanted.read().map(|w| w.len()).unwrap_or(0), MAX_WANTED);
+    }
+
+    #[test]
+    fn render_metrics_escapes_quoted_identifiers() -> io::Result<()> {
+        let r = Router::new(vec![], vec![]);
+        let meta = serde_json::json!({ "id": 42 });
+        r.seed_table_for_test(
+            &[("127.0.0.1:4000", 1)],
+            "d\"b\\1",
+            "t\"1\nx 9",
+            &meta,
+            &[1],
+        )?;
+        let rendered = r.render_metrics();
+        assert!(
+            rendered
+                .lines()
+                .any(|l| l == r#"tiproxy_locality_table_leader{db="d\"b\\1",table="t\"1\nx 9"} 1"#),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.lines().any(|l| l.starts_with("x 9")),
+            "{rendered}"
+        );
+        Ok(())
     }
 }

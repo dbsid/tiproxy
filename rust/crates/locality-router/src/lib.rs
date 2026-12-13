@@ -26,15 +26,21 @@ pub mod router;
 pub mod session;
 pub mod wire;
 
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 pub use router::{Router, SessionOptions};
+
+/// First and longest wait after a failed `accept()` (Go's `net/http` uses the
+/// same backoff).
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(5);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 /// Command-line options of the locality router.
 #[derive(Debug, Clone)]
@@ -108,11 +114,35 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
     Ok(o)
 }
 
+/// Returns the next value of `accept`, retrying after errors. An accept error
+/// (out of file descriptors, `ENOBUFS`, a connection aborted before it was
+/// accepted) is temporary: the listener works again once connections close.
+/// Returning it would end the router and every session with it, and
+/// retrying at once would spin; wait 5 ms, doubling up to 1 s.
+async fn accept_retry<T, F, Fut>(what: &str, errors: &AtomicU64, mut accept: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+{
+    let mut delay = Duration::ZERO;
+    loop {
+        match accept().await {
+            Ok(v) => return v,
+            Err(e) => {
+                errors.fetch_add(1, Ordering::Relaxed);
+                delay = (delay * 2).clamp(ACCEPT_BACKOFF_MIN, ACCEPT_BACKOFF_MAX);
+                eprintln!("locality-router: accept on {what}: {e}; retrying in {delay:?}");
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 /// Runs the router until the process exits.
 ///
 /// # Errors
 ///
-/// Failing to bind the listen or status address, or to accept connections.
+/// Failing to bind the listen or status address.
 pub async fn run(o: Options) -> io::Result<()> {
     let router = Router::with_options(o.tidb_status.clone(), o.pd.clone(), o.session.clone());
     tokio::spawn(Arc::clone(&router).refresh_loop(o.refresh));
@@ -134,7 +164,10 @@ pub async fn run(o: Options) -> io::Result<()> {
         router.backends()
     );
     loop {
-        let (client, peer) = listener.accept().await?;
+        let (client, peer) = accept_retry(&o.listen, &router.counters.accept_errors, || {
+            listener.accept()
+        })
+        .await;
         let router = Arc::clone(&router);
         tokio::spawn(async move {
             let Some(backend) = router.pick_default() else {
@@ -171,9 +204,10 @@ pub async fn run(o: Options) -> io::Result<()> {
 
 async fn serve_status(listener: TcpListener, router: Arc<Router>) {
     loop {
-        let Ok((mut s, _)) = listener.accept().await else {
-            continue;
-        };
+        let (mut s, _) = accept_retry("status port", &router.counters.accept_errors, || {
+            listener.accept()
+        })
+        .await;
         let router = Arc::clone(&router);
         tokio::spawn(async move {
             let mut buf = [0u8; 4096];
@@ -263,6 +297,43 @@ mod tests {
         assert!(!r.any_draining());
         let (_, ctype, _) = status_response(&r, "GET /metrics HTTP/1.1\r\n");
         assert_eq!(ctype, TEXT);
+    }
+
+    #[tokio::test]
+    async fn accept_errors_are_retried() {
+        // EMFILE three times, then a connection: the loop must survive the
+        // errors (it used to return the first one and end the router).
+        let errors = AtomicU64::new(0);
+        let mut left = 3;
+        let start = std::time::Instant::now();
+        let got = accept_retry("test", &errors, || {
+            let r = if left > 0 {
+                left -= 1;
+                Err(io::Error::from_raw_os_error(24))
+            } else {
+                Ok(7)
+            };
+            async move { r }
+        })
+        .await;
+        assert_eq!(got, 7);
+        assert_eq!(errors.load(Ordering::Relaxed), 3);
+        // Backed off 5 + 10 + 20 ms instead of spinning.
+        assert!(start.elapsed() >= Duration::from_millis(35));
+    }
+
+    #[tokio::test]
+    async fn accept_errors_do_not_end_the_listener() -> io::Result<()> {
+        // A real listener keeps accepting through accept_retry.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let errors = AtomicU64::new(0);
+        let client = tokio::spawn(tokio::net::TcpStream::connect(addr));
+        let (_s, peer) = accept_retry("test", &errors, || listener.accept()).await;
+        let c = client.await.map_err(io::Error::other)??;
+        assert_eq!(peer, c.local_addr()?);
+        assert_eq!(errors.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 
     #[test]
