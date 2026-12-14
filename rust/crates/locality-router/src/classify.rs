@@ -98,6 +98,10 @@ pub struct Classified {
     /// `tx_read_ts`, or `tx_isolation_one_shot`) that must pin the next
     /// transaction to the current connection even when session tracking is off.
     pub one_shot_txn: bool,
+    /// Without session tracking: executing the statement to completion outside
+    /// an open transaction consumes or clears any pending one-shot transaction
+    /// setting (`tx_read_ts` or `tx_isolation_one_shot`).
+    pub consumes_one_shot: bool,
     /// For `KILL`.
     pub kill: Option<Kill>,
 }
@@ -185,7 +189,7 @@ fn tokenize(sql: &[u8], limit: usize) -> Vec<Tok> {
                 }
                 i += 1;
             }
-            if simple
+            if (simple || i == start)
                 && i < sql.len()
                 && i - start <= 255
                 && std::str::from_utf8(&sql[start..i]).is_ok()
@@ -720,35 +724,383 @@ fn is_one_shot_sysvar(name: &str) -> bool {
     matches!(name, "tx_read_ts" | "tx_isolation_one_shot")
 }
 
-fn is_one_shot_txn_set(toks: &[Tok]) -> bool {
-    for stmt in toks.split(|t| *t == Tok::Punct(b';')) {
-        if word(stmt.first()) != Some("set") {
-            continue;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OneShotEffect {
+    Neutral,
+    Arm,
+    Consume,
+}
+
+fn skip_balanced_parens(toks: &[Tok], i: &mut usize) -> bool {
+    if toks.get(*i) != Some(&Tok::Punct(b'(')) {
+        return false;
+    }
+    let mut depth = 0usize;
+    while let Some(t) = toks.get(*i) {
+        match t {
+            Tok::Punct(b'(') => depth += 1,
+            Tok::Punct(b')') => {
+                depth -= 1;
+                if depth == 0 {
+                    *i += 1;
+                    return true;
+                }
+            }
+            _ => {}
         }
-        if word(stmt.get(1)) == Some("transaction") {
-            return true;
-        }
-        if word(stmt.get(1)) == Some("session")
-            && word(stmt.get(2)) == Some("transaction")
-            && stmt.iter().any(|t| word(Some(t)) == Some("as"))
-        {
-            return true;
-        }
-        if stmt[1..].iter().any(|t| match t {
-            Tok::Word(w) | Tok::Quoted(w) => is_one_shot_sysvar(w),
-            Tok::Var(v) => v.strip_prefix("@@").is_some_and(|rest| {
-                let name = rest
-                    .strip_prefix("session.")
-                    .or_else(|| rest.strip_prefix("local."))
-                    .unwrap_or(rest);
-                is_one_shot_sysvar(name)
-            }),
-            _ => false,
-        }) {
-            return true;
-        }
+        *i += 1;
     }
     false
+}
+
+/// Collects CTE names from a leading `WITH [RECURSIVE] name [(cols)] AS (...)`
+/// prefix of `toks`, returning `(cte_names, main_query_offset)`.
+fn collect_cte_names(toks: &[Tok]) -> (Vec<&str>, usize) {
+    if word(toks.first()) != Some("with") {
+        return (Vec::new(), 0);
+    }
+    let mut i = 1;
+    if word(toks.get(i)) == Some("recursive") {
+        i += 1;
+    }
+    let mut names = Vec::new();
+    loop {
+        let Some(name) = ident(toks.get(i)) else {
+            break;
+        };
+        names.push(name);
+        i += 1;
+        if toks.get(i) == Some(&Tok::Punct(b'(')) && !skip_balanced_parens(toks, &mut i) {
+            break;
+        }
+        if word(toks.get(i)) != Some("as") {
+            break;
+        }
+        i += 1;
+        if word(toks.get(i)) == Some("not") {
+            i += 1;
+        }
+        if word(toks.get(i)) == Some("materialized") {
+            i += 1;
+        }
+        if !skip_balanced_parens(toks, &mut i) {
+            break;
+        }
+        if toks.get(i) == Some(&Tok::Punct(b',')) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (names, i)
+}
+
+/// Finds the top-level `FROM` of a `SELECT` slice (at parenthesis depth 0),
+/// ignoring `FROM` inside function calls such as `EXTRACT(YEAR FROM NOW())`.
+fn top_level_from_pos(toks: &[Tok]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, t) in toks.iter().enumerate() {
+        match t {
+            Tok::Punct(b'(') => depth += 1,
+            Tok::Punct(b')') => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            Tok::Word(w) if depth == 0 && w == "from" => return Some(idx),
+            Tok::Word(w)
+                if depth == 0 && matches!(w.as_str(), "union" | "intersect" | "except") =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParenScope {
+    Expr,
+    SelectHead,
+    SelectFrom,
+}
+
+fn ends_select_from_clause(w: &str) -> bool {
+    matches!(
+        w,
+        "where"
+            | "group"
+            | "having"
+            | "window"
+            | "order"
+            | "limit"
+            | "union"
+            | "intersect"
+            | "except"
+            | "for"
+            | "lock"
+            | "into"
+    )
+}
+
+/// Whether `toks` contains any `SELECT ... FROM <table_ref>` (or `TABLE <table_ref>`)
+/// that resolves a real table rather than `DUAL` or a CTE defined in `WITH`.
+/// `FROM` inside scalar expressions (`EXTRACT(YEAR FROM NOW())`, `TRIM(... FROM ...)`,
+/// `SUBSTRING(... FROM ...)`) runs in `ParenScope::Expr` and is ignored.
+fn select_reads_real_table(toks: &[Tok], outer_ctes: &[&str]) -> bool {
+    let mut ctes: Vec<&str> = outer_ctes.to_vec();
+    // Also record any nested `WITH` CTE names introduced inside subqueries.
+    for (idx, t) in toks.iter().enumerate() {
+        if word(Some(t)) == Some("with") && idx > 0 {
+            let (inner, _) = collect_cte_names(&toks[idx..]);
+            ctes.extend(inner);
+        }
+    }
+    let is_real_table = |mut pos: usize| -> bool {
+        while toks.get(pos) == Some(&Tok::Punct(b'(')) {
+            pos += 1;
+        }
+        table_ref(toks, &mut pos)
+            .is_some_and(|(db, tbl)| !(db.is_none() && ctes.contains(&tbl.as_str())))
+    };
+    let mut scopes = vec![ParenScope::Expr];
+    let mut i = 0;
+    while i < toks.len() {
+        let cur_scope = *scopes.last().unwrap_or(&ParenScope::Expr);
+        match &toks[i] {
+            Tok::Punct(b'(') => {
+                // Keep `SelectFrom` inside parenthesized table references
+                // (`FROM (t2)`, `FROM (cte JOIN t2 ON ...)`); derived subqueries
+                // (`FROM (SELECT ...)`) immediately overwrite the pushed scope
+                // with `SelectHead`, while `ON (...)` / `USING (...)` push `Expr`.
+                let prev_starts_table_ref = i > 0
+                    && cur_scope == ParenScope::SelectFrom
+                    && (matches!(toks.get(i - 1), Some(Tok::Punct(b',' | b'(')))
+                        || matches!(
+                            word(toks.get(i - 1)),
+                            Some("from" | "join" | "straight_join")
+                        ));
+                scopes.push(if prev_starts_table_ref {
+                    ParenScope::SelectFrom
+                } else {
+                    ParenScope::Expr
+                });
+            }
+            Tok::Punct(b')') => {
+                if scopes.len() > 1 {
+                    scopes.pop();
+                }
+            }
+            Tok::Word(w) if w == "select" => {
+                if let Some(last) = scopes.last_mut() {
+                    *last = ParenScope::SelectHead;
+                }
+            }
+            Tok::Word(w)
+                if w == "table"
+                    && cur_scope == ParenScope::Expr
+                    && (i == 0
+                        || toks.get(i - 1) == Some(&Tok::Punct(b'('))
+                        || matches!(
+                            word(toks.get(i - 1)),
+                            Some("union" | "intersect" | "except" | "all" | "distinct")
+                        )) =>
+            {
+                if is_real_table(i + 1) {
+                    return true;
+                }
+            }
+            Tok::Word(w) if w == "from" && cur_scope == ParenScope::SelectHead => {
+                if let Some(last) = scopes.last_mut() {
+                    *last = ParenScope::SelectFrom;
+                }
+                if is_real_table(i + 1) {
+                    return true;
+                }
+            }
+            Tok::Word(w)
+                if matches!(w.as_str(), "join" | "straight_join")
+                    && cur_scope == ParenScope::SelectFrom =>
+            {
+                if is_real_table(i + 1) {
+                    return true;
+                }
+            }
+            Tok::Punct(b',') if cur_scope == ParenScope::SelectFrom => {
+                if is_real_table(i + 1) {
+                    return true;
+                }
+            }
+            Tok::Word(w) if cur_scope == ParenScope::SelectFrom && ends_select_from_clause(w) => {
+                if let Some(last) = scopes.last_mut() {
+                    *last = ParenScope::Expr;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_clear_rhs(rhs: &[Tok]) -> bool {
+    matches!(rhs, [Tok::StrBytes(b)] if b.is_empty())
+        || matches!(rhs, [Tok::Word(w)] if matches!(w.as_str(), "null" | "default"))
+}
+
+fn set_stmt_one_shot_effect(stmt: &[Tok]) -> OneShotEffect {
+    if word(stmt.get(1)) == Some("transaction") {
+        return OneShotEffect::Arm;
+    }
+    if word(stmt.get(1)) == Some("session")
+        && word(stmt.get(2)) == Some("transaction")
+        && stmt.iter().any(|t| word(Some(t)) == Some("as"))
+    {
+        return OneShotEffect::Arm;
+    }
+    let mut effect = OneShotEffect::Neutral;
+    let body = &stmt[1..];
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for idx in 0..=body.len() {
+        let at_end = idx == body.len();
+        if !at_end {
+            match body[idx] {
+                Tok::Punct(b'(') => depth += 1,
+                Tok::Punct(b')') => depth = depth.saturating_sub(1),
+                Tok::Punct(b',') if depth == 0 => {}
+                _ => continue,
+            }
+            if body[idx] != Tok::Punct(b',') || depth != 0 {
+                continue;
+            }
+        }
+        let assign = &body[start..idx];
+        start = idx + 1;
+        if assign.is_empty() {
+            continue;
+        }
+        let Some(eq) = assign.iter().position(|t| *t == Tok::Punct(b'=')) else {
+            continue;
+        };
+        let lhs = &assign[..eq];
+        let rhs = &assign[eq + 1..];
+        let global_scope = matches!(
+            word(lhs.first()),
+            Some("global" | "persist" | "persist_only")
+        );
+        let sysvar = if global_scope {
+            None
+        } else if matches!(word(lhs.first()), Some("session" | "local")) {
+            ident(lhs.get(1))
+        } else if let Some(Tok::Var(v)) = lhs.first() {
+            v.strip_prefix("@@").and_then(|rest| {
+                (!rest.starts_with("global.") && !rest.starts_with("persist.")).then(|| {
+                    rest.strip_prefix("session.")
+                        .or_else(|| rest.strip_prefix("local."))
+                        .unwrap_or(rest)
+                })
+            })
+        } else {
+            ident(lhs.first())
+        };
+        if let Some(name) = sysvar
+            && is_one_shot_sysvar(name)
+        {
+            effect = if is_clear_rhs(rhs) {
+                OneShotEffect::Consume
+            } else {
+                OneShotEffect::Arm
+            };
+            continue;
+        }
+        if sysvar == Some("tidb_snapshot") && !rhs.is_empty() && !is_clear_rhs(rhs) {
+            // Setting a non-empty `tidb_snapshot` clears `TxnReadTS` in TiDB.
+            effect = OneShotEffect::Consume;
+            continue;
+        }
+        if select_reads_real_table(rhs, &[]) {
+            effect = OneShotEffect::Consume;
+        }
+    }
+    effect
+}
+
+fn stmt_one_shot_effect(stmt: &[Tok]) -> OneShotEffect {
+    if stmt.is_empty() {
+        return OneShotEffect::Neutral;
+    }
+    let mut lead = 0usize;
+    while stmt.get(lead) == Some(&Tok::Punct(b'(')) {
+        lead += 1;
+    }
+    if lead == 0 {
+        match word(stmt.first()) {
+            Some("set") => return set_stmt_one_shot_effect(stmt),
+            Some("begin")
+                if stmt.len() == 1
+                    || (stmt.len() == 2
+                        && matches!(
+                            word(stmt.get(1)),
+                            Some("pessimistic" | "optimistic" | "work")
+                        )) =>
+            {
+                return OneShotEffect::Consume;
+            }
+            Some("start") if word(stmt.get(1)) == Some("transaction") => {
+                return OneShotEffect::Consume;
+            }
+            Some("insert" | "replace" | "update" | "delete") => {
+                return OneShotEffect::Consume;
+            }
+            Some("load") if word(stmt.get(1)) == Some("data") => {
+                return OneShotEffect::Consume;
+            }
+            Some("execute") if ident(stmt.get(1)).is_some() => {
+                return OneShotEffect::Consume;
+            }
+            Some("explain" | "do") => {
+                return if select_reads_real_table(&stmt[1..], &[]) {
+                    OneShotEffect::Consume
+                } else {
+                    OneShotEffect::Neutral
+                };
+            }
+            _ => {}
+        }
+    }
+    let inner = &stmt[lead..];
+    if matches!(word(inner.first()), Some("select" | "with" | "table")) {
+        let (ctes, main_rel) = collect_cte_names(inner);
+        let mut m = main_rel;
+        while inner.get(m) == Some(&Tok::Punct(b'(')) {
+            m += 1;
+        }
+        if matches!(
+            word(inner.get(m)),
+            Some("insert" | "replace" | "update" | "delete")
+        ) || select_reads_real_table(inner, &ctes)
+        {
+            return OneShotEffect::Consume;
+        }
+    }
+    OneShotEffect::Neutral
+}
+
+fn batch_one_shot_flags(toks: &[Tok]) -> (bool, bool) {
+    let mut effect = OneShotEffect::Neutral;
+    for stmt in toks.split(|t| *t == Tok::Punct(b';')) {
+        match stmt_one_shot_effect(stmt) {
+            OneShotEffect::Neutral => {}
+            next => effect = next,
+        }
+    }
+    (
+        effect == OneShotEffect::Arm,
+        effect == OneShotEffect::Consume,
+    )
 }
 
 /// Classifies one SQL statement.
@@ -789,7 +1141,6 @@ pub fn classify(sql: &[u8]) -> Classified {
         .position(|t| *t == Tok::Punct(b';'))
         .unwrap_or(stmt_toks.len());
     let first_stmt = &stmt_toks[..first_end];
-    let one_shot_txn = (multi || word(toks.first()) == Some("set")) && is_one_shot_txn_set(&toks);
     // `FOUND_ROWS()` is NOT overwritten by DML statements (INSERT/UPDATE/DELETE)
     // in TiDB, so check it across the entire multi-statement batch; `ROW_COUNT()`
     // and warnings/errors are reset on every statement so only `first_stmt`
@@ -816,11 +1167,36 @@ pub fn classify(sql: &[u8]) -> Classified {
         prev_dependent,
         simple_begin: false,
         hold_begin: false,
-        one_shot_txn,
+        one_shot_txn: false,
+        consumes_one_shot: false,
         kill: None,
     };
-    let Some(first) = word(stmt_toks.first()) else {
-        return c;
+    let finalize_one_shot = |c: &mut Classified| {
+        if !multi {
+            match c.kind {
+                Kind::Select if c.table.is_some() => {
+                    c.consumes_one_shot = true;
+                    return;
+                }
+                Kind::Insert | Kind::Update | Kind::Delete | Kind::Begin => {
+                    c.consumes_one_shot = true;
+                    return;
+                }
+                Kind::Commit | Kind::Rollback | Kind::Use | Kind::Kill => return,
+                Kind::Select | Kind::Other => {}
+            }
+        }
+        let (arm, consume) = batch_one_shot_flags(&toks);
+        c.one_shot_txn = arm;
+        c.consumes_one_shot = consume;
+    };
+    let first = match stmt_toks.first() {
+        Some(Tok::Word(w)) => w.as_str(),
+        Some(Tok::Punct(b'(')) => "(",
+        _ => {
+            finalize_one_shot(&mut c);
+            return c;
+        }
     };
     match first {
         "begin"
@@ -877,18 +1253,28 @@ pub fn classify(sql: &[u8]) -> Classified {
         "select" | "with" | "(" => {
             c.kind = Kind::Select;
             if first_stmt.iter().any(|t| word(Some(t)) == Some("into")) {
+                finalize_one_shot(&mut c);
                 return c;
             }
-            if let Some(pos) = stmt_toks
-                .iter()
-                .take_while(|t| **t != Tok::Punct(b';'))
-                .position(|t| word(Some(t)) == Some("from"))
-            {
-                let mut i = pos + 1;
-                c.table = table_ref(stmt_toks, &mut i);
+            let mut lead = 0usize;
+            while first_stmt.get(lead) == Some(&Tok::Punct(b'(')) {
+                lead += 1;
+            }
+            let (cte_names, main_rel) = collect_cte_names(&first_stmt[lead..]);
+            let mut main_start = lead + main_rel;
+            while first_stmt.get(main_start) == Some(&Tok::Punct(b'(')) {
+                main_start += 1;
+            }
+            if let Some(rel_from) = top_level_from_pos(&first_stmt[main_start..]) {
+                let mut i = main_start + rel_from + 1;
+                c.table = table_ref(first_stmt, &mut i)
+                    .filter(|(db, tbl)| !(db.is_none() && cte_names.contains(&tbl.as_str())));
                 if c.table.is_some() {
-                    c.join_tables = comma_join_tables(stmt_toks, i);
-                    c.points = where_points(stmt_toks, i);
+                    c.join_tables = comma_join_tables(first_stmt, i)
+                        .into_iter()
+                        .filter(|(db, tbl)| !(db.is_none() && cte_names.contains(&tbl.as_str())))
+                        .collect();
+                    c.points = where_points(first_stmt, i);
                     c.point = c.points.first().cloned();
                 }
             }
@@ -941,10 +1327,14 @@ pub fn classify(sql: &[u8]) -> Classified {
                 c.positional_points = positional;
             }
         }
-        _ => return c,
+        _ => {
+            finalize_one_shot(&mut c);
+            return c;
+        }
     }
     c.max_param = max_param_index(&c);
     c.dirty = has_var || session_fn || multi;
+    finalize_one_shot(&mut c);
     c
 }
 
@@ -1159,6 +1549,108 @@ mod tests {
         assert!(!classify(b"SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED").one_shot_txn);
         assert!(!classify(b"SET @tx_read_ts = '2026-01-01 00:00:00'").one_shot_txn);
         assert!(!classify(b"SELECT tx_read_ts FROM t WHERE id = 1").one_shot_txn);
+    }
+
+    #[test]
+    fn one_shot_consumption_and_from_depth() {
+        // Scalar `FROM` inside function calls neither invents a table nor consumes `tx_read_ts`.
+        let extract = classify(b"SELECT EXTRACT(YEAR FROM NOW())");
+        assert_eq!(extract.kind, Kind::Select);
+        assert_eq!(extract.table, None);
+        assert!(!extract.consumes_one_shot);
+        assert!(
+            !classify(b"SELECT TRIM(BOTH 'x' FROM 'xxx'), SUBSTRING((SELECT 1) FROM 2)")
+                .consumes_one_shot
+        );
+
+        // A real `FROM` after `EXTRACT(... FROM ...)` still routes to the physical table.
+        let extract_tbl = classify(b"SELECT EXTRACT(YEAR FROM ts), v FROM t1 WHERE id = 7");
+        assert_eq!(extract_tbl.table, t(None, "t1"));
+        assert_eq!(
+            extract_tbl.point,
+            Some(Point {
+                column: "id".into(),
+                value: Value::Literal(7),
+            })
+        );
+        assert!(extract_tbl.consumes_one_shot);
+
+        // Tableless CTEs leave `tx_read_ts` armed and do not pollute `table` with CTE aliases.
+        let cte_no_tbl = classify(b"WITH cte AS (SELECT 1) SELECT * FROM cte");
+        assert_eq!(cte_no_tbl.table, None);
+        assert!(!cte_no_tbl.consumes_one_shot);
+        assert!(
+            !classify(b"WITH c1 AS (SELECT 1), c2 AS (SELECT * FROM c1) SELECT * FROM c2")
+                .consumes_one_shot
+        );
+
+        // CTEs, derived tables, parenthesized SELECTs, and UNIONs that touch a real table consume.
+        assert!(
+            classify(b"WITH cte AS (SELECT v FROM t2 WHERE id = 5) SELECT * FROM cte")
+                .consumes_one_shot
+        );
+        assert!(
+            classify(b"WITH cte AS (SELECT 1) SELECT * FROM cte JOIN t2 ON 1 = 1")
+                .consumes_one_shot
+        );
+        assert!(
+            classify(b"WITH cte AS (SELECT 1) SELECT * FROM cte STRAIGHT_JOIN t2")
+                .consumes_one_shot
+        );
+        assert!(classify(b"SELECT * FROM (t2)").consumes_one_shot);
+        assert!(
+            classify(b"WITH cte AS (SELECT 1) SELECT * FROM (cte JOIN t2 ON (1 = 1))")
+                .consumes_one_shot
+        );
+        assert!(
+            !classify(
+                b"WITH c1 AS (SELECT 1), c2 AS (SELECT 2) SELECT * FROM (c1 JOIN c2 ON (1, 2) = (1, 2))"
+            )
+            .consumes_one_shot
+        );
+        assert!(classify(b"SELECT v FROM (SELECT v FROM t2 WHERE id = 5) sub").consumes_one_shot);
+        assert!(classify(b"(SELECT v FROM t1 WHERE id = 1)").consumes_one_shot);
+        assert_eq!(
+            classify(b"(SELECT v FROM t1 WHERE id = 1)").table,
+            t(None, "t1")
+        );
+        assert!(
+            classify(b"(SELECT 1) UNION ALL (SELECT v FROM t2 WHERE id = 5)").consumes_one_shot
+        );
+
+        // Text-protocol EXECUTE, explicit `tx_read_ts` clear, `tidb_snapshot`, and multi-statement batches.
+        assert!(classify(b"EXECUTE s USING @id").consumes_one_shot);
+        assert!(!classify(b"PREPARE s FROM 'SELECT v FROM t2 WHERE id = ?'").consumes_one_shot);
+        for clear_sql in [
+            &b"SET @@tx_read_ts = ''"[..],
+            b"SET @@session.tx_read_ts = \"\"",
+            b"SET SESSION tx_read_ts = NULL",
+            b"SET tx_read_ts = DEFAULT",
+            b"SET @@tidb_snapshot = '2026-01-01 00:00:00'",
+        ] {
+            let c = classify(clear_sql);
+            assert!(!c.one_shot_txn, "{:?}", std::str::from_utf8(clear_sql));
+            assert!(c.consumes_one_shot, "{:?}", std::str::from_utf8(clear_sql));
+        }
+        assert!(!classify(b"SET @@tidb_snapshot = ''").consumes_one_shot);
+
+        // Bare COMMIT / ROLLBACK outside a transaction must not mark `consumes_one_shot`,
+        // whereas `BEGIN; COMMIT;` and `SELECT 1; SELECT * FROM t2` consume, and
+        // `SET TRANSACTION ...; SELECT * FROM t2` arms then consumes in one batch.
+        assert!(!classify(b"COMMIT").consumes_one_shot);
+        assert!(!classify(b"ROLLBACK").consumes_one_shot);
+        assert!(classify(b"BEGIN; COMMIT;").consumes_one_shot);
+        assert!(classify(b"SELECT 1; SELECT v FROM t2 WHERE id = 5").consumes_one_shot);
+        let arm_then_use = classify(
+            b"SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'; SELECT v FROM t2 WHERE id = 5",
+        );
+        assert!(!arm_then_use.one_shot_txn);
+        assert!(arm_then_use.consumes_one_shot);
+        let use_then_arm = classify(
+            b"SELECT v FROM t1 WHERE id = 1; SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'",
+        );
+        assert!(use_then_arm.one_shot_txn);
+        assert!(!use_then_arm.consumes_one_shot);
     }
 
     #[test]

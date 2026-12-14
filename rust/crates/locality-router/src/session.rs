@@ -218,7 +218,8 @@ pub struct Session {
     durable_version: u64,
     /// `LAST_INSERT_ID()` of the session, when tracking reports it.
     lii: Option<u64>,
-    /// The session holds unmigratable state (reported by tracking).
+    /// The session holds unmigratable state (reported by tracking, or inferred
+    /// locally for one-shot transaction settings when tracking is disabled).
     blocked: bool,
     stmts: HashMap<u32, Stmt>,
     next_stmt_id: u32,
@@ -318,24 +319,6 @@ fn stmt_id(pkt: &[u8]) -> Option<u32> {
 fn set_stmt_id(pkt: &mut [u8], id: u32) {
     if pkt.len() >= 5 {
         pkt[1..5].copy_from_slice(&id.to_le_bytes());
-    }
-}
-
-/// Without session tracking: whether a statement that succeeded outside a
-/// transaction proves no one-shot `SET TRANSACTION` setting is still pending.
-///
-/// `TiDB` consumes `tx_read_ts` only in a `SELECT` that reads a table (or an
-/// `EXECUTE` of one) and clears it when that transaction ends; `SELECT 1`,
-/// `SET`, `SHOW`, `USE` and the like leave it armed, so unpinning after them
-/// lets the next statement migrate with it and leaves it behind on this
-/// backend for a later warm switch back. DML fails while `tx_read_ts` is
-/// pending, so a successful one proves it is gone. `tx_isolation_one_shot` is
-/// consumed by any statement, so this rule only keeps it pinned longer.
-fn consumes_one_shot_txn(c: &Classified) -> bool {
-    match c.kind {
-        Kind::Select => c.table.is_some(),
-        Kind::Insert | Kind::Update | Kind::Delete | Kind::Commit | Kind::Rollback => true,
-        Kind::Begin | Kind::Use | Kind::Kill | Kind::Other => false,
     }
 }
 
@@ -1164,7 +1147,7 @@ impl Session {
         if !self.send_with_prelude(pkt).await? {
             return Ok(());
         }
-        let ok = self.relay_statement(false, &c).await?;
+        let ok = self.relay_statement(false, &c, false).await?;
         if ok && let Some(db) = &c.use_db {
             self.db = Some(db.clone());
         }
@@ -1404,7 +1387,7 @@ impl Session {
     }
 
     /// Applies what the last statement reported to the session state.
-    fn after_statement(&mut self, c: &Classified) {
+    fn after_statement(&mut self, c: &Classified, was_in_trans: bool, is_stmt_execute: bool) {
         let o = std::mem::take(&mut self.observed);
         let cur = self.cur;
         if self.backends[cur].tracking {
@@ -1441,9 +1424,16 @@ impl Session {
                 self.bump_durable();
             }
             if !o.err {
+                // In TiDB, binary-protocol `COM_STMT_EXECUTE` runs through
+                // `ExecutePreparedStmt` -> `OnExecutePreparedStmt`, which consumes
+                // `tx_read_ts` on any successful read-only execution (even `SELECT 1`),
+                // whereas a bare `COMMIT` / `ROLLBACK` only consumes when ending an
+                // active transaction (`was_in_trans`).
+                let consumes = c.consumes_one_shot
+                    || (is_stmt_execute && !matches!(c.kind, Kind::Commit | Kind::Rollback));
                 if c.one_shot_txn {
                     self.blocked = true;
-                } else if !self.backends[cur].in_trans() && consumes_one_shot_txn(c) {
+                } else if !self.backends[cur].in_trans() && (was_in_trans || consumes) {
                     self.blocked = false;
                 }
             }
@@ -1498,10 +1488,16 @@ impl Session {
 
     /// Relays the response of a statement and applies what it reported.
     /// Returns whether the response ended without an error.
-    async fn relay_statement(&mut self, cursor: bool, c: &Classified) -> io::Result<bool> {
+    async fn relay_statement(
+        &mut self,
+        cursor: bool,
+        c: &Classified,
+        is_stmt_execute: bool,
+    ) -> io::Result<bool> {
+        let was_in_trans = self.backends[self.cur].in_trans();
         self.observed = Observed::default();
         let ok = self.relay_result(cursor, false).await?;
-        self.after_statement(c);
+        self.after_statement(c, was_in_trans, is_stmt_execute);
         Ok(ok)
     }
 
@@ -1888,7 +1884,7 @@ impl Session {
         }
         self.long_data.remove(&id);
         let ok = match entry {
-            Some(c) => self.relay_statement(cursor, &c).await?,
+            Some(c) => self.relay_statement(cursor, &c, true).await?,
             None => self.relay_result(cursor, false).await?,
         };
         if cursor && ok && self.backends[self.cur].status & status::CURSOR_EXISTS != 0 {
@@ -1900,13 +1896,14 @@ impl Session {
     }
 
     /// Consumes and writes the next eligible buffered packet to `cur` as part
-    /// of a pipelined in-transaction batch. Returns `Ok(Some((resp_seq, class, stop)))`
-    /// when a packet was staged, or `Ok(None)` when the batch must end before it.
+    /// of a pipelined in-transaction batch. Returns
+    /// `Ok(Some((resp_seq, class, is_stmt_execute, stop)))` when a packet was
+    /// staged, or `Ok(None)` when the batch must end before it.
     async fn try_stage_pipelined(
         &mut self,
         pkt: &mut Vec<u8>,
         total_bytes: &mut usize,
-    ) -> io::Result<Option<(u8, Option<Arc<Classified>>, bool)>> {
+    ) -> io::Result<Option<(u8, Option<Arc<Classified>>, bool, bool)>> {
         let Some(peek) = self.client.peek_buffered_packet() else {
             return Ok(None);
         };
@@ -1967,7 +1964,7 @@ impl Session {
                 b.reset_seq();
                 b.write(pkt).await?;
                 *total_bytes += pkt.len() + 4;
-                Ok(Some((resp_seq, Some(next_entry), stop)))
+                Ok(Some((resp_seq, Some(next_entry), true, stop)))
             }
             Some(&cmd::QUERY) => {
                 let mut sql_buf = [0u8; 64];
@@ -1991,7 +1988,7 @@ impl Session {
                 b.reset_seq();
                 b.write(pkt).await?;
                 *total_bytes += pkt.len() + 4;
-                Ok(Some((resp_seq, Some(c), true)))
+                Ok(Some((resp_seq, Some(c), false, true)))
             }
             _ => Ok(None),
         }
@@ -2007,22 +2004,22 @@ impl Session {
         pkt: &mut Vec<u8>,
         first_entry: Option<Arc<Classified>>,
     ) -> io::Result<()> {
-        let mut items: Vec<(u8, Option<Arc<Classified>>)> = Vec::with_capacity(16);
+        let mut items: Vec<(u8, Option<Arc<Classified>>, bool)> = Vec::with_capacity(16);
         let mut total_bytes = pkt.len() + 4;
         {
             let b = &mut self.backends[self.cur].conn;
             b.reset_seq();
             b.write(pkt).await?;
         }
-        items.push((self.client.seq, first_entry));
+        items.push((self.client.seq, first_entry, true));
 
         while items.len() < MAX_PIPELINE_PACKETS {
-            let Some((resp_seq, entry, stop)) =
+            let Some((resp_seq, entry, is_exec, stop)) =
                 self.try_stage_pipelined(pkt, &mut total_bytes).await?
             else {
                 break;
             };
-            items.push((resp_seq, entry));
+            items.push((resp_seq, entry, is_exec));
             if stop {
                 break;
             }
@@ -2030,12 +2027,13 @@ impl Session {
 
         self.backends[self.cur].conn.flush().await?;
         let count = items.len();
-        for (idx, (resp_seq, classified)) in items.into_iter().enumerate() {
+        for (idx, (resp_seq, classified, is_exec)) in items.into_iter().enumerate() {
             self.client.seq = resp_seq;
+            let was_in_trans = self.backends[self.cur].in_trans();
             self.observed = Observed::default();
             self.relay_result_opts(false, false, false).await?;
             if let Some(c) = classified {
-                self.after_statement(&c);
+                self.after_statement(&c, was_in_trans, is_exec);
             }
             if idx + 1 < count && !self.backends[self.cur].conn.has_buffered_data() {
                 self.client.flush().await?;
@@ -3668,11 +3666,22 @@ mod tests {
                                 "cannot set read timestamp to a future time",
                             ))
                             .await?;
+                        } else if up.contains("''")
+                            || up.contains("\"\"")
+                            || up.ends_with("NULL")
+                            || up.ends_with("DEFAULT")
+                        {
+                            one_shot_ts = None;
+                            conn.send(&status_ok(in_trans, tracking, true, false))
+                                .await?;
                         } else {
                             one_shot_ts = Some("2026-01-01".to_owned());
                             conn.send(&status_ok(in_trans, tracking, true, true))
                                 .await?;
                         }
+                    } else if up == "BEGIN; COMMIT;" {
+                        one_shot_ts = None;
+                        conn.send(&status_ok(false, tracking, false, false)).await?;
                     } else if up == "BEGIN" || up.starts_with("START TRANSACTION") {
                         if up.contains("AS OF") && (up.contains("2099") || one_shot_ts.is_some()) {
                             conn.send(&wire::err_packet(
@@ -3687,9 +3696,16 @@ mod tests {
                                 .await?;
                         }
                     } else if up == "COMMIT" || up == "ROLLBACK" {
-                        in_trans = false;
-                        one_shot_ts = None;
-                        conn.send(&status_ok(false, tracking, false, false)).await?;
+                        // Like TiDB `CleanupTxnReadTSIfUsed()`: ending an explicit
+                        // transaction consumes `tx_read_ts`, whereas a bare
+                        // `COMMIT` / `ROLLBACK` outside a transaction leaves an
+                        // unused `tx_read_ts` armed.
+                        if in_trans {
+                            in_trans = false;
+                            one_shot_ts = None;
+                        }
+                        conn.send(&status_ok(false, tracking, false, one_shot_ts.is_some()))
+                            .await?;
                     } else if up.starts_with("UPDATE ") && one_shot_ts.is_some() {
                         // TiDB rejects DML before it consumes `tx_read_ts`, so
                         // the one-shot setting stays armed.
@@ -3705,9 +3721,12 @@ mod tests {
                     } else if up == "SELECT LAST_INSERT_ID()" {
                         send_row(&mut conn, &[&lii.to_string()]).await?;
                     } else {
-                        // Only a statement that reads a table consumes
-                        // `tx_read_ts`; `SELECT 1`, `SET`, `SHOW` leave it armed.
-                        if !in_trans && up.starts_with("SELECT ") && up.contains(" FROM ") {
+                        // Only a statement that reads a real table (or `EXECUTE`)
+                        // consumes `tx_read_ts`; `SELECT 1`, `SELECT EXTRACT(... FROM ...)`,
+                        // tableless CTEs, `SET`, and `SHOW` leave it armed.
+                        let reads_real_tbl = up.starts_with("EXECUTE ")
+                            || (up.contains(" FROM T1") || up.contains(" FROM T2"));
+                        if !in_trans && reads_real_tbl {
                             one_shot_ts = None;
                         }
                         conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
@@ -3785,10 +3804,27 @@ mod tests {
                         } else {
                             cursors.remove(&sid);
                             let up_stmt = sql.to_uppercase();
+                            if (up_stmt.starts_with("UPDATE ")
+                                || up_stmt.starts_with("INSERT ")
+                                || up_stmt.starts_with("DELETE "))
+                                && one_shot_ts.is_some()
+                            {
+                                conn.send(&wire::err_packet(
+                                    1105,
+                                    b"HY000",
+                                    "only support read-only statement during read-only staleness transactions",
+                                ))
+                                .await?;
+                                continue;
+                            }
                             if up_stmt == "BEGIN" || up_stmt.starts_with("START TRANSACTION") {
                                 in_trans = true;
                             } else if up_stmt == "COMMIT" || up_stmt == "ROLLBACK" {
-                                in_trans = false;
+                                if in_trans {
+                                    in_trans = false;
+                                    one_shot_ts = None;
+                                }
+                            } else if !in_trans {
                                 one_shot_ts = None;
                             }
                             conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
@@ -5085,9 +5121,11 @@ mod tests {
             assert!(logged(&log_b).len() > b_before);
             expect_ok(&mut cli, "UPDATE t1 SET v = 2 WHERE id = 1").await?;
 
-            // 1b. Statements that do not read a table (`SELECT 1`, `SET`) and DML that
-            // fails under the pending stale read leave tx_read_ts armed on A, so the
-            // session must stay pinned until a table read consumes it.
+            // 1b. Statements that do not read a real table (`SELECT 1`, `SET`,
+            // `SELECT EXTRACT(YEAR FROM NOW())`, tableless CTEs, and bare autocommit
+            // `ROLLBACK` / `COMMIT`) plus DML rejected under the pending stale read
+            // all leave `tx_read_ts` armed on A, so the session must stay pinned
+            // until a real table read consumes it.
             expect_ok(
                 &mut cli,
                 "SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'",
@@ -5095,6 +5133,10 @@ mod tests {
             .await?;
             expect_ok(&mut cli, "SELECT 1").await?;
             expect_ok(&mut cli, "SET @x = 1").await?;
+            expect_ok(&mut cli, "ROLLBACK").await?;
+            expect_ok(&mut cli, "COMMIT").await?;
+            expect_ok(&mut cli, "SELECT EXTRACT(YEAR FROM NOW())").await?;
+            expect_ok(&mut cli, "WITH cte AS (SELECT 1) SELECT * FROM cte").await?;
             let rejected =
                 command(&mut cli, &query_packet(b"UPDATE t1 SET v = 9 WHERE id = 1")).await?;
             assert_eq!(wire::kind(&rejected), PacketKind::Err);
@@ -5118,6 +5160,92 @@ mod tests {
             expect_ok(&mut cli, "COMMIT").await?;
             expect_ok(&mut cli, "UPDATE t1 SET v = 3 WHERE id = 1").await?;
             expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+
+            quit(cli, task).await;
+            assert_eq!(
+                r.counters.verify_mismatch.load(Ordering::Relaxed),
+                0,
+                "session state mismatch (track={session_track})"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_shot_untracked_unpins_on_derived_table_execute_clear_and_binary_stmt()
+    -> io::Result<()> {
+        for session_track in [true, false] {
+            let (log_a, log_b) = (new_log(), new_log());
+            let addr_a = spawn_state_backend(8750, Arc::clone(&log_a), None).await?;
+            let addr_b = spawn_state_backend(8850, Arc::clone(&log_b), None).await?;
+            let r = Router::with_options(
+                vec![],
+                vec![],
+                SessionOptions {
+                    session_track,
+                    verify_session_states: true,
+                    ..SessionOptions::default()
+                },
+            );
+            seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+            let mut cli = connect_client(proxy).await?;
+
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+
+            // 1. Derived-table SELECTs, text-protocol EXECUTE, multi-statement
+            // `BEGIN; COMMIT;`, and `SET @@tx_read_ts = ''` all consume/clear `tx_read_ts`
+            // and must unpin the session so the very next query on t2 routes to B.
+            for consume_sql in [
+                "SELECT v FROM (SELECT v FROM t2 WHERE id = 5) sub",
+                "EXECUTE stmt_t2",
+                "BEGIN; COMMIT;",
+                "SET @@tx_read_ts = ''",
+            ] {
+                expect_ok(&mut cli, "SET @@tx_read_ts = '2026-01-01 00:00:00'").await?;
+                expect_ok(&mut cli, consume_sql).await?;
+                let b_before = logged(&log_b).len();
+                expect_ok(&mut cli, "SELECT * FROM t2").await?;
+                assert!(
+                    logged(&log_b).len() > b_before,
+                    "session stayed stuck pinned after `{consume_sql}` (track={session_track})"
+                );
+                expect_ok(&mut cli, "UPDATE t1 SET v = 4 WHERE id = 1").await?;
+            }
+
+            // 2. Binary-protocol `COM_STMT_EXECUTE` of `SELECT 1` consumes `tx_read_ts`
+            // in TiDB (`OnExecutePreparedStmt`), whereas a prepared `ROLLBACK` outside a
+            // transaction leaves `tx_read_ts` armed.
+            let prep_sel = command(&mut cli, b"\x16SELECT 1").await?;
+            let sid_sel = stmt_id(&prep_sel).ok_or_else(|| other("prepare SELECT 1 failed"))?;
+            let prep_rb = command(&mut cli, b"\x16ROLLBACK").await?;
+            let sid_rb = stmt_id(&prep_rb).ok_or_else(|| other("prepare ROLLBACK failed"))?;
+            expect_ok(&mut cli, "SET @@tx_read_ts = '2026-01-01 00:00:00'").await?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &execute_packet(sid_rb)).await?),
+                PacketKind::Ok
+            );
+            let b_before = logged(&log_b).len();
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert_eq!(
+                logged(&log_b).len(),
+                b_before,
+                "prepared ROLLBACK outside txn unpinned early (track={session_track})"
+            );
+            expect_ok(&mut cli, "SET @@tx_read_ts = '2026-01-01 00:00:00'").await?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &execute_packet(sid_sel)).await?),
+                PacketKind::Ok
+            );
+            let b_before = logged(&log_b).len();
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert!(
+                logged(&log_b).len() > b_before,
+                "prepared SELECT 1 left session stuck pinned (track={session_track})"
+            );
+            expect_ok(&mut cli, "UPDATE t1 SET v = 5 WHERE id = 1").await?;
 
             quit(cli, task).await;
             assert_eq!(
