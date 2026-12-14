@@ -586,6 +586,16 @@ impl Session {
                 _ => self.on_other(&pkt, command).await,
             };
             if let Err(e) = r {
+                if handle.is_killed()
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                    )
+                {
+                    break Ok(());
+                }
                 break Err(e);
             }
             if pkt.capacity() > 64 * 1024 {
@@ -1177,7 +1187,7 @@ impl Session {
             && !k.query
             && let Some(h) = target
         {
-            h.killed.notify_one();
+            h.mark_killed();
         }
         Ok(())
     }

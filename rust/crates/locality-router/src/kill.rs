@@ -17,6 +17,7 @@
 //! group for a `KILL` that reaches it through another router or directly.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use tokio::sync::Notify;
@@ -32,6 +33,8 @@ pub struct SessionHandle {
     current: Mutex<(String, u32)>,
     /// Signalled when the session is killed with `KILL CONNECTION`.
     pub killed: Notify,
+    /// Set to true when the session is intentionally terminated via `KILL CONNECTION`.
+    killed_flag: AtomicBool,
     /// Number of live backend connections of this session per physical ID.
     ids: Mutex<HashMap<u32, usize>>,
 }
@@ -48,6 +51,7 @@ impl SessionHandle {
             client_id: id,
             current: Mutex::default(),
             killed: Notify::default(),
+            killed_flag: AtomicBool::new(false),
             ids: Mutex::default(),
         });
         h.set_current(addr, id);
@@ -114,6 +118,17 @@ impl SessionHandle {
     /// The connection that runs the session now.
     pub fn current(&self) -> (String, u32) {
         self.current.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// Marks the session as intentionally killed and wakes any idle wait.
+    pub fn mark_killed(&self) {
+        self.killed_flag.store(true, Ordering::Release);
+        self.killed.notify_one();
+    }
+
+    /// Returns whether this session was intentionally killed via `KILL CONNECTION`.
+    pub fn is_killed(&self) -> bool {
+        self.killed_flag.load(Ordering::Acquire)
     }
 }
 
@@ -182,6 +197,9 @@ mod tests {
         drop(h);
         assert!(lookup(1001).is_none());
         assert!(lookup(3003).is_some_and(|s| Arc::ptr_eq(&s, &newer)));
+        assert!(!newer.is_killed());
+        newer.mark_killed();
+        assert!(newer.is_killed());
         drop(newer);
         assert!(lookup(3003).is_none());
         assert!(lookup(u64::MAX).is_none());
