@@ -171,6 +171,42 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
             "--no-session-track" => o.session.session_track = false,
             "--no-pipeline-begin" => o.session.pipeline_begin = false,
             "--verify-session-states" => o.session.verify_session_states = true,
+            "--keyspace-id" => {
+                let id: u32 = value()?
+                    .parse()
+                    .map_err(|e| format!("--keyspace-id: {e}"))?;
+                if id > keycodec::MAX_KEYSPACE_ID {
+                    return Err(format!(
+                        "--keyspace-id must be <= {}",
+                        keycodec::MAX_KEYSPACE_ID
+                    ));
+                }
+                o.session.keyspace_id = Some(id);
+            }
+            "--max-cached-tables" => {
+                let n: usize = value()?
+                    .parse()
+                    .map_err(|e| format!("--max-cached-tables: {e}"))?;
+                if n == 0 {
+                    return Err("--max-cached-tables must be at least 1".to_owned());
+                }
+                o.session.max_cached_tables = n;
+            }
+            "--table-idle-ttl-secs" => {
+                let secs: u64 = value()?
+                    .parse()
+                    .map_err(|e| format!("--table-idle-ttl-secs: {e}"))?;
+                o.session.table_idle_ttl = Duration::from_secs(secs);
+            }
+            "--refresh-concurrency" => {
+                let n: usize = value()?
+                    .parse()
+                    .map_err(|e| format!("--refresh-concurrency: {e}"))?;
+                if n == 0 {
+                    return Err("--refresh-concurrency must be at least 1".to_owned());
+                }
+                o.session.refresh_concurrency = n;
+            }
             other => return Err(format!("unknown flag {other}")),
         }
     }
