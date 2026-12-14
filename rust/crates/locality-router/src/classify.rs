@@ -658,7 +658,12 @@ fn max_param_index(c: &Classified) -> Option<usize> {
     max
 }
 
-fn has_executable_comment(sql: &[u8]) -> bool {
+/// Whether the first statement of `sql` carries an executable comment
+/// (`/*! ... */` or `/*T! ... */`), which the tokenizer skips but `TiDB` runs.
+/// Scanning stops at the first `;` outside quotes and comments so an
+/// executable comment in a later statement of a batch does not change how the
+/// leading `BEGIN` is treated.
+fn first_stmt_has_executable_comment(sql: &[u8]) -> bool {
     let mut i = 0;
     while i + 2 < sql.len() {
         match sql[i] {
@@ -704,6 +709,7 @@ fn has_executable_comment(sql: &[u8]) -> bool {
                 }
                 i += 2;
             }
+            b';' => return false,
             _ => i += 1,
         }
     }
@@ -770,8 +776,8 @@ pub fn classify(sql: &[u8]) -> Classified {
         .iter()
         .position(|t| *t == Tok::Punct(b';'))
         .is_some_and(|i| i + 1 < toks.len());
-    let exec_comment =
-        matches!(word(toks.first()), Some("begin" | "start")) && has_executable_comment(sql);
+    let exec_comment = matches!(word(toks.first()), Some("begin" | "start"))
+        && first_stmt_has_executable_comment(sql);
     let stmt_toks = if multi && !exec_comment {
         skip_leading_begin(&toks)
     } else {
@@ -1108,6 +1114,15 @@ mod tests {
         assert!(!classify(b"START TRANSACTION WITH CONSISTENT SNAPSHOT").simple_begin);
         assert!(!classify(b"START TRANSACTION WITH CONSISTENT SNAPSHOT").hold_begin);
         assert!(!classify(b"START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */").hold_begin);
+        // An executable comment in the leading BEGIN keeps the batch whole; one in a
+        // later statement does not stop the batch from routing by that statement.
+        let snap_batch =
+            classify(b"START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */; SELECT * FROM t1");
+        assert_eq!(snap_batch.kind, Kind::Other);
+        assert_eq!(snap_batch.table, None);
+        let hint_batch = classify(b"BEGIN; SELECT /*!40001 SQL_NO_CACHE */ * FROM t1 WHERE id = 1");
+        assert_eq!(hint_batch.kind, Kind::Select);
+        assert_eq!(hint_batch.table, t(None, "t1"));
         let as_of =
             classify(b"START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 5 SECOND");
         assert_eq!(as_of.kind, Kind::Begin);

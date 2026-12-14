@@ -321,6 +321,24 @@ fn set_stmt_id(pkt: &mut [u8], id: u32) {
     }
 }
 
+/// Without session tracking: whether a statement that succeeded outside a
+/// transaction proves no one-shot `SET TRANSACTION` setting is still pending.
+///
+/// `TiDB` consumes `tx_read_ts` only in a `SELECT` that reads a table (or an
+/// `EXECUTE` of one) and clears it when that transaction ends; `SELECT 1`,
+/// `SET`, `SHOW`, `USE` and the like leave it armed, so unpinning after them
+/// lets the next statement migrate with it and leaves it behind on this
+/// backend for a later warm switch back. DML fails while `tx_read_ts` is
+/// pending, so a successful one proves it is gone. `tx_isolation_one_shot` is
+/// consumed by any statement, so this rule only keeps it pinned longer.
+fn consumes_one_shot_txn(c: &Classified) -> bool {
+    match c.kind {
+        Kind::Select => c.table.is_some(),
+        Kind::Insert | Kind::Update | Kind::Delete | Kind::Commit | Kind::Rollback => true,
+        Kind::Begin | Kind::Use | Kind::Kill | Kind::Other => false,
+    }
+}
+
 /// Complete the optional `MySQL` `SSLRequest` upgrade before reading credentials.
 async fn read_login(
     mut client: PacketConn,
@@ -1425,7 +1443,7 @@ impl Session {
             if !o.err {
                 if c.one_shot_txn {
                     self.blocked = true;
-                } else if !self.backends[cur].in_trans() {
+                } else if !self.backends[cur].in_trans() && consumes_one_shot_txn(c) {
                     self.blocked = false;
                 }
             }
@@ -3673,9 +3691,8 @@ mod tests {
                         one_shot_ts = None;
                         conn.send(&status_ok(false, tracking, false, false)).await?;
                     } else if up.starts_with("UPDATE ") && one_shot_ts.is_some() {
-                        if !in_trans {
-                            one_shot_ts = None;
-                        }
+                        // TiDB rejects DML before it consumes `tx_read_ts`, so
+                        // the one-shot setting stays armed.
                         conn.send(&wire::err_packet(
                             1105,
                             b"HY000",
@@ -3688,7 +3705,9 @@ mod tests {
                     } else if up == "SELECT LAST_INSERT_ID()" {
                         send_row(&mut conn, &[&lii.to_string()]).await?;
                     } else {
-                        if !in_trans {
+                        // Only a statement that reads a table consumes
+                        // `tx_read_ts`; `SELECT 1`, `SET`, `SHOW` leave it armed.
+                        if !in_trans && up.starts_with("SELECT ") && up.contains(" FROM ") {
                             one_shot_ts = None;
                         }
                         conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
@@ -5062,6 +5081,32 @@ mod tests {
                 logged(&log_b)
             );
             // Next live query on t2 migrates cleanly to B, and warm return to A allows live UPDATE.
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert!(logged(&log_b).len() > b_before);
+            expect_ok(&mut cli, "UPDATE t1 SET v = 2 WHERE id = 1").await?;
+
+            // 1b. Statements that do not read a table (`SELECT 1`, `SET`) and DML that
+            // fails under the pending stale read leave tx_read_ts armed on A, so the
+            // session must stay pinned until a table read consumes it.
+            expect_ok(
+                &mut cli,
+                "SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'",
+            )
+            .await?;
+            expect_ok(&mut cli, "SELECT 1").await?;
+            expect_ok(&mut cli, "SET @x = 1").await?;
+            let rejected =
+                command(&mut cli, &query_packet(b"UPDATE t1 SET v = 9 WHERE id = 1")).await?;
+            assert_eq!(wire::kind(&rejected), PacketKind::Err);
+            let b_before = logged(&log_b).len();
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert_eq!(
+                logged(&log_b).len(),
+                b_before,
+                "stale read after non-consuming statements migrated away from A \
+                 (track={session_track}): {:?}",
+                logged(&log_b)
+            );
             expect_ok(&mut cli, "SELECT * FROM t2").await?;
             assert!(logged(&log_b).len() > b_before);
             expect_ok(&mut cli, "UPDATE t1 SET v = 2 WHERE id = 1").await?;
