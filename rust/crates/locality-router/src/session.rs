@@ -321,6 +321,24 @@ fn set_stmt_id(pkt: &mut [u8], id: u32) {
     }
 }
 
+/// Without session tracking: whether a statement that succeeded outside a
+/// transaction proves no one-shot `SET TRANSACTION` setting is still pending.
+///
+/// `TiDB` consumes `tx_read_ts` only in a `SELECT` that reads a table (or an
+/// `EXECUTE` of one) and clears it when that transaction ends; `SELECT 1`,
+/// `SET`, `SHOW`, `USE` and the like leave it armed, so unpinning after them
+/// lets the next statement migrate with it and leaves it behind on this
+/// backend for a later warm switch back. DML fails while `tx_read_ts` is
+/// pending, so a successful one proves it is gone. `tx_isolation_one_shot` is
+/// consumed by any statement, so this rule only keeps it pinned longer.
+fn consumes_one_shot_txn(c: &Classified) -> bool {
+    match c.kind {
+        Kind::Select => c.table.is_some(),
+        Kind::Insert | Kind::Update | Kind::Delete | Kind::Commit | Kind::Rollback => true,
+        Kind::Begin | Kind::Use | Kind::Kill | Kind::Other => false,
+    }
+}
+
 /// Complete the optional `MySQL` `SSLRequest` upgrade before reading credentials.
 async fn read_login(
     mut client: PacketConn,
@@ -1114,8 +1132,12 @@ impl Session {
         let held = self.pending_begin.is_some();
         if self.at_boundary() || held {
             match c.kind {
-                Kind::Begin => {
+                Kind::Begin if c.hold_begin && !self.blocked => {
                     // Hold the BEGIN until the first statement names a table.
+                    // Snapshot-taking `START TRANSACTION` forms (`!c.hold_begin`)
+                    // and sessions already pinned by unmigratable state
+                    // (`self.blocked`, e.g. a pending one-shot `SET TRANSACTION`)
+                    // are sent immediately instead.
                     let autocommit = self.backends[self.cur].status & status::AUTOCOMMIT;
                     self.pending_begin = Some((pkt.to_vec(), c.simple_begin));
                     return self
@@ -1412,10 +1434,19 @@ impl Session {
             if o.status_seen {
                 self.blocked = o.blocked;
             }
-        } else if c.dirty || (c.kind == Kind::Insert && o.header_lii != 0) {
-            // Without tracking, an auto-increment insert may change
-            // LAST_INSERT_ID(); the session states carry it.
-            self.bump_durable();
+        } else {
+            if c.dirty || (c.kind == Kind::Insert && o.header_lii != 0) {
+                // Without tracking, an auto-increment insert may change
+                // LAST_INSERT_ID(); the session states carry it.
+                self.bump_durable();
+            }
+            if !o.err {
+                if c.one_shot_txn {
+                    self.blocked = true;
+                } else if !self.backends[cur].in_trans() && consumes_one_shot_txn(c) {
+                    self.blocked = false;
+                }
+            }
         }
     }
 
@@ -1807,7 +1838,7 @@ impl Session {
             // Prepared BEGIN / COMMIT / ROLLBACK (sysbench prepares them):
             // same holding rules as for COM_QUERY.
             match c.kind {
-                Kind::Begin => {
+                Kind::Begin if c.hold_begin && !self.blocked => {
                     let autocommit = self.backends[self.cur].status & status::AUTOCOMMIT;
                     let sql = self
                         .stmts
@@ -3519,9 +3550,27 @@ mod tests {
         conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await?;
         let ok = wire::ok_packet(status::AUTOCOMMIT);
         let mut lii = 0u64;
+        let mut tracking = false;
+        let mut in_trans = false;
+        let mut one_shot_ts: Option<String> = None;
         let mut next_stmt = 1u32;
         let mut stmts: HashMap<u32, String> = HashMap::new();
         let mut cursors: HashSet<u32> = HashSet::new();
+        let status_ok = |in_trans: bool, tracking: bool, changed: bool, blocked: bool| {
+            let mut st = status::AUTOCOMMIT;
+            if in_trans {
+                st |= status::IN_TRANS;
+            }
+            if tracking {
+                if changed {
+                    st |= status::SESSION_STATE_CHANGED;
+                }
+                if blocked {
+                    st |= status::TIDB_ONE_UNMIGRATABLE;
+                }
+            }
+            wire::ok_packet(st)
+        };
         loop {
             conn.reset_seq();
             let pkt = match idle_close {
@@ -3565,24 +3614,89 @@ mod tests {
                     let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
                     let up = sql.to_uppercase();
                     log_push(&log, format!("{id} {sql}"));
-                    if up.starts_with("SELECT TRANSPORT FROM ") {
+                    if up.starts_with("SET SESSION TIDB_ONE_SESSION_TRACK = ON") {
+                        tracking = true;
+                        conn.send(&ok).await?;
+                    } else if up.starts_with("SELECT TRANSPORT FROM ") {
                         let transport = if conn.is_tls() { "TLS" } else { "plain" };
                         send_row(&mut conn, &[transport]).await?;
                     } else if up == "SHOW SESSION_STATES" {
-                        let states = format!("{{\"last-insert-id\":{lii}}}");
+                        let states = match (tracking, &one_shot_ts) {
+                            (true, Some(ts)) => format!(
+                                "{{\"last-insert-id\":{lii},\"track\":\"on\",\"tx-read-ts\":\"{ts}\"}}"
+                            ),
+                            (true, None) => {
+                                format!("{{\"last-insert-id\":{lii},\"track\":\"on\"}}")
+                            }
+                            (false, Some(ts)) => {
+                                format!("{{\"last-insert-id\":{lii},\"tx-read-ts\":\"{ts}\"}}")
+                            }
+                            (false, None) => format!("{{\"last-insert-id\":{lii}}}"),
+                        };
                         let tok = format!("tok:{}", String::from_utf8_lossy(&cur_user));
                         send_row(&mut conn, &[&states, &tok]).await?;
                     } else if up.starts_with("SET SESSION_STATES") {
                         lii = sql
                             .split("\"last-insert-id\":")
                             .nth(1)
-                            .map_or(0, last_number);
-                        conn.send(&ok).await?;
+                            .and_then(|s| {
+                                s.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+                            })
+                            .unwrap_or(0);
+                        tracking = sql.contains("\"track\":\"on\"");
+                        one_shot_ts = sql
+                            .split("\"tx-read-ts\":\"")
+                            .nth(1)
+                            .and_then(|s| s.split('"').next())
+                            .map(str::to_owned);
+                        conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
+                            .await?;
                     } else if up == "USE BAD_DB" {
                         conn.send(&wire::err_packet(
                             1049,
                             b"42000",
                             "Unknown database 'bad_db'",
+                        ))
+                        .await?;
+                    } else if up.starts_with("SET TRANSACTION READ ONLY AS OF")
+                        || up.starts_with("SET @@TX_READ_TS")
+                    {
+                        if up.contains("2099") {
+                            conn.send(&wire::err_packet(
+                                1105,
+                                b"HY000",
+                                "cannot set read timestamp to a future time",
+                            ))
+                            .await?;
+                        } else {
+                            one_shot_ts = Some("2026-01-01".to_owned());
+                            conn.send(&status_ok(in_trans, tracking, true, true))
+                                .await?;
+                        }
+                    } else if up == "BEGIN" || up.starts_with("START TRANSACTION") {
+                        if up.contains("AS OF") && (up.contains("2099") || one_shot_ts.is_some()) {
+                            conn.send(&wire::err_packet(
+                                1105,
+                                b"HY000",
+                                "invalid or conflicting as of timestamp",
+                            ))
+                            .await?;
+                        } else {
+                            in_trans = true;
+                            conn.send(&status_ok(true, tracking, false, one_shot_ts.is_some()))
+                                .await?;
+                        }
+                    } else if up == "COMMIT" || up == "ROLLBACK" {
+                        in_trans = false;
+                        one_shot_ts = None;
+                        conn.send(&status_ok(false, tracking, false, false)).await?;
+                    } else if up.starts_with("UPDATE ") && one_shot_ts.is_some() {
+                        // TiDB rejects DML before it consumes `tx_read_ts`, so
+                        // the one-shot setting stays armed.
+                        conn.send(&wire::err_packet(
+                            1105,
+                            b"HY000",
+                            "only support read-only statement during read-only staleness transactions",
                         ))
                         .await?;
                     } else if up.starts_with("INSERT") || up.starts_with("DO LAST_INSERT_ID(") {
@@ -3591,12 +3705,21 @@ mod tests {
                     } else if up == "SELECT LAST_INSERT_ID()" {
                         send_row(&mut conn, &[&lii.to_string()]).await?;
                     } else {
-                        conn.send(&ok).await?;
+                        // Only a statement that reads a table consumes
+                        // `tx_read_ts`; `SELECT 1`, `SET`, `SHOW` leave it armed.
+                        if !in_trans && up.starts_with("SELECT ") && up.contains(" FROM ") {
+                            one_shot_ts = None;
+                        }
+                        conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
+                            .await?;
                     }
                 }
                 cmd::RESET_CONNECTION => {
                     log_push(&log, format!("{id} reset"));
                     lii = 0;
+                    tracking = false;
+                    in_trans = false;
+                    one_shot_ts = None;
                     stmts.clear();
                     cursors.clear();
                     conn.send(&ok).await?;
@@ -3623,6 +3746,9 @@ mod tests {
                         stmts.clear();
                         cursors.clear();
                         lii = 0;
+                        tracking = false;
+                        in_trans = false;
+                        one_shot_ts = None;
                         conn.send(&ok).await?;
                     }
                 }
@@ -3658,7 +3784,15 @@ mod tests {
                             conn.flush().await?;
                         } else {
                             cursors.remove(&sid);
-                            conn.send(&ok).await?;
+                            let up_stmt = sql.to_uppercase();
+                            if up_stmt == "BEGIN" || up_stmt.starts_with("START TRANSACTION") {
+                                in_trans = true;
+                            } else if up_stmt == "COMMIT" || up_stmt == "ROLLBACK" {
+                                in_trans = false;
+                                one_shot_ts = None;
+                            }
+                            conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
+                                .await?;
                         }
                     } else {
                         log_push(&log, format!("{id} execute #{sid} unknown"));
@@ -4816,6 +4950,182 @@ mod tests {
             "session stayed pinned after cursor closed: {:?}",
             logged(&log_b)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn start_transaction_as_of_and_consistent_snapshot_execute_immediately() -> io::Result<()>
+    {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(8500, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(8600, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // 1. Plain BEGIN is still held until the first query names t2, so A never sees BEGIN.
+        expect_ok(&mut cli, "BEGIN").await?;
+        assert!(
+            !logged(&log_a).iter().any(|s| s.ends_with("BEGIN")),
+            "plain BEGIN should be held: {:?}",
+            logged(&log_a)
+        );
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert!(logged(&log_b).iter().any(|s| s.ends_with("BEGIN")));
+
+        // 2. Invalid/future `START TRANSACTION READ ONLY AS OF TIMESTAMP ...` fails
+        // immediately on START TRANSACTION instead of faking OK and poisoning the next query.
+        let bad = command(
+            &mut cli,
+            &query_packet(b"START TRANSACTION READ ONLY AS OF TIMESTAMP '2099-01-01 00:00:00'"),
+        )
+        .await?;
+        assert_eq!(wire::kind(&bad), PacketKind::Err);
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+
+        // 3. Valid `START TRANSACTION READ ONLY AS OF TIMESTAMP ...` reaches the backend
+        // before the client sends any follow-up query (no snapshot-time drift), and keeps
+        // the transaction open on that backend until COMMIT.
+        let as_of_sql = "START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 5 SECOND";
+        let ok_pkt = command(&mut cli, &query_packet(as_of_sql.as_bytes())).await?;
+        assert_eq!(wire::kind(&ok_pkt), PacketKind::Ok);
+        assert_ne!(wire::ok_status(&ok_pkt).unwrap_or(0) & status::IN_TRANS, 0);
+        assert!(
+            logged(&log_a).iter().any(|s| s.ends_with(as_of_sql)),
+            "AS OF START TRANSACTION was held instead of sent immediately: {:?}",
+            logged(&log_a)
+        );
+        let b_len_before = logged(&log_b).len();
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(
+            logged(&log_b).len(),
+            b_len_before,
+            "in-transaction query switched backends: {:?}",
+            logged(&log_b)
+        );
+        expect_ok(&mut cli, "COMMIT").await?;
+
+        // 4. `START TRANSACTION WITH CONSISTENT SNAPSHOT` and `/*!40100 ... */` also
+        // execute immediately on the backend.
+        expect_ok(&mut cli, "START TRANSACTION WITH CONSISTENT SNAPSHOT").await?;
+        assert!(
+            logged(&log_a)
+                .iter()
+                .any(|s| s.ends_with("START TRANSACTION WITH CONSISTENT SNAPSHOT"))
+        );
+        expect_ok(&mut cli, "ROLLBACK").await?;
+
+        // 5. Binary-protocol prepared `START TRANSACTION READ ONLY AS OF TIMESTAMP ?`
+        // executes via COM_STMT_EXECUTE immediately instead of queuing raw SQL with `?`.
+        let prep = command(
+            &mut cli,
+            b"\x16START TRANSACTION READ ONLY AS OF TIMESTAMP ?",
+        )
+        .await?;
+        let sid = stmt_id(&prep).ok_or_else(|| other("prepare failed"))?;
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(sid)).await?),
+            PacketKind::Ok
+        );
+        assert!(
+            logged(&log_a)
+                .iter()
+                .any(|s| s.contains("execute #") && s.contains("AS OF TIMESTAMP ?")),
+            "prepared START TRANSACTION AS OF was not executed immediately: {:?}",
+            logged(&log_a)
+        );
+        expect_ok(&mut cli, "COMMIT").await?;
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_shot_set_transaction_pins_empty_begin_commit_and_untracked_warm_switch()
+    -> io::Result<()> {
+        for session_track in [true, false] {
+            let (log_a, log_b) = (new_log(), new_log());
+            let addr_a = spawn_state_backend(8700, Arc::clone(&log_a), None).await?;
+            let addr_b = spawn_state_backend(8800, Arc::clone(&log_b), None).await?;
+            let r = Router::with_options(
+                vec![],
+                vec![],
+                SessionOptions {
+                    session_track,
+                    verify_session_states: true,
+                    ..SessionOptions::default()
+                },
+            );
+            seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+            let mut cli = connect_client(proxy).await?;
+
+            // Warm both B and A, landing on A.
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+
+            // 1. Arm one-shot stale read on A, then query t2: session must stay pinned on A
+            // so A consumes its tx_read_ts, and a later warm return to A has no zombie state.
+            expect_ok(
+                &mut cli,
+                "SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'",
+            )
+            .await?;
+            let b_before = logged(&log_b).len();
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert_eq!(
+                logged(&log_b).len(),
+                b_before,
+                "stale read migrated away from A (track={session_track}): {:?}",
+                logged(&log_b)
+            );
+            // Next live query on t2 migrates cleanly to B, and warm return to A allows live UPDATE.
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert!(logged(&log_b).len() > b_before);
+            expect_ok(&mut cli, "UPDATE t1 SET v = 2 WHERE id = 1").await?;
+
+            // 1b. Statements that do not read a table (`SELECT 1`, `SET`) and DML that
+            // fails under the pending stale read leave tx_read_ts armed on A, so the
+            // session must stay pinned until a table read consumes it.
+            expect_ok(
+                &mut cli,
+                "SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'",
+            )
+            .await?;
+            expect_ok(&mut cli, "SELECT 1").await?;
+            expect_ok(&mut cli, "SET @x = 1").await?;
+            let rejected =
+                command(&mut cli, &query_packet(b"UPDATE t1 SET v = 9 WHERE id = 1")).await?;
+            assert_eq!(wire::kind(&rejected), PacketKind::Err);
+            let b_before = logged(&log_b).len();
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert_eq!(
+                logged(&log_b).len(),
+                b_before,
+                "stale read after non-consuming statements migrated away from A \
+                 (track={session_track}): {:?}",
+                logged(&log_b)
+            );
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert!(logged(&log_b).len() > b_before);
+            expect_ok(&mut cli, "UPDATE t1 SET v = 2 WHERE id = 1").await?;
+
+            // 2. Empty transaction `SET @@tx_read_ts = ...; BEGIN; COMMIT;` must reach A
+            // (not be swallowed locally as a held BEGIN + COMMIT) so A consumes tx_read_ts.
+            expect_ok(&mut cli, "SET @@tx_read_ts = '2026-01-01 00:00:00'").await?;
+            expect_ok(&mut cli, "BEGIN").await?;
+            expect_ok(&mut cli, "COMMIT").await?;
+            expect_ok(&mut cli, "UPDATE t1 SET v = 3 WHERE id = 1").await?;
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+
+            quit(cli, task).await;
+            assert_eq!(
+                r.counters.verify_mismatch.load(Ordering::Relaxed),
+                0,
+                "session state mismatch (track={session_track})"
+            );
+        }
         Ok(())
     }
 }

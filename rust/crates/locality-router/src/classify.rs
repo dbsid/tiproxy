@@ -55,6 +55,7 @@ pub struct Point {
 
 /// Classification of one statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // Orthogonal SQL classification properties.
 pub struct Classified {
     /// Statement kind.
     pub kind: Kind,
@@ -86,6 +87,17 @@ pub struct Classified {
     /// For `BEGIN`: it has no options, so it cannot fail and may be pipelined
     /// with the statement that follows it.
     pub simple_begin: bool,
+    /// For `BEGIN` / `START TRANSACTION`: whether the router may hold it until
+    /// the first statement of the transaction arrives. `START TRANSACTION`
+    /// modifiers that evaluate or lock a snapshot immediately (`READ ONLY AS OF
+    /// TIMESTAMP ...`, `WITH CONSISTENT SNAPSHOT`), depend on
+    /// `tidb_enable_noop_functions` (`READ ONLY`), or carry executable comments
+    /// (`/*! ... */`, `/*T! ... */`) must execute immediately on the backend.
+    pub hold_begin: bool,
+    /// The statement arms a one-shot transaction setting (`SET TRANSACTION ...`,
+    /// `tx_read_ts`, or `tx_isolation_one_shot`) that must pin the next
+    /// transaction to the current connection even when session tracking is off.
+    pub one_shot_txn: bool,
     /// For `KILL`.
     pub kill: Option<Kill>,
 }
@@ -646,6 +658,99 @@ fn max_param_index(c: &Classified) -> Option<usize> {
     max
 }
 
+/// Whether the first statement of `sql` carries an executable comment
+/// (`/*! ... */` or `/*T! ... */`), which the tokenizer skips but `TiDB` runs.
+/// Scanning stops at the first `;` outside quotes and comments so an
+/// executable comment in a later statement of a batch does not change how the
+/// leading `BEGIN` is treated.
+fn first_stmt_has_executable_comment(sql: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 2 < sql.len() {
+        match sql[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = sql[i];
+                i += 1;
+                while i < sql.len() {
+                    if q != b'`' && sql[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if sql[i] == q {
+                        if sql.get(i + 1) == Some(&q) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < sql.len() && sql[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'-' if sql.get(i + 1) == Some(&b'-') => {
+                while i < sql.len() && sql[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if sql.get(i + 1) == Some(&b'*') => {
+                if sql.get(i + 2) == Some(&b'!')
+                    || (matches!(sql.get(i + 2), Some(b'T' | b't'))
+                        && sql.get(i + 3) == Some(&b'!'))
+                {
+                    return true;
+                }
+                i += 2;
+                while i + 1 < sql.len() && !(sql[i] == b'*' && sql[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 2;
+            }
+            b';' => return false,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn is_one_shot_sysvar(name: &str) -> bool {
+    matches!(name, "tx_read_ts" | "tx_isolation_one_shot")
+}
+
+fn is_one_shot_txn_set(toks: &[Tok]) -> bool {
+    for stmt in toks.split(|t| *t == Tok::Punct(b';')) {
+        if word(stmt.first()) != Some("set") {
+            continue;
+        }
+        if word(stmt.get(1)) == Some("transaction") {
+            return true;
+        }
+        if word(stmt.get(1)) == Some("session")
+            && word(stmt.get(2)) == Some("transaction")
+            && stmt.iter().any(|t| word(Some(t)) == Some("as"))
+        {
+            return true;
+        }
+        if stmt[1..].iter().any(|t| match t {
+            Tok::Word(w) | Tok::Quoted(w) => is_one_shot_sysvar(w),
+            Tok::Var(v) => v.strip_prefix("@@").is_some_and(|rest| {
+                let name = rest
+                    .strip_prefix("session.")
+                    .or_else(|| rest.strip_prefix("local."))
+                    .unwrap_or(rest);
+                is_one_shot_sysvar(name)
+            }),
+            _ => false,
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Classifies one SQL statement.
 #[allow(clippy::too_many_lines)] // One arm per statement kind.
 pub fn classify(sql: &[u8]) -> Classified {
@@ -671,7 +776,9 @@ pub fn classify(sql: &[u8]) -> Classified {
         .iter()
         .position(|t| *t == Tok::Punct(b';'))
         .is_some_and(|i| i + 1 < toks.len());
-    let stmt_toks = if multi {
+    let exec_comment = matches!(word(toks.first()), Some("begin" | "start"))
+        && first_stmt_has_executable_comment(sql);
+    let stmt_toks = if multi && !exec_comment {
         skip_leading_begin(&toks)
     } else {
         toks.as_slice()
@@ -682,6 +789,7 @@ pub fn classify(sql: &[u8]) -> Classified {
         .position(|t| *t == Tok::Punct(b';'))
         .unwrap_or(stmt_toks.len());
     let first_stmt = &stmt_toks[..first_end];
+    let one_shot_txn = (multi || word(toks.first()) == Some("set")) && is_one_shot_txn_set(&toks);
     // `FOUND_ROWS()` is NOT overwritten by DML statements (INSERT/UPDATE/DELETE)
     // in TiDB, so check it across the entire multi-statement batch; `ROW_COUNT()`
     // and warnings/errors are reset on every statement so only `first_stmt`
@@ -707,6 +815,8 @@ pub fn classify(sql: &[u8]) -> Classified {
         use_db: None,
         prev_dependent,
         simple_begin: false,
+        hold_begin: false,
+        one_shot_txn,
         kill: None,
     };
     let Some(first) = word(stmt_toks.first()) else {
@@ -716,18 +826,24 @@ pub fn classify(sql: &[u8]) -> Classified {
         "begin"
             if !skipped_begin
                 && !multi
-                && (stmt_toks.len() == 1
+                && (first_stmt.len() == 1
                     || matches!(
-                        word(stmt_toks.get(1)),
+                        word(first_stmt.get(1)),
                         Some("pessimistic" | "optimistic" | "work")
                     )) =>
         {
             c.kind = Kind::Begin;
-            c.simple_begin = stmt_toks.len() <= 2;
+            c.simple_begin = !exec_comment && first_stmt.len() <= 2;
+            c.hold_begin = c.simple_begin;
         }
-        "start" if !skipped_begin && !multi && word(stmt_toks.get(1)) == Some("transaction") => {
+        "start" if !skipped_begin && !multi && word(first_stmt.get(1)) == Some("transaction") => {
             c.kind = Kind::Begin;
-            c.simple_begin = stmt_toks.len() == 2;
+            c.simple_begin = !exec_comment && first_stmt.len() == 2;
+            c.hold_begin = !exec_comment
+                && (first_stmt.len() == 2
+                    || (first_stmt.len() == 4
+                        && word(first_stmt.get(2)) == Some("read")
+                        && word(first_stmt.get(3)) == Some("write")));
         }
         "kill" if !multi => {
             let mut i = 1;
@@ -983,15 +1099,66 @@ mod tests {
     #[test]
     fn begin_forms() {
         assert!(classify(b"BEGIN").simple_begin);
+        assert!(classify(b"BEGIN").hold_begin);
+        assert!(classify(b"BEGIN;").simple_begin);
+        assert!(classify(b"BEGIN;").hold_begin);
         assert!(classify(b"begin pessimistic").simple_begin);
+        assert!(classify(b"begin pessimistic").hold_begin);
         assert!(classify(b"START TRANSACTION").simple_begin);
+        assert!(classify(b"START TRANSACTION").hold_begin);
+        assert!(classify(b"/* comment */ START TRANSACTION;").hold_begin);
+        assert!(!classify(b"START TRANSACTION READ WRITE").simple_begin);
+        assert!(classify(b"START TRANSACTION READ WRITE").hold_begin);
         assert!(!classify(b"START TRANSACTION READ ONLY").simple_begin);
+        assert!(!classify(b"START TRANSACTION READ ONLY").hold_begin);
         assert!(!classify(b"START TRANSACTION WITH CONSISTENT SNAPSHOT").simple_begin);
-        assert!(
-            !classify(b"START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 5 SECOND")
-                .simple_begin
-        );
+        assert!(!classify(b"START TRANSACTION WITH CONSISTENT SNAPSHOT").hold_begin);
+        assert!(!classify(b"START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */").hold_begin);
+        // An executable comment in the leading BEGIN keeps the batch whole; one in a
+        // later statement does not stop the batch from routing by that statement.
+        let snap_batch =
+            classify(b"START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */; SELECT * FROM t1");
+        assert_eq!(snap_batch.kind, Kind::Other);
+        assert_eq!(snap_batch.table, None);
+        let hint_batch = classify(b"BEGIN; SELECT /*!40001 SQL_NO_CACHE */ * FROM t1 WHERE id = 1");
+        assert_eq!(hint_batch.kind, Kind::Select);
+        assert_eq!(hint_batch.table, t(None, "t1"));
+        let as_of =
+            classify(b"START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 5 SECOND");
+        assert_eq!(as_of.kind, Kind::Begin);
+        assert!(!as_of.simple_begin);
+        assert!(!as_of.hold_begin);
+        assert!(!as_of.dirty);
+        assert!(!classify(b"START TRANSACTION READ ONLY AS OF TIMESTAMP ?").hold_begin);
         assert!(!classify(b"SELECT 1").simple_begin);
+        assert!(!classify(b"SELECT 1").hold_begin);
+    }
+
+    #[test]
+    fn one_shot_transaction_sets() {
+        assert!(
+            classify(b"SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'")
+                .one_shot_txn
+        );
+        assert!(classify(b"SET TRANSACTION ISOLATION LEVEL READ COMMITTED").one_shot_txn);
+        assert!(
+            classify(
+                b"SET SESSION TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 2 SECOND"
+            )
+            .one_shot_txn
+        );
+        assert!(classify(b"SET @@tx_read_ts = '2026-01-01 00:00:00'").one_shot_txn);
+        assert!(classify(b"SET @@session.tx_read_ts = '2026-01-01 00:00:00'").one_shot_txn);
+        assert!(classify(b"SET SESSION tx_read_ts = '2026-01-01 00:00:00'").one_shot_txn);
+        assert!(classify(b"SET tx_isolation_one_shot = 'READ-COMMITTED'").one_shot_txn);
+        assert!(
+            classify(b"SELECT 1; SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'")
+                .one_shot_txn
+        );
+        assert!(!classify(b"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED").one_shot_txn);
+        assert!(!classify(b"SET GLOBAL TRANSACTION ISOLATION LEVEL READ COMMITTED").one_shot_txn);
+        assert!(!classify(b"SET @tx_read_ts = '2026-01-01 00:00:00'").one_shot_txn);
+        assert!(!classify(b"SELECT tx_read_ts FROM t WHERE id = 1").one_shot_txn);
     }
 
     #[test]
