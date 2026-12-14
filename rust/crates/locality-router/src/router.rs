@@ -43,6 +43,20 @@ pub const STORE_ID_LABEL: &str = "tidb_one_store_id";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const TABLE_META_TTL: Duration = Duration::from_secs(30);
+/// Page size for PD `/pd/api/v1/regions/key` queries; `table_regions` pages
+/// past this limit until the entire physical table key range is covered.
+const PD_REGIONS_PAGE_SIZE: usize = 4096;
+/// Safety cap on total Regions loaded for one physical table / partition.
+const MAX_REGIONS_PER_PHYSICAL: usize = 65_536;
+/// Default LRU table cache capacity (`R5`).
+const DEFAULT_MAX_CACHED_TABLES: usize = 2048;
+/// Default idle TTL before an unused table route is evicted (`R5`).
+const DEFAULT_TABLE_IDLE_TTL: Duration = Duration::from_secs(300);
+/// Default maximum concurrent table refreshes in one cycle (`R5`).
+const DEFAULT_REFRESH_CONCURRENCY: usize = 8;
+/// Default maximum cached tables refreshed per tick (newly wanted tables are
+/// always refreshed immediately) so PD QPS stays bounded under many tables.
+const DEFAULT_MAX_TABLES_PER_REFRESH: usize = 128;
 /// Timeout of one `/status` probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Consecutive failed probes after which a backend drains.
@@ -439,6 +453,9 @@ struct TableRoute {
     /// leader (table / partition affinity), else 0.
     table_leader: u64,
     meta_at: Instant,
+    /// Monotonic milliseconds since `Router::started_at` when this table was
+    /// last looked up, used for lock-free idle TTL and LRU eviction (`R5`).
+    last_used_ms: Arc<AtomicU64>,
 }
 
 impl TableRoute {
@@ -491,6 +508,7 @@ impl TableRoute {
 
     fn point_store(
         &self,
+        keyspace_id: Option<u32>,
         named: &[(&str, RouteVal<'_>)],
         positional: &[(usize, RouteVal<'_>)],
     ) -> Option<u64> {
@@ -504,7 +522,10 @@ impl TableRoute {
                 find_val(&h.name, h.offset, named, positional).and_then(RouteVal::as_i64)
             && (!h.unsigned || handle >= 0)
         {
-            let k = keycodec::encode_bytes(&keycodec::record_key(physical.id, handle));
+            let k = keycodec::encode_region_key(
+                keyspace_id,
+                &keycodec::record_key(physical.id, handle),
+            );
             if let Some(r) = find_region(&physical.regions, &k)
                 && r.leader_store != 0
             {
@@ -515,7 +536,11 @@ impl TableRoute {
             && let Some(bytes) = find_val(&ch.column, ch.col_offset, named, positional)
                 .and_then(|v| ch.validate_bytes(v))
         {
-            let (lo, hi) = keycodec::common_handle_bytes_prefix_range(physical.id, bytes);
+            let (lo, hi) = keycodec::common_handle_bytes_prefix_range_with_keyspace(
+                keyspace_id,
+                physical.id,
+                bytes,
+            );
             if let Some(r) = find_region(&physical.regions, &lo)
                 && r.leader_store != 0
                 && (r.end.is_empty() || hi.as_slice() <= r.end.as_slice())
@@ -615,6 +640,8 @@ pub struct Counters {
     /// `wait_timeout`) when a session switched back to them; replaced by a
     /// new connection instead of receiving the statement.
     pub stale_conns: AtomicU64,
+    /// Table routes evicted due to idle TTL or cache capacity (`R5`).
+    pub tables_evicted: AtomicU64,
 }
 
 /// Switch kinds, index into `Counters::switch_seconds`.
@@ -689,6 +716,16 @@ pub struct SessionOptions {
     pub verify_session_states: bool,
     /// TLS identities and trust roots loaded before listening.
     pub tls: TlsConfig,
+    /// Optional API v2 transactional keyspace ID (`None` for API v1).
+    pub keyspace_id: Option<u32>,
+    /// Maximum cached table routes retained before LRU eviction.
+    pub max_cached_tables: usize,
+    /// Idle duration after which an unreferenced table route is evicted (`Duration::ZERO` disables TTL).
+    pub table_idle_ttl: Duration,
+    /// Maximum number of concurrent table refreshes per refresh cycle.
+    pub refresh_concurrency: usize,
+    /// Maximum number of already-cached tables refreshed per tick (round-robin).
+    pub max_tables_per_refresh: usize,
 }
 
 impl Default for SessionOptions {
@@ -698,6 +735,11 @@ impl Default for SessionOptions {
             pipeline_begin: true,
             verify_session_states: false,
             tls: TlsConfig::default(),
+            keyspace_id: None,
+            max_cached_tables: DEFAULT_MAX_CACHED_TABLES,
+            table_idle_ttl: DEFAULT_TABLE_IDLE_TTL,
+            refresh_concurrency: DEFAULT_REFRESH_CONCURRENCY,
+            max_tables_per_refresh: DEFAULT_MAX_TABLES_PER_REFRESH,
         }
     }
 }
@@ -711,6 +753,10 @@ pub struct Router {
     state: RwLock<State>,
     wanted: RwLock<HashSet<(String, String)>>,
     rr: AtomicUsize,
+    /// Monotonic origin for lock-free per-table `last_used_ms` timestamps.
+    started_at: Instant,
+    /// Round-robin cursor into cached tables when `len > max_tables_per_refresh`.
+    refresh_cursor: AtomicUsize,
     /// Drain state by SQL address.
     drains: Mutex<HashMap<String, Drain>>,
     /// Number of draining SQL addresses, for a lock-free check per command.
@@ -743,6 +789,8 @@ impl Router {
             state: RwLock::new(State::default()),
             wanted: RwLock::new(HashSet::new()),
             rr: AtomicUsize::new(0),
+            started_at: Instant::now(),
+            refresh_cursor: AtomicUsize::new(0),
             drains: Mutex::new(HashMap::new()),
             draining: AtomicUsize::new(0),
             drain_epoch: watch::channel(0).0,
@@ -750,6 +798,10 @@ impl Router {
             counters: Counters::default(),
             options,
         })
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     /// Current backends.
@@ -829,6 +881,7 @@ impl Router {
                 physicals,
                 table_leader,
                 meta_at: Instant::now(),
+                last_used_ms: Arc::new(AtomicU64::new(self.now_ms())),
             },
         );
         Ok(())
@@ -1042,6 +1095,10 @@ impl Router {
         };
         let primary_db = table.0.or(default_db);
         let primary = primary_db.and_then(|db| state.tables.get(db).and_then(|t| t.get(table.1)));
+        let now_ms = self.now_ms();
+        if let Some(route) = primary {
+            route.last_used_ms.store(now_ms, Ordering::Relaxed);
+        }
         let missing_primary = primary_db.is_some() && primary.is_none();
         let mut missing_joins: Vec<(String, String)> = Vec::new();
         let mut store = 0u64;
@@ -1071,6 +1128,7 @@ impl Router {
                         continue;
                     };
                     if let Some(route) = state.tables.get(db).and_then(|t| t.get(jtbl)) {
+                        route.last_used_ms.store(now_ms, Ordering::Relaxed);
                         if let Some(s) = route
                             .select_hash_partition(named)
                             .and_then(Physical::single_leader)
@@ -1089,7 +1147,7 @@ impl Router {
         if store == 0
             && let Some(route) = primary
         {
-            if let Some(s) = route.point_store(named, positional) {
+            if let Some(s) = route.point_store(self.options.keyspace_id, named, positional) {
                 store = s;
                 reason = Reason::Point;
             } else if route.table_leader != 0 {
@@ -1153,6 +1211,7 @@ impl Router {
             self.counters.route_default.fetch_add(1, Ordering::Relaxed);
             return (None, Reason::Default);
         };
+        route.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
         let mut store = 0;
         let mut reason = Reason::Default;
         if let Some((col, handle)) = point
@@ -1171,7 +1230,10 @@ impl Router {
                 route.physicals.first()
             };
             if let Some(p) = physical {
-                let k = keycodec::encode_bytes(&keycodec::record_key(p.id, handle));
+                let k = keycodec::encode_region_key(
+                    self.options.keyspace_id,
+                    &keycodec::record_key(p.id, handle),
+                );
                 if let Some(r) = find_region(&p.regions, &k) {
                     store = r.leader_store;
                     reason = Reason::Point;
@@ -1257,6 +1319,7 @@ impl Router {
             }
             return None;
         };
+        route.last_used_ms.store(self.now_ms(), Ordering::Relaxed);
         if route.physicals.len() < 2 {
             return None;
         }
@@ -1276,33 +1339,129 @@ impl Router {
         Some(addr)
     }
 
-    /// Refreshes backends and the Regions of every known table forever.
+    /// Evicts idle tables (exceeding `table_idle_ttl`) and, if still above
+    /// `max_cached_tables`, evicts the least-recently-used entries (`R5`).
+    pub fn evict_idle_tables(&self) -> usize {
+        let now_ms = self.now_ms();
+        let ttl_ms = u64::try_from(self.options.table_idle_ttl.as_millis()).unwrap_or(u64::MAX);
+        let max_tables = self.options.max_cached_tables.max(1);
+        let Ok(mut state) = self.state.write() else {
+            return 0;
+        };
+        let mut evicted = 0usize;
+        if ttl_ms > 0 {
+            for ts in state.tables.values_mut() {
+                let before = ts.len();
+                ts.retain(|_, route| {
+                    let last = route.last_used_ms.load(Ordering::Relaxed);
+                    now_ms.saturating_sub(last) <= ttl_ms
+                });
+                evicted += before.saturating_sub(ts.len());
+            }
+            state.tables.retain(|_, ts| !ts.is_empty());
+        }
+        let total: usize = state.tables.values().map(HashMap::len).sum();
+        if total > max_tables {
+            let mut entries: Vec<(u64, String, String)> = Vec::with_capacity(total);
+            for (db, ts) in &state.tables {
+                for (tbl, route) in ts {
+                    entries.push((
+                        route.last_used_ms.load(Ordering::Relaxed),
+                        db.clone(),
+                        tbl.clone(),
+                    ));
+                }
+            }
+            entries.sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let to_drop = total - max_tables;
+            for (_, db, tbl) in entries.into_iter().take(to_drop) {
+                if let Some(ts) = state.tables.get_mut(&db)
+                    && ts.remove(&tbl).is_some()
+                {
+                    evicted += 1;
+                }
+            }
+            state.tables.retain(|_, ts| !ts.is_empty());
+        }
+        if evicted > 0 {
+            self.counters.tables_evicted.fetch_add(
+                u64::try_from(evicted).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+        evicted
+    }
+
+    /// Selects the tables to refresh in one tick: all newly `wanted` tables
+    /// plus a bounded round-robin slice of already-cached tables (`R5`).
+    fn select_refresh_keys(&self) -> Vec<(String, String)> {
+        let mut wanted_keys: Vec<(String, String)> = self
+            .wanted
+            .write()
+            .map(|mut w| w.drain().collect())
+            .unwrap_or_default();
+        wanted_keys.sort();
+        wanted_keys.dedup();
+
+        let mut cached: Vec<(String, String)> = self
+            .state
+            .read()
+            .map(|s| {
+                s.tables
+                    .iter()
+                    .flat_map(|(db, ts)| ts.keys().map(move |t| (db.clone(), t.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        cached.sort();
+
+        let batch = self.options.max_tables_per_refresh.max(1);
+        let mut keys = wanted_keys;
+        if cached.len() <= batch {
+            keys.extend(cached);
+        } else {
+            let start = self.refresh_cursor.fetch_add(batch, Ordering::Relaxed) % cached.len();
+            for offset in 0..batch {
+                keys.push(cached[(start + offset) % cached.len()].clone());
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Refreshes a batch of tables with bounded concurrency (`R5`).
+    async fn refresh_tables_batch(self: &Arc<Self>, keys: Vec<(String, String)>) {
+        let max_conc = self.options.refresh_concurrency.max(1);
+        let mut inflight = tokio::task::JoinSet::new();
+        for (db, table) in keys {
+            while inflight.len() >= max_conc {
+                let _ = inflight.join_next().await;
+            }
+            let router = Arc::clone(self);
+            inflight.spawn(async move {
+                if let Err(e) = router.refresh_table(&db, &table).await {
+                    eprintln!("locality-router: refresh {db}.{table}: {e}");
+                }
+            });
+        }
+        while inflight.join_next().await.is_some() {}
+    }
+
+    /// Refreshes backends and the Regions of active tables forever.
     pub async fn refresh_loop(self: Arc<Self>, every: Duration) {
         loop {
             if let Err(e) = self.refresh_backends().await {
                 eprintln!("locality-router: refresh backends: {e}");
             }
             self.probe_backends().await;
-            let mut keys: Vec<(String, String)> = self
-                .state
-                .read()
-                .map(|s| {
-                    s.tables
-                        .iter()
-                        .flat_map(|(db, ts)| ts.keys().map(move |t| (db.clone(), t.clone())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Ok(mut w) = self.wanted.write() {
-                keys.extend(w.drain());
-            }
-            keys.sort();
-            keys.dedup();
-            for (db, table) in keys {
-                if let Err(e) = self.refresh_table(&db, &table).await {
-                    eprintln!("locality-router: refresh {db}.{table}: {e}");
-                }
-            }
+            let _ = self.evict_idle_tables();
+            let keys = self.select_refresh_keys();
+            self.refresh_tables_batch(keys).await;
             tokio::time::sleep(every).await;
         }
     }
@@ -1358,13 +1517,18 @@ impl Router {
         )))
     }
 
-    async fn table_regions(&self, start: &str, end: &str) -> io::Result<Vec<Region>> {
+    async fn pd_regions_page(
+        &self,
+        start: &str,
+        end: &str,
+        limit: usize,
+    ) -> io::Result<Vec<Region>> {
         let first = self.preferred_pd.load(Ordering::Relaxed);
         let mut last = io::Error::other("no PD address");
         for offset in 0..self.pd.len() {
             let index = (first + offset) % self.pd.len();
             let addr = &self.pd[index];
-            match pd_regions(addr, start, end, 4096, self.options.tls.cluster.as_ref()).await {
+            match pd_regions(addr, start, end, limit, self.options.tls.cluster.as_ref()).await {
                 Ok(regions) => {
                     self.preferred_pd.store(index, Ordering::Relaxed);
                     return Ok(regions);
@@ -1373,6 +1537,56 @@ impl Router {
             }
         }
         Err(last)
+    }
+
+    async fn table_regions_paged(
+        &self,
+        start_encoded: &[u8],
+        end_encoded: &[u8],
+        page_size: usize,
+        max_regions: usize,
+    ) -> io::Result<Vec<Region>> {
+        let page_size = page_size.max(1);
+        let end_escaped = keycodec::url_escape(end_encoded);
+        let mut cursor = start_encoded.to_vec();
+        let mut all = Vec::new();
+        while all.len() < max_regions {
+            let limit = page_size.min(max_regions - all.len());
+            let page = self
+                .pd_regions_page(&keycodec::url_escape(&cursor), &end_escaped, limit)
+                .await?;
+            let page_len = page.len();
+            let next_cursor = page.last().map(|r| r.end.clone());
+            all.extend(page);
+            if page_len < limit {
+                break;
+            }
+            match next_cursor {
+                Some(next)
+                    if !next.is_empty()
+                        && next.as_slice() > cursor.as_slice()
+                        && (end_encoded.is_empty() || next.as_slice() < end_encoded) =>
+                {
+                    cursor = next;
+                }
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    async fn table_regions(
+        &self,
+        start_encoded: &[u8],
+        end_encoded: &[u8],
+    ) -> io::Result<Vec<Region>> {
+        self.table_regions_paged(
+            start_encoded,
+            end_encoded,
+            PD_REGIONS_PAGE_SIZE,
+            MAX_REGIONS_PER_PHYSICAL,
+        )
+        .await
     }
 
     async fn refresh_backends(&self) -> io::Result<()> {
@@ -1447,6 +1661,7 @@ impl Router {
             .read()
             .ok()
             .and_then(|s| s.tables.get(db).and_then(|t| t.get(table)).cloned());
+        let existing_last_used = cached.as_ref().map(|r| Arc::clone(&r.last_used_ms));
         let (parsed, meta_at) = match cached {
             Some(r) if r.meta_at.elapsed() < TABLE_META_TTL => (
                 ParsedTableMeta {
@@ -1466,8 +1681,10 @@ impl Router {
         };
         let mut physicals = Vec::with_capacity(parsed.physical_ids.len());
         for id in parsed.physical_ids {
-            let start = keycodec::url_escape(&keycodec::encode_bytes(&keycodec::table_prefix(id)));
-            let end = keycodec::url_escape(&keycodec::encode_bytes(&keycodec::table_end(id)));
+            let start =
+                keycodec::encode_region_key(self.options.keyspace_id, &keycodec::table_prefix(id));
+            let end =
+                keycodec::encode_region_key(self.options.keyspace_id, &keycodec::table_end(id));
             physicals.push(Physical {
                 id,
                 regions: self.table_regions(&start, &end).await?,
@@ -1491,6 +1708,8 @@ impl Router {
             physicals,
             table_leader,
             meta_at,
+            last_used_ms: existing_last_used
+                .unwrap_or_else(|| Arc::new(AtomicU64::new(self.now_ms()))),
         };
         if let Ok(mut s) = self.state.write() {
             s.tables
@@ -1551,6 +1770,7 @@ impl Router {
         put("drain_moved_total", "", &c.drain_moved);
         put("accept_errors_total", "", &c.accept_errors);
         put("stale_conns_total", "", &c.stale_conns);
+        put("tables_evicted_total", "", &c.tables_evicted);
         let _ = writeln!(
             s,
             "tiproxy_locality_backend_conns {}",
@@ -1599,6 +1819,8 @@ impl Router {
             }
         }
         if let Ok(st) = self.state.read() {
+            let cached_count: usize = st.tables.values().map(HashMap::len).sum();
+            let _ = writeln!(s, "tiproxy_locality_tables_cached {cached_count}");
             for (db, ts) in &st.tables {
                 let db_esc = prom_escape(db);
                 for (t, r) in ts {
@@ -2243,6 +2465,7 @@ mod tests {
                         })
                         .collect(),
                     meta_at: Instant::now(),
+                    last_used_ms: Arc::new(AtomicU64::new(0)),
                 },
             );
         // TiDB v8.5.8 EXPLAIN put this value in p23 with 64 partitions. On
@@ -2611,6 +2834,7 @@ mod tests {
                         ],
                     }],
                     meta_at: Instant::now(),
+                    last_used_ms: Arc::new(AtomicU64::new(0)),
                 },
             );
         assert_eq!(
@@ -2794,6 +3018,7 @@ mod tests {
                     ],
                     table_leader: 0,
                     meta_at: Instant::now(),
+                    last_used_ms: Arc::new(AtomicU64::new(0)),
                 },
             );
         }
@@ -2870,6 +3095,7 @@ mod tests {
                     }],
                     table_leader: 0,
                     meta_at: Instant::now(),
+                    last_used_ms: Arc::new(AtomicU64::new(0)),
                 },
             );
         }
@@ -3106,7 +3332,7 @@ mod tests {
             ],
         );
         let (regions, (), ()) = tokio::try_join!(
-            r.table_regions("a", "b"),
+            r.table_regions(b"a", b"b"),
             reply_pd(&wrong, 200, "{}"),
             reply_pd(&healthy, 200, ONE_REGION),
         )?;
@@ -3402,6 +3628,269 @@ mod tests {
             !rendered.lines().any(|l| l.starts_with("x 9")),
             "{rendered}"
         );
+        Ok(())
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            let _ = write!(s, "{b:02X}");
+        }
+        s
+    }
+
+    async fn mock_http_server(
+        handler: Arc<dyn Fn(&str) -> String + Send + Sync>,
+    ) -> io::Result<String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = handler(path);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    #[tokio::test]
+    async fn table_regions_paginates_past_page_limit() -> io::Result<()> {
+        let tid = 700;
+        let boundaries: Vec<Vec<u8>> = (1..=5)
+            .map(|h| keycodec::encode_bytes(&keycodec::record_key(tid, h * 100)))
+            .collect();
+        let all_regions: Vec<(u64, Vec<u8>, Vec<u8>, u64)> = vec![
+            (1, vec![], boundaries[0].clone(), 10),
+            (2, boundaries[0].clone(), boundaries[1].clone(), 20),
+            (3, boundaries[1].clone(), boundaries[2].clone(), 30),
+            (4, boundaries[2].clone(), boundaries[3].clone(), 10),
+            (5, boundaries[3].clone(), boundaries[4].clone(), 20),
+            (6, boundaries[4].clone(), vec![], 30),
+        ];
+        let pages_served = Arc::new(AtomicUsize::new(0));
+        let pages_served_srv = Arc::clone(&pages_served);
+        let pd_addr = mock_http_server(Arc::new(move |path| {
+            pages_served_srv.fetch_add(1, Ordering::Relaxed);
+            let query = path.split_once('?').map_or("", |(_, q)| q);
+            let mut key_raw = Vec::new();
+            let mut limit = 2usize;
+            for kv in query.split('&') {
+                if let Some(v) = kv.strip_prefix("key=") {
+                    key_raw = percent_decode(v);
+                } else if let Some(v) = kv.strip_prefix("limit=") {
+                    limit = v.parse().unwrap_or(2);
+                }
+            }
+            let matched: Vec<Json> = all_regions
+                .iter()
+                .filter(|(_, _, end, _)| end.is_empty() || end.as_slice() > key_raw.as_slice())
+                .take(limit)
+                .map(|(id, start, end, leader)| {
+                    json!({
+                        "id": id,
+                        "start_key": to_hex(start),
+                        "end_key": to_hex(end),
+                        "leader": { "store_id": leader }
+                    })
+                })
+                .collect();
+            json!({ "count": matched.len(), "regions": matched }).to_string()
+        }))
+        .await?;
+
+        let r = Router::new(vec![], vec![pd_addr]);
+        let start = keycodec::encode_bytes(&keycodec::table_prefix(tid));
+        let end = keycodec::encode_bytes(&keycodec::table_end(tid));
+        let got = r.table_regions_paged(&start, &end, 2, 100).await?;
+        assert_eq!(got.len(), 6);
+        assert!(pages_served.load(Ordering::Relaxed) >= 3);
+        assert_eq!(got[0].leader_store, 10);
+        assert_eq!(got[5].leader_store, 30);
+        Ok(())
+    }
+
+    fn percent_decode(s: &str) -> Vec<u8> {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(b) = u8::from_str_radix(hex, 16)
+            {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn evict_idle_tables_enforces_lru_and_ttl() -> io::Result<()> {
+        let opts = SessionOptions {
+            max_cached_tables: 2,
+            table_idle_ttl: Duration::from_millis(50),
+            ..SessionOptions::default()
+        };
+        let r = Router::with_options(vec![], vec![], opts);
+        let meta = json!({ "id": 100 });
+        for i in 0..4 {
+            r.seed_table_for_test(&[("a:1", 1)], "db", &format!("t{i}"), &meta, &[1])?;
+        }
+        // Set explicit last_used timestamps: t0=1, t1=2, t2=50000, t3=60000.
+        if let Ok(st) = r.state.read()
+            && let Some(ts) = st.tables.get("db")
+        {
+            ts["t0"].last_used_ms.store(1, Ordering::Relaxed);
+            ts["t1"].last_used_ms.store(2, Ordering::Relaxed);
+            ts["t2"].last_used_ms.store(u64::MAX - 2, Ordering::Relaxed);
+            ts["t3"].last_used_ms.store(u64::MAX - 1, Ordering::Relaxed);
+        }
+        let evicted = r.evict_idle_tables();
+        assert_eq!(evicted, 2);
+        assert_eq!(r.counters.tables_evicted.load(Ordering::Relaxed), 2);
+        let remaining: Vec<String> = r
+            .state
+            .read()
+            .map(|s| {
+                let mut v: Vec<String> = s.tables["db"].keys().cloned().collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default();
+        assert_eq!(remaining, vec!["t2".to_owned(), "t3".to_owned()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn api_v2_keyspace_routes_point_and_table_queries() -> io::Result<()> {
+        let tid = 88i64;
+        let ks = Some(42u32);
+        let split = keycodec::encode_region_key(ks, &keycodec::record_key(tid, 100));
+        let split_hex = to_hex(&split);
+
+        let tidb_addr = mock_http_server(Arc::new(move |path| {
+            if path == "/info/all" {
+                json!({
+                    "all_servers_info": {
+                        "n1": { "ip": "10.0.0.1", "listening_port": 4000, "status_port": 10080, "labels": { "tidb_one_store_id": "1" } },
+                        "n2": { "ip": "10.0.0.2", "listening_port": 4000, "status_port": 10080, "labels": { "tidb_one_store_id": "2" } }
+                    }
+                })
+                .to_string()
+            } else {
+                json!({
+                    "id": tid,
+                    "pk_is_handle": true,
+                    "cols": [{ "name": { "L": "id" }, "offset": 0, "state": 5, "type": { "Flag": 2 } }]
+                })
+                .to_string()
+            }
+        }))
+        .await?;
+
+        let pd_addr = mock_http_server(Arc::new(move |path| {
+            // Confirm API v2 keyspace prefix ('x' + 0x00002A) was sent in key query.
+            assert!(
+                path.contains("key=x%00%00%2A"),
+                "unexpected PD path: {path}"
+            );
+            json!({
+                "count": 2,
+                "regions": [
+                    { "id": 1, "start_key": "", "end_key": split_hex, "leader": { "store_id": 1 } },
+                    { "id": 2, "start_key": split_hex, "end_key": "", "leader": { "store_id": 2 } }
+                ]
+            })
+            .to_string()
+        }))
+        .await?;
+
+        let opts = SessionOptions {
+            keyspace_id: ks,
+            ..SessionOptions::default()
+        };
+        let r = Router::with_options(vec![tidb_addr], vec![pd_addr], opts);
+        r.refresh_backends().await?;
+        r.refresh_table("app", "users").await?;
+
+        assert_eq!(
+            r.locate("app", "users", Some(("id", 50))),
+            (Some("10.0.0.1:4000".into()), Reason::Point)
+        );
+        assert_eq!(
+            r.locate("app", "users", Some(("id", 150))),
+            (Some("10.0.0.2:4000".into()), Reason::Point)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_batch_refresh_handles_many_tables() -> io::Result<()> {
+        let tidb_addr = mock_http_server(Arc::new(|path| {
+            let id = path
+                .rsplit('/')
+                .next()
+                .and_then(|t| t.strip_prefix('t'))
+                .and_then(|n| n.parse::<i64>().ok())
+                .unwrap_or(1);
+            json!({ "id": 1000 + id }).to_string()
+        }))
+        .await?;
+        let pd_addr = mock_http_server(Arc::new(|_| {
+            json!({
+                "count": 1,
+                "regions": [{ "id": 1, "start_key": "", "end_key": "", "leader": { "store_id": 1 } }]
+            })
+            .to_string()
+        }))
+        .await?;
+
+        let opts = SessionOptions {
+            refresh_concurrency: 4,
+            max_tables_per_refresh: 6,
+            ..SessionOptions::default()
+        };
+        let r = Router::with_options(vec![tidb_addr], vec![pd_addr], opts);
+        let keys: Vec<(String, String)> = (0..12).map(|i| ("db".into(), format!("t{i}"))).collect();
+        r.refresh_tables_batch(keys).await;
+        let cached: usize = r
+            .state
+            .read()
+            .map(|s| s.tables.values().map(HashMap::len).sum())
+            .unwrap_or(0);
+        assert_eq!(cached, 12);
+        // Round-robin batching selects at most max_tables_per_refresh cached tables per tick.
+        let batch1 = r.select_refresh_keys();
+        let batch2 = r.select_refresh_keys();
+        assert_eq!(batch1.len(), 6);
+        assert_eq!(batch2.len(), 6);
+        assert_ne!(batch1, batch2);
         Ok(())
     }
 }

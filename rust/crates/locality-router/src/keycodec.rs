@@ -32,6 +32,29 @@ pub fn record_prefix(table_id: i64) -> Vec<u8> {
     k
 }
 
+/// Maximum valid API v2 numeric keyspace ID (`uint24Max`).
+pub const MAX_KEYSPACE_ID: u32 = 0x00FF_FFFF;
+
+/// Encodes a raw `TiDB` key into PD's memcomparable Region key format.
+///
+/// For API v1 (`keyspace_id == None`), this is [`encode_bytes`]`(raw)`.
+/// For API v2 transactional mode (`keyspace_id == Some(id)`), `TiDB` prepends
+/// `['x', id>>16, id>>8, id]` before [`encode_bytes`].
+#[must_use]
+pub fn encode_region_key(keyspace_id: Option<u32>, raw: &[u8]) -> Vec<u8> {
+    if let Some(id) = keyspace_id {
+        let mut prefixed = Vec::with_capacity(4 + raw.len());
+        prefixed.push(b'x');
+        prefixed.push(((id >> 16) & 0xff) as u8);
+        prefixed.push(((id >> 8) & 0xff) as u8);
+        prefixed.push((id & 0xff) as u8);
+        prefixed.extend_from_slice(raw);
+        encode_bytes(&prefixed)
+    } else {
+        encode_bytes(raw)
+    }
+}
+
 /// Memcomparable `TiKV` key range `[lo, hi)` covering every `CommonHandle`
 /// record of `table_id` whose leading primary-key column encodes to `col_bytes`
 /// (binary-collation `VARCHAR`/`VARBINARY`, `codec.BytesFlag = 0x01`).
@@ -42,6 +65,17 @@ pub fn record_prefix(table_id: i64) -> Vec<u8> {
 /// overlapping any lexicographically greater prefix.
 #[must_use]
 pub fn common_handle_bytes_prefix_range(table_id: i64, col_bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    common_handle_bytes_prefix_range_with_keyspace(None, table_id, col_bytes)
+}
+
+/// Like [`common_handle_bytes_prefix_range`], applying an optional API v2
+/// transactional keyspace prefix before memcomparable encoding.
+#[must_use]
+pub fn common_handle_bytes_prefix_range_with_keyspace(
+    keyspace_id: Option<u32>,
+    table_id: i64,
+    col_bytes: &[u8],
+) -> (Vec<u8>, Vec<u8>) {
     let enc_col = encode_bytes(col_bytes);
     let mut raw = Vec::with_capacity(12 + enc_col.len());
     raw.push(b't');
@@ -49,11 +83,11 @@ pub fn common_handle_bytes_prefix_range(table_id: i64, col_bytes: &[u8]) -> (Vec
     raw.extend_from_slice(b"_r");
     raw.push(0x01); // codec.BytesFlag
     raw.extend_from_slice(&enc_col);
-    let lo = encode_bytes(&raw);
+    let lo = encode_region_key(keyspace_id, &raw);
     if let Some(last) = raw.last_mut() {
         *last = last.wrapping_add(1);
     }
-    let hi = encode_bytes(&raw);
+    let hi = encode_region_key(keyspace_id, &raw);
     (lo, hi)
 }
 
@@ -197,5 +231,26 @@ mod tests {
         // 8-byte exact multiple (trailing marker 0xf7).
         let (lo_8, hi_8) = common_handle_bytes_prefix_range(642, b"u-444444");
         assert!(lo_8 < hi_8 && split_33 <= lo_8 && hi_8 <= split_66);
+    }
+
+    #[test]
+    fn api_v2_keyspace_prefix_encoding_matches_client_go() {
+        let raw = record_key(112, 5);
+        assert_eq!(encode_region_key(None, &raw), encode_bytes(&raw));
+
+        let mut expected_raw = vec![b'x', 0x00, 0x00, 42];
+        expected_raw.extend_from_slice(&raw);
+        let v2 = encode_region_key(Some(42), &raw);
+        assert_eq!(v2, encode_bytes(&expected_raw));
+        // Ordering inside the same keyspace is preserved.
+        let v2_lo = encode_region_key(Some(42), &table_prefix(112));
+        let v2_hi = encode_region_key(Some(42), &table_end(112));
+        assert!(v2_lo < v2 && v2 < v2_hi);
+        // Keyspaces do not overlap.
+        let ks43_lo = encode_region_key(Some(43), &table_prefix(112));
+        assert!(v2_hi < ks43_lo);
+
+        let (ch_lo, ch_hi) = common_handle_bytes_prefix_range_with_keyspace(Some(42), 112, b"abc");
+        assert!(v2_lo < ch_lo && ch_lo < ch_hi && ch_hi < v2_hi);
     }
 }
