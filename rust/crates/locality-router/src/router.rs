@@ -1470,15 +1470,27 @@ impl Router {
 
     async fn status_get(&self, path: &str) -> io::Result<Json> {
         let mut last = io::Error::other("no TiDB status address");
+        let mut not_found: Option<io::Error> = None;
         let mut addrs: Vec<String> = self.backends().into_iter().map(|b| b.status_addr).collect();
-        addrs.extend(self.seeds.iter().cloned());
+        for seed in &self.seeds {
+            if !addrs.contains(seed) {
+                addrs.push(seed.clone());
+            }
+        }
         for a in addrs {
             match http_get_json(&a, path, self.options.tls.cluster.as_ref()).await {
                 Ok(v) => return Ok(v),
-                Err(e) => last = io::Error::new(e.kind(), format!("GET {a}{path}: {e}")),
+                Err(e) => {
+                    let err = io::Error::new(e.kind(), format!("GET {a}{path}: {e}"));
+                    if e.kind() == io::ErrorKind::NotFound && not_found.is_none() {
+                        not_found = Some(err);
+                    } else {
+                        last = err;
+                    }
+                }
             }
         }
-        Err(last)
+        Err(not_found.unwrap_or(last))
     }
 
     /// Check the Region API before listening. PD may still be bootstrapping,
@@ -2393,7 +2405,7 @@ async fn http_get(
         .ok_or_else(|| io::Error::other("invalid HTTP status"))?;
     if code != 200 {
         let missing_schema = code == 404
-            || (code == 400 && {
+            || (code == 400 && path.starts_with("/schema/") && {
                 let text = String::from_utf8_lossy(body);
                 text.contains("doesn't exist")
                     || text.contains("schema:1146")
@@ -3950,28 +3962,38 @@ mod tests {
             }
         });
 
-        let r = Router::new(vec![tidb_addr], vec![]);
+        let r = Router::new(vec![tidb_addr, "127.0.0.1:1".to_owned()], vec![]);
         let meta = json!({ "id": 100 });
         r.seed_table_for_test(&[("a:1", 1)], "test", "dropped", &meta, &[1])?;
         // Force meta_at past TABLE_META_TTL so refresh_table re-queries /schema/test/dropped.
         if let Ok(mut st) = r.state.write()
-            && let Some(route) = st.tables.get_mut("test").and_then(|ts| ts.get_mut("dropped"))
+            && let Some(route) = st
+                .tables
+                .get_mut("test")
+                .and_then(|ts| ts.get_mut("dropped"))
         {
             route.meta_at = Instant::now()
                 .checked_sub(TABLE_META_TTL + Duration::from_secs(1))
                 .unwrap_or_else(Instant::now);
         }
-        let err = r
-            .refresh_table("test", "dropped")
-            .await
-            .expect_err("dropped table should report NotFound");
+        let Err(err) = r.refresh_table("test", "dropped").await else {
+            return Err(io::Error::other("dropped table should report NotFound"));
+        };
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         let still_cached = r
             .state
             .read()
-            .map(|s| s.tables.get("test").and_then(|ts| ts.get("dropped")).is_some())
+            .map(|s| {
+                s.tables
+                    .get("test")
+                    .and_then(|ts| ts.get("dropped"))
+                    .is_some()
+            })
             .unwrap_or(true);
-        assert!(!still_cached, "dropped table should be evicted on HTTP 400 schema:1146");
+        assert!(
+            !still_cached,
+            "dropped table should be evicted on HTTP 400 schema:1146"
+        );
         assert_eq!(r.counters.tables_evicted.load(Ordering::Relaxed), 1);
         Ok(())
     }
