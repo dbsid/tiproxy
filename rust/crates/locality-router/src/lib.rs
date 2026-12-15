@@ -377,7 +377,8 @@ fn status_response(router: &Router, req: &str) -> (&'static str, &'static str, S
         (_, "/api/backends/drain" | "/api/backends/resume") => {
             ("405 Method Not Allowed", TEXT, "use POST\n".to_owned())
         }
-        _ => ("200 OK", TEXT, "ok\n".to_owned()),
+        ("GET", "/" | "/status" | "/healthz") => ("200 OK", TEXT, "ok\n".to_owned()),
+        _ => ("404 Not Found", TEXT, "not found\n".to_owned()),
     }
 }
 
@@ -406,6 +407,13 @@ mod tests {
         assert!(!r.any_draining());
         let (_, ctype, _) = status_response(&r, "GET /metrics HTTP/1.1\r\n");
         assert_eq!(ctype, TEXT);
+        let (code, _, body) = status_response(&r, "GET /status HTTP/1.1\r\n");
+        assert_eq!(code, "200 OK");
+        assert_eq!(body, "ok\n");
+        let (code, _, _) = status_response(&r, "GET /healthz HTTP/1.1\r\n");
+        assert_eq!(code, "200 OK");
+        let (code, _, _) = status_response(&r, "GET /regions/1 HTTP/1.1\r\n");
+        assert_eq!(code, "404 Not Found");
     }
 
     #[tokio::test]

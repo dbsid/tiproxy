@@ -17,9 +17,38 @@
 //! group for a `KILL` that reaches it through another router or directly.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use tokio::sync::Notify;
+
+/// High bit of `SessionHandle::kill_state`, set once `KILL CONNECTION` succeeds.
+/// The remaining low bits count active in-flight `KILL CONNECTION` commands so
+/// a target session that sees a backend disconnect before `on_kill` finishes
+/// relaying `OK` still recognizes it as an intentional kill, while a rejected
+/// `KILL` (e.g. access denied) cleanly decrements back to 0 without waking or
+/// marking the target session.
+const KILLED_BIT: usize = 1usize << (usize::BITS - 1);
+
+/// RAII guard for an in-flight `KILL CONNECTION` targeting a [`SessionHandle`].
+pub struct PendingKillGuard {
+    handle: Arc<SessionHandle>,
+}
+
+impl PendingKillGuard {
+    /// Marks the session as confirmed killed and wakes any idle wait.
+    pub fn confirm(self) {
+        self.handle.mark_killed();
+        // `Drop` runs right after this, decrementing the pending bit without
+        // clearing `KILLED_BIT` so `kill_state` never transitions through 0.
+    }
+}
+
+impl Drop for PendingKillGuard {
+    fn drop(&mut self) {
+        self.handle.kill_state.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// The kill-relevant view of one routed session.
 #[derive(Default)]
@@ -32,6 +61,8 @@ pub struct SessionHandle {
     current: Mutex<(String, u32)>,
     /// Signalled when the session is killed with `KILL CONNECTION`.
     pub killed: Notify,
+    /// Packed `KILLED_BIT | pending_kills` state for lock-free kill detection.
+    kill_state: AtomicUsize,
     /// Number of live backend connections of this session per physical ID.
     ids: Mutex<HashMap<u32, usize>>,
 }
@@ -48,6 +79,7 @@ impl SessionHandle {
             client_id: id,
             current: Mutex::default(),
             killed: Notify::default(),
+            kill_state: AtomicUsize::new(0),
             ids: Mutex::default(),
         });
         h.set_current(addr, id);
@@ -114,6 +146,34 @@ impl SessionHandle {
     /// The connection that runs the session now.
     pub fn current(&self) -> (String, u32) {
         self.current.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// Records an in-flight `KILL CONNECTION` targeting this session. Call
+    /// [`PendingKillGuard::confirm`] once the backend accepts the kill; dropping
+    /// the guard without confirming rolls back the pending count cleanly.
+    #[must_use]
+    pub fn begin_kill(self: &Arc<Self>) -> PendingKillGuard {
+        self.kill_state.fetch_add(1, Ordering::AcqRel);
+        PendingKillGuard {
+            handle: Arc::clone(self),
+        }
+    }
+
+    /// Marks the session as intentionally killed and wakes any idle wait.
+    pub fn mark_killed(&self) {
+        self.kill_state.fetch_or(KILLED_BIT, Ordering::Release);
+        self.killed.notify_one();
+    }
+
+    /// Returns whether this session was confirmed killed via `KILL CONNECTION`.
+    pub fn is_killed(&self) -> bool {
+        (self.kill_state.load(Ordering::Acquire) & KILLED_BIT) != 0
+    }
+
+    /// Returns whether this session is confirmed killed or has an in-flight
+    /// `KILL CONNECTION` targeting it.
+    pub fn is_killed_or_killing(&self) -> bool {
+        self.kill_state.load(Ordering::Acquire) != 0
     }
 }
 
@@ -182,6 +242,22 @@ mod tests {
         drop(h);
         assert!(lookup(1001).is_none());
         assert!(lookup(3003).is_some_and(|s| Arc::ptr_eq(&s, &newer)));
+        assert!(!newer.is_killed());
+        assert!(!newer.is_killed_or_killing());
+        {
+            let _pending = newer.begin_kill();
+            assert!(!newer.is_killed());
+            assert!(newer.is_killed_or_killing());
+        }
+        // Dropping an unconfirmed guard (e.g. rejected KILL) clears pending state.
+        assert!(!newer.is_killed());
+        assert!(!newer.is_killed_or_killing());
+        {
+            let pending = newer.begin_kill();
+            pending.confirm();
+        }
+        assert!(newer.is_killed());
+        assert!(newer.is_killed_or_killing());
         drop(newer);
         assert!(lookup(3003).is_none());
         assert!(lookup(u64::MAX).is_none());

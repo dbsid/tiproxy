@@ -135,7 +135,10 @@ impl PacketConn {
 
     fn from_stream(stream: Stream, seq: u8, peer: String) -> Self {
         Self {
-            io: BufReader::with_capacity(64 << 10, BufWriter::with_capacity(64 << 10, stream)),
+            // Keep per-hop buffers compact (8 KiB read + 8 KiB write = 16 KiB/hop) so
+            // high-concurrency workloads with thousands of idle client+backend connections
+            // stay well within tight router memory limits (e.g., 512 MiB).
+            io: BufReader::with_capacity(8 << 10, BufWriter::with_capacity(8 << 10, stream)),
             seq,
             peer,
         }

@@ -75,6 +75,15 @@ const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
 const ER_SP_CURSOR_NOT_OPEN: u16 = 1326;
 const ENABLE_TRACKING: &[u8] = b"\x03SET SESSION tidb_one_session_track = ON";
 
+/// Returns whether `e` is a peer disconnect error expected when a backend
+/// socket is torn down by `KILL CONNECTION`.
+fn is_disconnect_error(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
+}
+
 /// Switch kinds, index into `Counters::switch_seconds`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SwitchKind {
@@ -541,9 +550,15 @@ impl Session {
         let handle = Arc::clone(&self.handle);
         let mut pkt = Vec::with_capacity(256);
         let result = loop {
+            if handle.is_killed() {
+                break Ok(());
+            }
             if self.router.any_draining()
                 && let Err(e) = self.leave_draining().await
             {
+                if handle.is_killed_or_killing() && is_disconnect_error(&e) {
+                    break Ok(());
+                }
                 break Err(e);
             }
             // Wait for the next command without consuming it, so a drain
@@ -558,6 +573,9 @@ impl Session {
                     continue;
                 }
             };
+            if handle.is_killed() {
+                break Ok(());
+            }
             match ready {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
@@ -586,6 +604,9 @@ impl Session {
                 _ => self.on_other(&pkt, command).await,
             };
             if let Err(e) = r {
+                if handle.is_killed_or_killing() && is_disconnect_error(&e) {
+                    break Ok(());
+                }
                 break Err(e);
             }
             if pkt.capacity() > 64 * 1024 {
@@ -1171,15 +1192,35 @@ impl Session {
             }
             None => k.id,
         };
-        self.forward(&query_packet(k.sql(id).as_bytes())).await?;
-        let ok = self.relay_one().await?;
-        if ok
-            && !k.query
-            && let Some(h) = target
-        {
-            h.killed.notify_one();
+        let pending = (!k.query)
+            .then(|| target.as_ref().map(SessionHandle::begin_kill))
+            .flatten();
+        let res = async {
+            self.forward(&query_packet(k.sql(id).as_bytes())).await?;
+            self.relay_one().await
         }
-        Ok(())
+        .await;
+        match res {
+            Ok(ok) => {
+                if ok && let Some(g) = pending {
+                    g.confirm();
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Self-kill (`KILL CONNECTION CONNECTION_ID()`) closes this
+                // session's own backend socket before TiDB sends an OK reply.
+                if let Some(g) = pending
+                    && target
+                        .as_ref()
+                        .is_some_and(|h| Arc::ptr_eq(h, &self.handle))
+                    && is_disconnect_error(&e)
+                {
+                    g.confirm();
+                }
+                Err(e)
+            }
+        }
     }
 
     async fn on_process_kill(&mut self, pkt: &[u8]) -> io::Result<()> {
@@ -5254,6 +5295,132 @@ mod tests {
                 "session state mismatch (track={session_track})"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn kill_connection_in_flight_race_and_rejected_kill() -> io::Result<()> {
+        // Use a dedicated mock backend that:
+        // 1. Holds `SELECT SLEEP(10)` until a `KILL <id>` arrives, then immediately
+        //    drops the target's backend socket BEFORE waiting 50 ms to reply `OK`
+        //    to the killer — deterministically reproducing the race where the target
+        //    session sees `UnexpectedEof` before `on_kill` finishes `relay_one()`.
+        // 2. Replies with `ERR 1095` to `KILL 99102` (rejected kill) without dropping
+        //    connection 99102, verifying an unconfirmed `PendingKillGuard` does not
+        //    terminate or mark the target session.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let backend_addr = listener.local_addr()?.to_string();
+        let next_id = Arc::new(std::sync::atomic::AtomicU32::new(99_101));
+        let kill_drop = Arc::new(tokio::sync::Notify::new());
+        let query_entered = Arc::new(tokio::sync::Notify::new());
+        let kill_drop_srv = Arc::clone(&kill_drop);
+        let query_entered_srv = Arc::clone(&query_entered);
+        let next_id_srv = Arc::clone(&next_id);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let conn_id = next_id_srv.fetch_add(1, Ordering::Relaxed);
+                let drop_sig = Arc::clone(&kill_drop_srv);
+                let entered_sig = Arc::clone(&query_entered_srv);
+                tokio::spawn(async move {
+                    let mut conn = PacketConn::new(stream);
+                    conn.seq = 0;
+                    if conn.send(&mock_greeting(conn_id)).await.is_err() {
+                        return;
+                    }
+                    if conn.read().await.is_err() {
+                        return;
+                    }
+                    if conn
+                        .send(&wire::ok_packet(status::AUTOCOMMIT))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    while let Ok(pkt) = conn.read().await {
+                        if pkt.first() == Some(&cmd::QUIT) {
+                            return;
+                        }
+                        let sql = String::from_utf8_lossy(pkt.get(1..).unwrap_or(&[])).to_string();
+                        if sql.contains("SLEEP") {
+                            entered_sig.notify_one();
+                            drop_sig.notified().await;
+                            // Drop socket immediately without replying (simulates TiDB KILL).
+                            return;
+                        }
+                        if sql.contains("KILL") && sql.contains("99101") {
+                            drop_sig.notify_one();
+                            // Delay OK reply so target sees EOF while `on_kill` is still in-flight.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                            continue;
+                        }
+                        if sql.contains("KILL") && sql.contains("99102") {
+                            let _ = conn
+                                .send(&wire::err_packet(
+                                    1095,
+                                    b"HY000",
+                                    "You are not owner of thread 99102",
+                                ))
+                                .await;
+                            continue;
+                        }
+                        let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                    }
+                });
+            }
+        });
+
+        let r = Router::new(vec![], vec![]);
+        let proxy_listener = Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await?);
+        let proxy_addr = proxy_listener.local_addr()?;
+
+        // Target 1 (conn_id 99101): killed mid-query while `on_kill` is still waiting for OK.
+        let t1_task = serve_one(
+            Arc::clone(&proxy_listener),
+            Arc::clone(&r),
+            backend_addr.clone(),
+        );
+        let mut t1_cli = connect_client(proxy_addr).await?;
+        // Target 2 (conn_id 99102): receives a rejected KILL and must survive cleanly.
+        let t2_task = serve_one(
+            Arc::clone(&proxy_listener),
+            Arc::clone(&r),
+            backend_addr.clone(),
+        );
+        let mut t2_cli = connect_client(proxy_addr).await?;
+        // Killer (conn_id 99103).
+        let killer_task = serve_one(
+            Arc::clone(&proxy_listener),
+            Arc::clone(&r),
+            backend_addr.clone(),
+        );
+        let mut killer_cli = connect_client(proxy_addr).await?;
+
+        // Put target 1 into an active query on backend.
+        t1_cli.reset_seq();
+        t1_cli.send(&query_packet(b"SELECT SLEEP(10)")).await?;
+        query_entered.notified().await;
+
+        // Kill target 1: backend tears down target 1's socket 50 ms before OK returns.
+        expect_ok(&mut killer_cli, "KILL 99101").await?;
+        let t1_res = timeout(Duration::from_secs(2), t1_task)
+            .await
+            .map_err(|_| other("target 1 session did not exit after KILL"))?
+            .map_err(|e| other(format!("target 1 task join error: {e}")))?;
+        assert!(
+            t1_res.is_ok(),
+            "in-flight KILL CONNECTION must exit Ok(()), got {t1_res:?}"
+        );
+        drop(t1_cli);
+
+        // Rejected KILL on target 2 must NOT kill or wake target 2.
+        let err_reply = command(&mut killer_cli, &query_packet(b"KILL 99102")).await?;
+        assert_eq!(wire::kind(&err_reply), PacketKind::Err);
+        expect_ok(&mut t2_cli, "SELECT 1").await?;
+
+        quit(t2_cli, t2_task).await;
+        quit(killer_cli, killer_task).await;
         Ok(())
     }
 }

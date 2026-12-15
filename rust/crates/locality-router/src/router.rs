@@ -1444,7 +1444,9 @@ impl Router {
             }
             let router = Arc::clone(self);
             inflight.spawn(async move {
-                if let Err(e) = router.refresh_table(&db, &table).await {
+                if let Err(e) = router.refresh_table(&db, &table).await
+                    && e.kind() != io::ErrorKind::NotFound
+                {
                     eprintln!("locality-router: refresh {db}.{table}: {e}");
                 }
             });
@@ -1468,15 +1470,27 @@ impl Router {
 
     async fn status_get(&self, path: &str) -> io::Result<Json> {
         let mut last = io::Error::other("no TiDB status address");
+        let mut not_found: Option<io::Error> = None;
         let mut addrs: Vec<String> = self.backends().into_iter().map(|b| b.status_addr).collect();
-        addrs.extend(self.seeds.iter().cloned());
+        for seed in &self.seeds {
+            if !addrs.contains(seed) {
+                addrs.push(seed.clone());
+            }
+        }
         for a in addrs {
             match http_get_json(&a, path, self.options.tls.cluster.as_ref()).await {
                 Ok(v) => return Ok(v),
-                Err(e) => last = io::Error::new(e.kind(), format!("GET {a}{path}: {e}")),
+                Err(e) => {
+                    let err = io::Error::new(e.kind(), format!("GET {a}{path}: {e}"));
+                    if e.kind() == io::ErrorKind::NotFound && not_found.is_none() {
+                        not_found = Some(err);
+                    } else {
+                        last = err;
+                    }
+                }
             }
         }
-        Err(last)
+        Err(not_found.unwrap_or(last))
     }
 
     /// Check the Region API before listening. PD may still be bootstrapping,
@@ -1655,6 +1669,20 @@ impl Router {
         }
     }
 
+    fn evict_table(&self, db: &str, table: &str) {
+        if let Ok(mut state) = self.state.write() {
+            let removed = state
+                .tables
+                .get_mut(db)
+                .and_then(|ts| ts.remove(table))
+                .is_some();
+            if removed {
+                state.tables.retain(|_, ts| !ts.is_empty());
+                self.counters.tables_evicted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     async fn refresh_table(&self, db: &str, table: &str) -> io::Result<()> {
         let cached = self
             .state
@@ -1675,7 +1703,14 @@ impl Router {
                 r.meta_at,
             ),
             _ => {
-                let meta = self.status_get(&schema_path(db, table)).await?;
+                let meta = match self.status_get(&schema_path(db, table)).await {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        self.evict_table(db, table);
+                        return Err(e);
+                    }
+                    Err(e) => return Err(e),
+                };
                 (parse_table_meta(&meta)?, Instant::now())
             }
         };
@@ -2369,6 +2404,19 @@ async fn http_get(
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(|| io::Error::other("invalid HTTP status"))?;
     if code != 200 {
+        let missing_schema = code == 404
+            || (code == 400 && path.starts_with("/schema/") && {
+                let text = String::from_utf8_lossy(body);
+                text.contains("doesn't exist")
+                    || text.contains("schema:1146")
+                    || text.contains("schema:1049")
+            });
+        if missing_schema {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("HTTP {code}"),
+            ));
+        }
         return Err(io::Error::other(format!("HTTP {code}")));
     }
     if head.contains("transfer-encoding: chunked") {
@@ -3891,6 +3939,62 @@ mod tests {
         assert_eq!(batch1.len(), 6);
         assert_eq!(batch2.len(), 6);
         assert_ne!(batch1, batch2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refresh_table_evicts_dropped_table_on_schema_not_found() -> io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let tidb_addr = listener.local_addr()?.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "[schema:1146]Table 'test.dropped' doesn't exist";
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let r = Router::new(vec![tidb_addr, "127.0.0.1:1".to_owned()], vec![]);
+        let meta = json!({ "id": 100 });
+        r.seed_table_for_test(&[("a:1", 1)], "test", "dropped", &meta, &[1])?;
+        // Force meta_at past TABLE_META_TTL so refresh_table re-queries /schema/test/dropped.
+        if let Ok(mut st) = r.state.write()
+            && let Some(route) = st
+                .tables
+                .get_mut("test")
+                .and_then(|ts| ts.get_mut("dropped"))
+        {
+            route.meta_at = Instant::now()
+                .checked_sub(TABLE_META_TTL + Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        let Err(err) = r.refresh_table("test", "dropped").await else {
+            return Err(io::Error::other("dropped table should report NotFound"));
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let still_cached = r
+            .state
+            .read()
+            .map(|s| {
+                s.tables
+                    .get("test")
+                    .and_then(|ts| ts.get("dropped"))
+                    .is_some()
+            })
+            .unwrap_or(true);
+        assert!(
+            !still_cached,
+            "dropped table should be evicted on HTTP 400 schema:1146"
+        );
+        assert_eq!(r.counters.tables_evicted.load(Ordering::Relaxed), 1);
         Ok(())
     }
 }
