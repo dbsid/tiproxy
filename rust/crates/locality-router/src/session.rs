@@ -93,6 +93,9 @@ const SWITCH_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Most missing prepared statements a switch prepares on a warm target
 /// instead of migrating the session.
 const MAX_LAZY_PREPARE: usize = 16;
+/// `BackendConn::synced` of a connection that holds none of the session
+/// state (`durable_version` starts at 0 and only grows).
+const NEVER_SYNCED: u64 = u64::MAX;
 
 /// `ER_UNKNOWN_STMT_HANDLER`.
 const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
@@ -1108,9 +1111,14 @@ impl Session {
                 Ok(Apply::Rejected(msg)) => {
                     // The server refused these states (for example a
                     // prepared statement whose table was dropped). A new
-                    // connection would refuse them too, so do not redial;
-                    // the reset left this one empty.
-                    self.retire_backend(i, true).await;
+                    // connection would refuse them too, so do not redial.
+                    // The reset left this one with a fresh session: keep it
+                    // for a later switch, which resets it again.
+                    let b = &mut self.backends[i];
+                    b.synced = NEVER_SYNCED;
+                    b.lii = None;
+                    b.stmt_ids.clear();
+                    b.typed.clear();
                     return Err(other(format!("SET SESSION_STATES on {addr}: {msg}")));
                 }
                 Ok(Apply::ResetRefused) | Err(_) => {
@@ -5873,10 +5881,34 @@ mod tests {
             2,
             "{b:?}"
         );
-        assert!(b.iter().all(|l| l.starts_with("9800 ")), "{b:?}");
         let c = &r.counters;
         assert_eq!(c.switch_failed.load(Ordering::Relaxed), 1);
         assert_eq!(c.switch_backoff.load(Ordering::Relaxed), 2);
+        // After the backoff the switch is tried again on the same connection.
+        // The statement must not run there in the fresh session the reset left.
+        tokio::time::sleep(SWITCH_BACKOFF_MIN + Duration::from_millis(100)).await;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        let b = logged(&log_b);
+        assert_eq!(
+            b.iter().filter(|l| l.ends_with(" reset")).count(),
+            2,
+            "{b:?}"
+        );
+        assert!(b.iter().all(|l| l.starts_with("9800 ")), "{b:?}");
+        // Only the first statement, before the knob, ran on B.
+        assert_eq!(
+            b.iter().filter(|l| l.ends_with("SELECT * FROM t2")).count(),
+            1,
+            "{b:?}"
+        );
+        assert!(
+            logged(&log_a)
+                .last()
+                .is_some_and(|l| l.ends_with("SELECT * FROM t2")),
+            "{:?}",
+            logged(&log_a)
+        );
+        assert_eq!(c.switch_failed.load(Ordering::Relaxed), 2);
         quit(cli, task).await;
         Ok(())
     }
