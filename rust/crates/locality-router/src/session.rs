@@ -2580,7 +2580,10 @@ impl Session {
         };
         let counters = &self.router.counters;
         let compare = |states: &str, i: usize| {
-            live_states(states, &self.backends[i].stmt_ids).map(normalize_states)
+            let ids = &self.backends[i].stmt_ids;
+            live_states(states, ids)
+                .map(|v| by_client_id(v, ids))
+                .map(normalize_states)
         };
         let (a, b) = match (compare(&a, from), compare(&b, self.cur)) {
             (Ok(a), Ok(b)) => (a, b),
@@ -2681,6 +2684,24 @@ fn live_states(states: &str, stmt_ids: &HashMap<u32, u32>) -> io::Result<Json> {
         )));
     }
     Ok(v)
+}
+
+/// Keys binary statements by client statement ID: a statement a warm
+/// connection prepared by its SQL (`Session::prepare_on`) has another server
+/// ID there than on the connection it was first prepared on.
+fn by_client_id(mut v: Json, stmt_ids: &HashMap<u32, u32>) -> Json {
+    let client: HashMap<u32, u32> = stmt_ids.iter().map(|(c, s)| (*s, *c)).collect();
+    if let Some(ps) = v.get_mut("prepared-stmts").and_then(Json::as_object_mut) {
+        for (id, stmt) in std::mem::take(ps) {
+            let binary = stmt["name"].as_str().is_none_or(str::is_empty);
+            let key = match id.parse::<u32>().ok().and_then(|s| client.get(&s)) {
+                Some(c) if binary => format!("client {c}"),
+                _ => id,
+            };
+            ps.insert(key, stmt);
+        }
+    }
+    v
 }
 
 /// Parameter types are cached per connection and refreshed before execution.
@@ -5910,6 +5931,52 @@ mod tests {
         );
         assert_eq!(c.switch_failed.load(Ordering::Relaxed), 2);
         quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_compares_lazily_prepared_statements_by_client_id() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(12100, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(12200, Arc::clone(&log_b), None).await?;
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                verify_session_states: true,
+                ..SessionOptions::default()
+            },
+        );
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        // A prepares the statements as #1 and #2. After the first closes, B
+        // prepares the second by its SQL as its #1.
+        let first = command(&mut cli, b"\x16SELECT * FROM t1").await?;
+        let first = stmt_id(&first).ok_or_else(|| other("prepare failed"))?;
+        let second = command(&mut cli, b"\x16SELECT * FROM t2").await?;
+        let second = stmt_id(&second).ok_or_else(|| other("prepare failed"))?;
+        cli.reset_seq();
+        cli.send(&stmt_packet_for(cmd::STMT_CLOSE, first)).await?;
+        let reply = command(&mut cli, &execute_packet(second)).await?;
+        assert_eq!(wire::kind(&reply), PacketKind::Ok);
+        quit(cli, task).await;
+        let b = logged(&log_b);
+        assert!(
+            b.iter().any(|l| l.ends_with("prepare #1 SELECT * FROM t2")),
+            "{b:?}"
+        );
+        assert!(
+            logged(&log_a)
+                .iter()
+                .any(|l| l.ends_with("prepare #2 SELECT * FROM t2"))
+        );
+        let c = &r.counters;
+        assert_eq!(c.lazy_prepare.load(Ordering::Relaxed), 1);
+        assert_eq!(c.verify_mismatch.load(Ordering::Relaxed), 0);
+        assert!(c.verify_ok.load(Ordering::Relaxed) >= 1);
         Ok(())
     }
 
