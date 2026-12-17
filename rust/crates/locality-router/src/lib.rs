@@ -169,7 +169,8 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
             "--cluster-tls-cert" => tls.cluster.certificate_path = value()?,
             "--cluster-tls-key" => tls.cluster.private_key_path = value()?,
             "--no-session-track" => o.session.session_track = false,
-            "--no-pipeline-begin" => o.session.pipeline_begin = false,
+            // Legacy flag. Every BEGIN now waits for its backend response.
+            "--no-pipeline-begin" => {}
             "--verify-session-states" => o.session.verify_session_states = true,
             "--keyspace-id" => {
                 let id: u32 = value()?
@@ -514,6 +515,12 @@ mod tests {
             err.contains("--pd endpoint 2") && !err.contains("private"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn accepts_legacy_no_pipeline_begin() {
+        let args = ["--no-pipeline-begin", "--tidb-status", "t:2", "--pd", "p:1"];
+        assert!(parse_options(args.into_iter().map(str::to_owned)).is_ok());
     }
 
     #[test]

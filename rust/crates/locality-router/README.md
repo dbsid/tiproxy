@@ -17,6 +17,25 @@ CA and checks the DNS name or IP address against the certificate SAN.
 Include the addresses advertised through TiDB's `/info/all` in the appropriate
 certificates. Failed TLS handshakes end the connection without a plaintext retry.
 
+## Transaction routing
+
+The router forwards standalone `BEGIN`, `START TRANSACTION`, `COMMIT` and
+`ROLLBACK` commands to TiDB, including prepared executions and empty
+transactions. The client receives TiDB's response to each command. Wait for
+a successful transaction start before sending dependent statements. If a
+client sends separate commands in advance, a failed `BEGIN` does not cancel
+those commands.
+
+A standalone `BEGIN` runs on the current backend so TiDB can establish the
+snapshot immediately. While TiDB reports an open transaction, all commands
+stay on that backend, including batches of prepared DML. Autocommit commands
+and a single multi-statement `COM_QUERY` such as
+`BEGIN; INSERT INTO t (id) VALUES (1); COMMIT` can still use the first
+table's routing key to choose a backend before execution.
+
+The legacy `--no-pipeline-begin` flag is accepted and has no effect.
+The router no longer emits the `begin_total` series for deferred starts.
+
 ## Backend transport
 
 | `--backend-tls-mode` | Plaintext client | TLS client | Required settings |

@@ -84,16 +84,6 @@ pub struct Classified {
     /// (`ROW_COUNT()`, `FOUND_ROWS()`, warnings), so it must run on the
     /// connection that ran the previous statement.
     pub prev_dependent: bool,
-    /// For `BEGIN`: it has no options, so it cannot fail and may be pipelined
-    /// with the statement that follows it.
-    pub simple_begin: bool,
-    /// For `BEGIN` / `START TRANSACTION`: whether the router may hold it until
-    /// the first statement of the transaction arrives. `START TRANSACTION`
-    /// modifiers that evaluate or lock a snapshot immediately (`READ ONLY AS OF
-    /// TIMESTAMP ...`, `WITH CONSISTENT SNAPSHOT`), depend on
-    /// `tidb_enable_noop_functions` (`READ ONLY`), or carry executable comments
-    /// (`/*! ... */`, `/*T! ... */`) must execute immediately on the backend.
-    pub hold_begin: bool,
     /// The statement arms a one-shot transaction setting (`SET TRANSACTION ...`,
     /// `tx_read_ts`, or `tx_isolation_one_shot`) that must pin the next
     /// transaction to the current connection even when session tracking is off.
@@ -1165,8 +1155,6 @@ pub fn classify(sql: &[u8]) -> Classified {
         dirty: true,
         use_db: None,
         prev_dependent,
-        simple_begin: false,
-        hold_begin: false,
         one_shot_txn: false,
         consumes_one_shot: false,
         kill: None,
@@ -1209,17 +1197,9 @@ pub fn classify(sql: &[u8]) -> Classified {
                     )) =>
         {
             c.kind = Kind::Begin;
-            c.simple_begin = !exec_comment && first_stmt.len() <= 2;
-            c.hold_begin = c.simple_begin;
         }
         "start" if !skipped_begin && !multi && word(first_stmt.get(1)) == Some("transaction") => {
             c.kind = Kind::Begin;
-            c.simple_begin = !exec_comment && first_stmt.len() == 2;
-            c.hold_begin = !exec_comment
-                && (first_stmt.len() == 2
-                    || (first_stmt.len() == 4
-                        && word(first_stmt.get(2)) == Some("read")
-                        && word(first_stmt.get(3)) == Some("write")));
         }
         "kill" if !multi => {
             let mut i = 1;
@@ -1488,22 +1468,23 @@ mod tests {
 
     #[test]
     fn begin_forms() {
-        assert!(classify(b"BEGIN").simple_begin);
-        assert!(classify(b"BEGIN").hold_begin);
-        assert!(classify(b"BEGIN;").simple_begin);
-        assert!(classify(b"BEGIN;").hold_begin);
-        assert!(classify(b"begin pessimistic").simple_begin);
-        assert!(classify(b"begin pessimistic").hold_begin);
-        assert!(classify(b"START TRANSACTION").simple_begin);
-        assert!(classify(b"START TRANSACTION").hold_begin);
-        assert!(classify(b"/* comment */ START TRANSACTION;").hold_begin);
-        assert!(!classify(b"START TRANSACTION READ WRITE").simple_begin);
-        assert!(classify(b"START TRANSACTION READ WRITE").hold_begin);
-        assert!(!classify(b"START TRANSACTION READ ONLY").simple_begin);
-        assert!(!classify(b"START TRANSACTION READ ONLY").hold_begin);
-        assert!(!classify(b"START TRANSACTION WITH CONSISTENT SNAPSHOT").simple_begin);
-        assert!(!classify(b"START TRANSACTION WITH CONSISTENT SNAPSHOT").hold_begin);
-        assert!(!classify(b"START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */").hold_begin);
+        for sql in [
+            "BEGIN",
+            "BEGIN;",
+            "begin pessimistic",
+            "BEGIN OPTIMISTIC",
+            "START TRANSACTION",
+            "/* comment */ START TRANSACTION;",
+            "START TRANSACTION READ WRITE",
+            "START TRANSACTION READ ONLY",
+            "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+            "START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */",
+            "START TRANSACTION READ ONLY AS OF TIMESTAMP ?",
+        ] {
+            let c = classify(sql.as_bytes());
+            assert_eq!(c.kind, Kind::Begin, "{sql}");
+            assert!(c.consumes_one_shot, "{sql}");
+        }
         // An executable comment in the leading BEGIN keeps the batch whole; one in a
         // later statement does not stop the batch from routing by that statement.
         let snap_batch =
@@ -1516,12 +1497,7 @@ mod tests {
         let as_of =
             classify(b"START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 5 SECOND");
         assert_eq!(as_of.kind, Kind::Begin);
-        assert!(!as_of.simple_begin);
-        assert!(!as_of.hold_begin);
         assert!(!as_of.dirty);
-        assert!(!classify(b"START TRANSACTION READ ONLY AS OF TIMESTAMP ?").hold_begin);
-        assert!(!classify(b"SELECT 1").simple_begin);
-        assert!(!classify(b"SELECT 1").hold_begin);
     }
 
     #[test]
@@ -1795,7 +1771,6 @@ mod tests {
         let raw_tx = b"BEGIN; INSERT INTO user_gasha_entry (user_id,gasha_id) VALUES ('u-436829758',1001) ON DUPLICATE KEY UPDATE gasha_id=1001; SELECT ROW_COUNT(); COMMIT;";
         let c = classify(raw_tx);
         assert_eq!(c.kind, Kind::Insert);
-        assert!(!c.simple_begin);
         assert!(!c.prev_dependent);
         assert_eq!(c.table, t(None, "user_gasha_entry"));
         assert_eq!(

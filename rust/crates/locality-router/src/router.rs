@@ -605,10 +605,6 @@ pub struct Counters {
     pub switch_seconds: [Histogram; 4],
     /// Round trips added on the critical path by switches.
     pub switch_round_trips: AtomicU64,
-    /// Held `BEGIN`s sent in the same write as the next statement.
-    pub begin_pipelined: AtomicU64,
-    /// Held `BEGIN`s sent with their own round trip.
-    pub begin_waited: AtomicU64,
     /// Prepared statements prepared on demand on a backend.
     pub lazy_prepare: AtomicU64,
     /// Session-state changes reported by tidb-one session tracking.
@@ -709,8 +705,6 @@ impl Histogram {
 pub struct SessionOptions {
     /// Enable tidb-one session tracking on backend connections.
     pub session_track: bool,
-    /// Send a held option-less `BEGIN` in the same write as the next statement.
-    pub pipeline_begin: bool,
     /// After every switch, compare `SHOW SESSION_STATES` of the old and the new
     /// connection (testing only; adds round trips).
     pub verify_session_states: bool,
@@ -732,7 +726,6 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             session_track: true,
-            pipeline_begin: true,
             verify_session_states: false,
             tls: TlsConfig::default(),
             keyspace_id: None,
@@ -1786,8 +1779,6 @@ impl Router {
             &c.switch_prev_dependent,
         );
         put("switch_round_trips_total", "", &c.switch_round_trips);
-        put("begin_total", "{mode=\"pipelined\"}", &c.begin_pipelined);
-        put("begin_total", "{mode=\"waited\"}", &c.begin_waited);
         put("lazy_prepare_total", "", &c.lazy_prepare);
         put("state_changed_total", "", &c.state_changed);
         put("kill_rewritten_total", "", &c.kill_rewritten);
