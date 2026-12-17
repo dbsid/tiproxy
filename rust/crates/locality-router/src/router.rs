@@ -598,6 +598,11 @@ pub struct Counters {
     pub switch_failed: AtomicU64,
     /// Switches skipped because the session holds unmigratable state.
     pub switch_pinned: AtomicU64,
+    /// Switches skipped because a switch to the same backend failed recently.
+    pub switch_backoff: AtomicU64,
+    /// Prepared statements a switch prepared on a warm connection instead of
+    /// migrating the session.
+    pub lazy_prepare: AtomicU64,
     /// Switches skipped because the statement reads the previous statement's
     /// results (`ROW_COUNT()`, `FOUND_ROWS()`, warnings).
     pub switch_prev_dependent: AtomicU64,
@@ -617,6 +622,11 @@ pub struct Counters {
     pub backend_conns: AtomicI64,
     /// Transactions whose first statement was routed.
     pub txn_routed: AtomicU64,
+    /// Explicit transactions moved with their start TS to the backend of
+    /// their first statement.
+    pub txn_handoff: AtomicU64,
+    /// Transaction handoffs that failed; the transaction stayed where it began.
+    pub txn_handoff_failed: AtomicU64,
     /// Client connections accepted.
     pub connections: AtomicU64,
     /// Backends that could not be reached for a new session (dial or
@@ -703,6 +713,9 @@ impl Histogram {
 pub struct SessionOptions {
     /// Enable tidb-one session tracking on backend connections.
     pub session_track: bool,
+    /// Move an explicit transaction with its start TS to the backend of its
+    /// first statement (needs session tracking).
+    pub txn_handoff: bool,
     /// After every switch, compare `SHOW SESSION_STATES` of the old and the new
     /// connection (testing only; adds round trips).
     pub verify_session_states: bool,
@@ -724,6 +737,7 @@ impl Default for SessionOptions {
     fn default() -> Self {
         Self {
             session_track: true,
+            txn_handoff: true,
             verify_session_states: false,
             tls: TlsConfig::default(),
             keyspace_id: None,
@@ -1776,12 +1790,24 @@ impl Router {
             "{reason=\"prev_dependent\"}",
             &c.switch_prev_dependent,
         );
+        put(
+            "switch_skipped_total",
+            "{reason=\"backoff\"}",
+            &c.switch_backoff,
+        );
+        put("lazy_prepare_total", "", &c.lazy_prepare);
         put("switch_round_trips_total", "", &c.switch_round_trips);
         put("state_changed_total", "", &c.state_changed);
         put("kill_rewritten_total", "", &c.kill_rewritten);
         put("verify_total", "{result=\"ok\"}", &c.verify_ok);
         put("verify_total", "{result=\"mismatch\"}", &c.verify_mismatch);
         put("txn_routed_total", "", &c.txn_routed);
+        put("txn_handoff_total", "{result=\"ok\"}", &c.txn_handoff);
+        put(
+            "txn_handoff_total",
+            "{result=\"failed\"}",
+            &c.txn_handoff_failed,
+        );
         put("connections_total", "", &c.connections);
         put(
             "handshake_backend_failed_total",

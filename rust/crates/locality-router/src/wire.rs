@@ -69,9 +69,16 @@ pub mod status {
     /// tidb-one session tracking: the statement set `LAST_INSERT_ID()`; an OK
     /// packet carries the value in its last-insert-id field.
     pub const TIDB_ONE_LAST_INSERT_ID: u16 = 0x8000;
+    /// tidb-one transaction handoff (`tidb_one_txn_handoff = ON`; the bit is
+    /// `SERVER_QUERY_NO_INDEX_USED`, which `TiDB` never sets): the OK packet of
+    /// `BEGIN` carries the start TS of the transaction in its last-insert-id
+    /// field.
+    pub const TIDB_ONE_TXN_START_TS: u16 = 0x0020;
     /// All tidb-one tracking bits, removed before packets reach the client.
-    pub const TIDB_ONE_MASK: u16 =
-        TIDB_ONE_UNMIGRATABLE | SESSION_STATE_CHANGED | TIDB_ONE_LAST_INSERT_ID;
+    pub const TIDB_ONE_MASK: u16 = TIDB_ONE_UNMIGRATABLE
+        | TIDB_ONE_TXN_START_TS
+        | SESSION_STATE_CHANGED
+        | TIDB_ONE_LAST_INSERT_ID;
 }
 
 /// Command bytes used by the router.
@@ -576,6 +583,18 @@ pub fn ok_last_insert_id(p: &[u8]) -> Option<u64> {
     lenenc_int(p, &mut pos)
 }
 
+/// Sets the last-insert-id field of an OK packet to 0, shortening the packet.
+pub fn clear_ok_last_insert_id(p: &mut Vec<u8>) {
+    let mut pos = 1;
+    if lenenc_int(p, &mut pos).is_none() {
+        return;
+    }
+    let start = pos;
+    if lenenc_int(p, &mut pos).is_some() {
+        p.splice(start..pos, [0]);
+    }
+}
+
 /// Rewrites the status flags of an OK packet, or of an EOF packet when
 /// `ok_form` is false, in place.
 pub fn set_terminator_status(p: &mut [u8], ok_form: bool, status: u16) {
@@ -790,6 +809,21 @@ mod tests {
             assert_eq!(lenenc_int(&b, &mut pos), Some(v));
             assert_eq!(pos, b.len());
         }
+    }
+
+    #[test]
+    fn clears_ok_last_insert_id() {
+        let ts = 466_000_000_000_000_000u64;
+        let mut p = vec![0x00, 0x01];
+        put_lenenc_int(&mut p, ts);
+        let st = status::IN_TRANS | status::AUTOCOMMIT | status::TIDB_ONE_TXN_START_TS;
+        p.extend_from_slice(&st.to_le_bytes());
+        p.extend_from_slice(&[0, 0, b'x']);
+        assert_eq!(ok_last_insert_id(&p), Some(ts));
+        clear_ok_last_insert_id(&mut p);
+        assert_eq!(ok_last_insert_id(&p), Some(0));
+        assert_eq!(ok_status(&p), Some(st));
+        assert_eq!(p, [0x00, 0x01, 0x00, 0x23, 0x00, 0, 0, b'x']);
     }
 
     #[test]

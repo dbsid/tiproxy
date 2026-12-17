@@ -169,6 +169,7 @@ pub fn parse_options<I: Iterator<Item = String>>(mut args: I) -> Result<Options,
             "--cluster-tls-cert" => tls.cluster.certificate_path = value()?,
             "--cluster-tls-key" => tls.cluster.private_key_path = value()?,
             "--no-session-track" => o.session.session_track = false,
+            "--no-txn-handoff" => o.session.txn_handoff = false,
             // Legacy flag. Every BEGIN now waits for its backend response.
             "--no-pipeline-begin" => {}
             "--verify-session-states" => o.session.verify_session_states = true,
@@ -515,6 +516,17 @@ mod tests {
             err.contains("--pd endpoint 2") && !err.contains("private"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn no_txn_handoff_option() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["--tidb-status", "t:2", "--pd", "p:1"];
+            args.extend_from_slice(extra);
+            parse_options(args.into_iter().map(str::to_owned))
+        };
+        assert!(parse(&[]).is_ok_and(|o| o.session.txn_handoff));
+        assert!(parse(&["--no-txn-handoff"]).is_ok_and(|o| !o.session.txn_handoff));
     }
 
     #[test]

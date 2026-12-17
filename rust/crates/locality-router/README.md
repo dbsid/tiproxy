@@ -26,15 +26,46 @@ a successful transaction start before sending dependent statements. If a
 client sends separate commands in advance, a failed `BEGIN` does not cancel
 those commands.
 
-A standalone `BEGIN` runs on the current backend so TiDB can establish the
-snapshot immediately. While TiDB reports an open transaction, all commands
-stay on that backend, including batches of prepared DML. Autocommit commands
-and a single multi-statement `COM_QUERY` such as
-`BEGIN; INSERT INTO t (id) VALUES (1); COMMIT` can still use the first
-table's routing key to choose a backend before execution.
+A standalone `BEGIN` runs on the current backend, so TiDB takes the snapshot
+and reports any error when `BEGIN` runs, as it does without the router. The
+first statement of the transaction then chooses the backend. If its table is
+served elsewhere, the router moves the empty transaction there with the same
+start TS:
 
-The legacy `--no-pipeline-begin` flag is accepted and has no effect.
-The router no longer emits the `tiproxy_locality_begin_total` series for deferred starts.
+1. TiDB reports the start TS of each `BEGIN` to the router in the OK packet.
+   It does so only for connections where the router sets
+   `tidb_one_txn_handoff = ON`. The client receives the normal OK packet.
+2. On the target backend the router sends
+   `SET SESSION tidb_one_txn_start_ts = <start TS>`, the same kind of `BEGIN`,
+   and the statement in one write. While a start TS is armed TiDB rejects
+   every statement except that `BEGIN`, so the statement cannot run outside
+   the transaction.
+3. The router rolls back the empty transaction on the source backend.
+
+A warm target takes the transaction without an extra round trip. A target
+that needs the session states costs one more round trip: the empty transaction
+on the source is rolled back first, because TiDB refuses
+`SHOW SESSION_STATES` in an open transaction. If the move fails the statement
+runs on the source, in the transaction that `BEGIN` started there. If the
+source transaction was already rolled back, the router starts it again there
+with the same start TS. If that also fails, the router closes the client
+connection instead of running the statement outside its transaction.
+
+Only a standalone `BEGIN`, `BEGIN PESSIMISTIC`, `BEGIN OPTIMISTIC`,
+`START TRANSACTION`, `START TRANSACTION READ WRITE` or
+`START TRANSACTION WITH CONSISTENT SNAPSHOT` moves, followed by a `SELECT`,
+`INSERT`, `UPDATE` or `DELETE`. Read-only and stale-read transactions,
+causal-consistency transactions, and statements that depend on the previous
+result stay on the source backend. After the first statement every command
+stays on the backend of the transaction, including batches of prepared DML.
+Autocommit commands and a single multi-statement `COM_QUERY` such as
+`BEGIN; INSERT INTO t (id) VALUES (1); COMMIT` use the first table's routing
+key to choose a backend before execution.
+
+Use `--no-txn-handoff` to keep every explicit transaction on the backend where
+`BEGIN` ran. `tiproxy_locality_txn_handoff_total{result="ok|failed"}` counts
+moves. The legacy `--no-pipeline-begin` flag is accepted and has no effect.
+The router no longer emits the `tiproxy_locality_begin_total` series.
 
 ## Prepared statements
 
@@ -44,11 +75,21 @@ TiDB restores binary and named statements through `SHOW SESSION_STATES` and
 the client's statement IDs and uses the database at prepare time as a
 routing hint. TiDB supplies the binding for execution.
 
-A warm connection can be reused if it has every live statement and the
-current session state. A full migration transfers all prepared statements,
-so it can cost more for sessions with many statements. If the source omits
-a live statement or the target rejects the state, the session stays on
-the source. The `tiproxy_locality_lazy_prepare_total` series is retired.
+A warm connection can be reused if it has the current session state. If it
+lacks statements that were prepared under that same session state, the
+router prepares them there by their SQL, in one write, instead of migrating
+the session (`tiproxy_locality_lazy_prepare_total`). Any change to the
+current database or other session state makes the connection fall behind,
+so such a statement always resolves names as it did when it was prepared. A
+full migration transfers all prepared statements, so it can cost more for
+sessions with many statements.
+
+If a switch fails, for example because the target rejects the session state
+of a statement whose table was dropped, the session stays on the source. It
+does not try that backend again for one second, doubling the wait up to 30
+seconds while switches keep failing
+(`tiproxy_locality_switch_skipped_total{reason="backoff"}`). A rejected
+session state does not cause a redial.
 
 ## Backend transport
 

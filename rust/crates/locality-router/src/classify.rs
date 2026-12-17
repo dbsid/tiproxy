@@ -94,6 +94,12 @@ pub struct Classified {
     pub consumes_one_shot: bool,
     /// For `KILL`.
     pub kill: Option<Kill>,
+    /// For a `BEGIN` whose transaction may move to another server with its
+    /// start TS (tidb-one transaction handoff): the statement that starts
+    /// the same kind of transaction there. `None` for other `BEGIN` forms
+    /// (`READ ONLY`, `AS OF`, `WORK`, comments in the statement), which keep
+    /// the transaction where it started.
+    pub handoff_begin: Option<&'static str>,
 }
 
 /// A parsed `KILL` statement.
@@ -1093,6 +1099,28 @@ fn batch_one_shot_flags(toks: &[Tok]) -> (bool, bool) {
     )
 }
 
+/// The statement that starts the same transaction as `BEGIN` statement
+/// `stmt` on another server (see `Classified::handoff_begin`), for the forms
+/// whose meaning a transaction handoff preserves.
+fn handoff_begin(stmt: &[Tok], exec_comment: bool) -> Option<&'static str> {
+    if exec_comment {
+        return None;
+    }
+    let mut words = Vec::with_capacity(stmt.len());
+    for t in stmt {
+        words.push(word(Some(t))?);
+    }
+    match words.as_slice() {
+        ["begin"] => Some("BEGIN"),
+        ["begin", "pessimistic"] => Some("BEGIN PESSIMISTIC"),
+        ["begin", "optimistic"] => Some("BEGIN OPTIMISTIC"),
+        ["start", "transaction"]
+        | ["start", "transaction", "read", "write"]
+        | ["start", "transaction", "with", "consistent", "snapshot"] => Some("START TRANSACTION"),
+        _ => None,
+    }
+}
+
 /// Classifies one SQL statement.
 #[allow(clippy::too_many_lines)] // One arm per statement kind.
 pub fn classify(sql: &[u8]) -> Classified {
@@ -1158,6 +1186,7 @@ pub fn classify(sql: &[u8]) -> Classified {
         one_shot_txn: false,
         consumes_one_shot: false,
         kill: None,
+        handoff_begin: None,
     };
     let finalize_one_shot = |c: &mut Classified| {
         if !multi {
@@ -1197,9 +1226,11 @@ pub fn classify(sql: &[u8]) -> Classified {
                     )) =>
         {
             c.kind = Kind::Begin;
+            c.handoff_begin = handoff_begin(first_stmt, exec_comment);
         }
         "start" if !skipped_begin && !multi && word(first_stmt.get(1)) == Some("transaction") => {
             c.kind = Kind::Begin;
+            c.handoff_begin = handoff_begin(first_stmt, exec_comment);
         }
         "kill" if !multi => {
             let mut i = 1;
@@ -1498,6 +1529,35 @@ mod tests {
             classify(b"START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 5 SECOND");
         assert_eq!(as_of.kind, Kind::Begin);
         assert!(!as_of.dirty);
+    }
+
+    #[test]
+    fn handoff_begin_forms() {
+        for (sql, begin) in [
+            ("BEGIN", Some("BEGIN")),
+            ("begin;", Some("BEGIN")),
+            ("/* c */ BEGIN PESSIMISTIC", Some("BEGIN PESSIMISTIC")),
+            ("BEGIN OPTIMISTIC", Some("BEGIN OPTIMISTIC")),
+            ("START TRANSACTION", Some("START TRANSACTION")),
+            ("start transaction read write", Some("START TRANSACTION")),
+            (
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT",
+                Some("START TRANSACTION"),
+            ),
+            ("BEGIN WORK", None),
+            ("START TRANSACTION READ ONLY", None),
+            ("START TRANSACTION READ ONLY AS OF TIMESTAMP ?", None),
+            (
+                "START TRANSACTION /*!40100 WITH CONSISTENT SNAPSHOT */",
+                None,
+            ),
+            ("BEGIN /*T! PESSIMISTIC */", None),
+            ("START TRANSACTION WITH CAUSAL CONSISTENCY ONLY", None),
+        ] {
+            assert_eq!(classify(sql.as_bytes()).handoff_begin, begin, "{sql}");
+        }
+        assert_eq!(classify(b"BEGIN; SELECT 1").handoff_begin, None);
+        assert_eq!(classify(b"SELECT 1").handoff_begin, None);
     }
 
     #[test]
