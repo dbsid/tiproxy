@@ -75,11 +75,15 @@ pub struct Classified {
     pub max_param: Option<usize>,
     /// The other tables of a comma join in FROM (`FROM a, b`), after `table`.
     pub join_tables: Vec<(Option<String>, String)>,
+    /// Whether the SQL payload contains more than one statement separated by `;`.
+    pub multi: bool,
     /// Whether executing the statement may change session state that a
     /// session migration must carry (variables, prepared statements, ...).
     pub dirty: bool,
     /// For `USE db`: the database.
     pub use_db: Option<String>,
+    /// For `DROP {DATABASE | SCHEMA} [IF EXISTS] db`: the dropped database.
+    pub drop_db: Option<String>,
     /// The statement reads values that describe the previous statement
     /// (`ROW_COUNT()`, `FOUND_ROWS()`, warnings), so it must run on the
     /// connection that ran the previous statement.
@@ -1180,8 +1184,10 @@ pub fn classify(sql: &[u8]) -> Classified {
         positional_points: Vec::new(),
         max_param: None,
         join_tables: Vec::new(),
+        multi,
         dirty: true,
         use_db: None,
+        drop_db: None,
         prev_dependent,
         one_shot_txn: false,
         consumes_one_shot: false,
@@ -1258,7 +1264,21 @@ pub fn classify(sql: &[u8]) -> Classified {
         }
         "use" if !multi => {
             c.kind = Kind::Use;
-            c.use_db = ident(stmt_toks.get(1)).map(str::to_owned);
+            c.use_db = ident(first_stmt.get(1)).map(str::to_owned);
+            return c;
+        }
+        "drop" if !multi && matches!(word(first_stmt.get(1)), Some("database" | "schema")) => {
+            let db_idx = if word(first_stmt.get(2)) == Some("if")
+                && word(first_stmt.get(3)) == Some("exists")
+            {
+                4
+            } else {
+                2
+            };
+            if first_stmt.len() == db_idx + 1 {
+                c.drop_db = ident(first_stmt.get(db_idx)).map(str::to_owned);
+            }
+            finalize_one_shot(&mut c);
             return c;
         }
         "select" | "with" | "(" => {
@@ -1896,5 +1916,27 @@ mod tests {
             }]
         );
         assert_eq!(classify(b"ROLLBACK WORK TO sp").kind, Kind::Other);
+    }
+
+    #[test]
+    fn drop_database_and_multi_statement_flags() {
+        for (sql, want) in [
+            (&b"DROP DATABASE d1"[..], Some("d1")),
+            (&b"DROP DATABASE `D1`;"[..], Some("d1")),
+            (&b"DROP SCHEMA IF EXISTS `App_DB`"[..], Some("app_db")),
+            (&b"DROP TABLE d1"[..], None),
+            (&b"DROP DATABASE d1; USE d2"[..], None),
+        ] {
+            let c = classify(sql);
+            assert_eq!(
+                c.drop_db.as_deref(),
+                want,
+                "{:?}",
+                String::from_utf8_lossy(sql)
+            );
+            assert!(c.dirty);
+        }
+        assert!(!classify(b"SELECT * FROM t WHERE id = 1;").multi);
+        assert!(classify(b"SELECT * FROM t WHERE id = 1; COMMIT").multi);
     }
 }

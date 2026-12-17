@@ -53,11 +53,12 @@ connection instead of running the statement outside its transaction.
 
 Only a standalone `BEGIN`, `BEGIN PESSIMISTIC`, `BEGIN OPTIMISTIC`,
 `START TRANSACTION`, `START TRANSACTION READ WRITE` or
-`START TRANSACTION WITH CONSISTENT SNAPSHOT` moves, followed by a `SELECT`,
-`INSERT`, `UPDATE` or `DELETE`. Read-only and stale-read transactions,
-causal-consistency transactions, and statements that depend on the previous
-result stay on the source backend. After the first statement every command
-stays on the backend of the transaction, including batches of prepared DML.
+`START TRANSACTION WITH CONSISTENT SNAPSHOT` moves, followed by a single
+`SELECT`, `INSERT`, `UPDATE` or `DELETE` statement. Read-only and stale-read
+transactions, causal-consistency transactions, multi-statement queries, and
+statements that depend on the previous result stay on the source backend. After
+the first statement every command stays on the backend of the transaction,
+including batches of prepared DML.
 Autocommit commands and a single multi-statement `COM_QUERY` such as
 `BEGIN; INSERT INTO t (id) VALUES (1); COMMIT` use the first table's routing
 key to choose a backend before execution.
