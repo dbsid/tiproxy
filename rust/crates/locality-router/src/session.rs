@@ -16,7 +16,7 @@
 //! versions:
 //!
 //! * **Durable state** (everything `SHOW SESSION_STATES` carries: variables,
-//!   current database, text-protocol prepared statements, sequences, ...)
+//!   current database, prepared statements, sequences, ...)
 //!   has a version. With tidb-one session tracking
 //!   (`tidb_one_session_track = ON`) `TiDB` reports in the server status of each
 //!   response whether the statement may have changed it; otherwise the
@@ -27,9 +27,9 @@
 //! * **`LAST_INSERT_ID()`** is reported by tracking in the OK packet; a
 //!   connection that is behind gets `DO LAST_INSERT_ID(n)` in the same write
 //!   as the next statement (no extra round trip).
-//! * **Binary-protocol prepared statements** are owned by the router: it gives
-//!   the client its own statement IDs and prepares a statement on a backend
-//!   the first time it executes there.
+//! * **Binary-protocol prepared statements** have router-assigned client IDs.
+//!   The server migrates each backend ID, original database and parameter
+//!   types together. A warm target must already have every live statement.
 //! * **Unmigratable state** (temporary tables, advisory locks, `LOCK TABLES`,
 //!   a pending `SET TRANSACTION`, which any catch-up statement would consume)
 //!   is reported by tracking and pins the session to its connection.
@@ -72,6 +72,7 @@ const MAX_PIPELINE_BYTES: usize = 32 * 1024;
 /// `ER_UNKNOWN_STMT_HANDLER`.
 const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
 /// `ER_SP_CURSOR_NOT_OPEN`.
+#[cfg(test)]
 const ER_SP_CURSOR_NOT_OPEN: u16 = 1326;
 const ENABLE_TRACKING: &[u8] = b"\x03SET SESSION tidb_one_session_track = ON";
 
@@ -169,7 +170,9 @@ impl BackendConn {
 
 /// A binary-protocol prepared statement, owned by the router.
 struct Stmt {
-    sql: Vec<u8>,
+    /// Routing hint only. `TiDB` restores the actual prepare context from
+    /// session states even for database changes the classifier missed.
+    db: Option<String>,
     /// Classification of the prepared SQL.
     entry: Arc<Classified>,
     num_params: usize,
@@ -194,22 +197,6 @@ struct Observed {
     err: bool,
 }
 
-/// What an internal (router-issued) command expects as its response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Expect {
-    /// One OK / EOF / ERR packet.
-    Ok,
-    /// A `COM_STMT_PREPARE` for this client statement ID.
-    Prepare(u32),
-}
-
-struct Internal {
-    pkt: Vec<u8>,
-    expect: Expect,
-    /// Its response must be read before anything after it is sent.
-    barrier: bool,
-}
-
 /// A routed client session.
 pub struct Session {
     router: Arc<Router>,
@@ -230,8 +217,6 @@ pub struct Session {
     blocked: bool,
     stmts: HashMap<u32, Stmt>,
     next_stmt_id: u32,
-    /// Catch-up commands for `cur`, sent before the next statement.
-    prelude: Vec<Internal>,
     /// Compare session states with this connection before the next statement.
     verify_from: Option<usize>,
     /// Client statement IDs with accumulated `COM_STMT_SEND_LONG_DATA` on `cur`.
@@ -464,7 +449,6 @@ impl Session {
             blocked: false,
             stmts: HashMap::new(),
             next_stmt_id: 1,
-            prelude: Vec::new(),
             verify_from: None,
             long_data: HashSet::new(),
             open_cursors: HashSet::new(),
@@ -689,12 +673,13 @@ impl Session {
     fn route(
         &self,
         c: &Classified,
+        db: Option<&str>,
         exec: Option<&[Option<RouteVal<'_>>]>,
     ) -> (Option<String>, Reason) {
         let Some((tdb, table)) = &c.table else {
             return (None, Reason::Default);
         };
-        if tdb.is_none() && self.db.is_none() && c.join_tables.iter().all(|(d, _)| d.is_none()) {
+        if tdb.is_none() && db.is_none() && c.join_tables.iter().all(|(d, _)| d.is_none()) {
             return (None, Reason::Default);
         }
         let utf8_client = is_utf8_collation(self.hs.collation);
@@ -719,7 +704,7 @@ impl Session {
             joins.push((jdb.as_deref(), jt.as_str()));
         }
         self.router.route_statement(
-            self.db.as_deref(),
+            db,
             (tdb.as_deref(), table.as_str()),
             joins.as_slice(),
             named.as_slice(),
@@ -739,11 +724,7 @@ impl Session {
             }
         }
         let cur_addr = self.backends[self.cur].addr.clone();
-        if !self.router.is_draining(&cur_addr)
-            || !self.at_boundary()
-            || self.blocked
-            || !self.prelude.is_empty()
-        {
+        if !self.router.is_draining(&cur_addr) || !self.at_boundary() || self.blocked {
             return Ok(());
         }
         let Some(target) = self.router.pick_open() else {
@@ -856,7 +837,7 @@ impl Session {
 
     /// Brings the connection to `addr` in sync with the session, opening or
     /// replacing it if needed. Lightweight catch-up (`LAST_INSERT_ID()`,
-    /// `COM_SET_OPTION`) is computed at send time (`queue_catch_up`) rather
+    /// `COM_SET_OPTION`) is computed at send time (`take_catch_up`) rather
     /// than queued here so it stays bound to the connection that actually runs
     /// the next command. With `refresh_warm`, an already-synced idle target is
     /// pinged first to confirm liveness and reset its server-side idle timeout.
@@ -871,6 +852,10 @@ impl Session {
         if let Some(i) = existing
             && !stale
             && self.backends[i].synced == self.durable_version
+            // PREPARE adds to cur only, CLOSE removes from every backend
+            // and RESET clears all maps. Each idle map is a subset of the
+            // live IDs, so a size check suffices on the hot path.
+            && self.backends[i].stmt_ids.len() == self.stmts.len()
             && !self.backends[i].in_trans()
             && (self.lii.is_some() || !tracking)
         {
@@ -898,7 +883,13 @@ impl Session {
             }
         }
         let (states, token) = self.show_session_states(self.cur).await?;
-        let (states, states_lii) = prepare_states(&states)?;
+        let stmt_ids = self.backends[self.cur].stmt_ids.clone();
+        let states = live_states(&states, &stmt_ids)?;
+        let states_lii = states
+            .get("last-insert-id")
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let states = states.to_string();
         if tracking && self.lii.is_none() {
             // Only `cur` knew it; the session states carry it.
             self.lii = Some(states_lii);
@@ -927,7 +918,10 @@ impl Session {
         b.synced = self.durable_version;
         b.lii = Some(states_lii);
         b.tracking = tracking;
-        b.stmt_ids.clear();
+        // SET SESSION_STATES restores the exact server IDs. Install the
+        // client map only after SET succeeds. Reinject any newer types on
+        // first use, just as on a warm connection with stale types.
+        b.stmt_ids = stmt_ids;
         b.typed.clear();
         Ok((i, kind))
     }
@@ -962,14 +956,14 @@ impl Session {
             || (self.set_option.is_some() && b.option_synced < self.option_version)
     }
 
-    /// Puts in front of `prelude` the commands that bring the current
+    /// Builds the commands that bring the current
     /// connection up to date (see `catch_up_needed`), and records them as
     /// applied there. They are computed when something is about to be sent
     /// to `cur`, never when a switch happens: a catch-up queued for one
     /// connection must not reach another one after a later switch, be lost
     /// when a switch fails, or be replayed after the client changed the same
     /// value (`COM_SET_OPTION`, `COM_RESET_CONNECTION`, `COM_CHANGE_USER`).
-    fn queue_catch_up(&mut self) {
+    fn take_catch_up(&mut self) -> Vec<Vec<u8>> {
         let cur = self.cur;
         let mut items = Vec::new();
         if self.backends[cur].tracking
@@ -977,26 +971,16 @@ impl Session {
             && self.backends[cur].lii != Some(v)
         {
             let sql = format!("DO LAST_INSERT_ID({v})");
-            items.push(Internal {
-                pkt: query_packet(sql.as_bytes()),
-                expect: Expect::Ok,
-                barrier: false,
-            });
+            items.push(query_packet(sql.as_bytes()));
             self.backends[cur].lii = Some(v);
         }
         if let Some(opt) = &self.set_option
             && self.backends[cur].option_synced < self.option_version
         {
-            items.push(Internal {
-                pkt: opt.clone(),
-                expect: Expect::Ok,
-                barrier: false,
-            });
+            items.push(opt.clone());
             self.backends[cur].option_synced = self.option_version;
         }
-        if !items.is_empty() {
-            self.prelude.splice(0..0, items);
-        }
+        items
     }
 
     /// Re-synchronizes the open connection `i`: `COM_RESET_CONNECTION` and
@@ -1126,7 +1110,7 @@ impl Session {
             return self.on_kill(k).await;
         }
         if self.at_boundary() {
-            let (addr, _) = self.route(&c, None);
+            let (addr, _) = self.route(&c, self.db.as_deref(), None);
             if addr.is_some() {
                 self.router
                     .counters
@@ -1135,9 +1119,7 @@ impl Session {
             }
             self.switch_to(addr, c.prev_dependent).await;
         }
-        if !self.send_with_prelude(pkt).await? {
-            return Ok(());
-        }
+        self.send_with_catch_up(pkt).await?;
         let ok = self.relay_statement(false, &c, false).await?;
         if ok && let Some(db) = &c.use_db {
             self.db = Some(db.clone());
@@ -1202,100 +1184,53 @@ impl Session {
         .await
     }
 
-    /// Sends queued catch-up commands and then the client's command. Never
-    /// include the next client command before reading the response to BEGIN.
-    /// Returns false if the client already received an error reply.
-    async fn send_with_prelude(&mut self, pkt: &[u8]) -> io::Result<bool> {
-        self.queue_catch_up();
-        if self.verify_from.is_none() && self.prelude.is_empty() {
-            let b = &mut self.backends[self.cur].conn;
+    /// Send catch-up commands in one write with the client command. For
+    /// verification, compare states after catch-up and before execution.
+    async fn send_with_catch_up(&mut self, pkt: &[u8]) -> io::Result<()> {
+        let items = self.take_catch_up();
+        let cur = self.cur;
+        let b = &mut self.backends[cur].conn;
+        for item in &items {
+            b.reset_seq();
+            b.write(item).await?;
+        }
+        let verify = self.verify_from.take();
+        if verify.is_none() {
             b.reset_seq();
             b.send(pkt).await?;
-            return Ok(true);
+        } else if !items.is_empty() {
+            b.flush().await?;
         }
-        if let Some(from) = self.verify_from.take() {
-            // Compare the states after catch-up, before the client command.
-            if !self.drain_prelude().await? {
-                return Ok(false);
-            }
-            self.verify(from).await?;
-        }
-        let mut unread = Vec::new();
-        for item in std::mem::take(&mut self.prelude) {
-            let b = &mut self.backends[self.cur].conn;
-            b.reset_seq();
-            b.write(&item.pkt).await?;
-            unread.push(item.expect);
-            if item.barrier {
-                b.flush().await?;
-                if !self.read_internal(&mut unread).await? {
-                    return Ok(false);
-                }
-            }
-        }
-        let b = &mut self.backends[self.cur].conn;
-        b.reset_seq();
-        b.write(pkt).await?;
-        b.flush().await?;
-        self.read_internal(&mut unread).await
-    }
-
-    /// Sends the catch-up commands and every queued command, and reads their
-    /// responses.
-    async fn drain_prelude(&mut self) -> io::Result<bool> {
-        self.queue_catch_up();
-        if self.prelude.is_empty() {
-            return Ok(true);
-        }
-        let mut unread = Vec::new();
-        let b = &mut self.backends[self.cur].conn;
-        for item in std::mem::take(&mut self.prelude) {
-            b.reset_seq();
-            b.write(&item.pkt).await?;
-            unread.push(item.expect);
-        }
-        b.flush().await?;
-        self.read_internal(&mut unread).await
-    }
-
-    /// Reads the responses of internal commands.
-    async fn read_internal(&mut self, unread: &mut Vec<Expect>) -> io::Result<bool> {
         let deprecate_eof = self.deprecate_eof();
-        for expect in std::mem::take(unread) {
-            let cur = self.cur;
-            match expect {
-                Expect::Ok => {
-                    let p = self.backends[cur].conn.read().await?;
-                    match wire::kind(&p) {
-                        PacketKind::Ok | PacketKind::Eof => {
-                            let ok_form = wire::kind(&p) == PacketKind::Ok || deprecate_eof;
-                            let s = if ok_form {
-                                wire::ok_status(&p)
-                            } else {
-                                wire::eof_status(&p, false)
-                            };
-                            if let Some(s) = s {
-                                self.backends[cur].status = s & !status::TIDB_ONE_MASK;
-                            }
-                        }
-                        _ => {
-                            eprintln!(
-                                "locality-router: catch-up command failed on {}: {}",
-                                self.backends[cur].addr,
-                                err_text(&p)
-                            );
-                            self.backends[cur].lii = None;
-                        }
+        for _ in items {
+            let p = self.backends[cur].conn.read().await?;
+            match wire::kind(&p) {
+                PacketKind::Ok | PacketKind::Eof => {
+                    let ok_form = wire::kind(&p) == PacketKind::Ok || deprecate_eof;
+                    let s = if ok_form {
+                        wire::ok_status(&p)
+                    } else {
+                        wire::eof_status(&p, false)
+                    };
+                    if let Some(s) = s {
+                        self.backends[cur].status = s & !status::TIDB_ONE_MASK;
                     }
                 }
-                Expect::Prepare(id) => {
-                    if !self.read_prepare_response(id).await? {
-                        return Ok(false);
-                    }
+                _ => {
+                    eprintln!(
+                        "locality-router: catch-up command failed on {}: {}",
+                        self.backends[cur].addr,
+                        err_text(&p)
+                    );
+                    self.backends[cur].lii = None;
                 }
             }
         }
-        Ok(true)
+        if let Some(from) = verify {
+            self.verify(from).await?;
+            self.forward(pkt).await?;
+        }
+        Ok(())
     }
 
     // ---- relaying ------------------------------------------------------
@@ -1391,14 +1326,6 @@ impl Session {
                     self.blocked = false;
                 }
             }
-        }
-    }
-
-    async fn emit(&mut self, p: &[u8], discard: bool) -> io::Result<()> {
-        if discard {
-            Ok(())
-        } else {
-            self.client.write(p).await
         }
     }
 
@@ -1588,7 +1515,7 @@ impl Session {
         self.next_stmt_id = self.next_stmt_id.wrapping_add(1).max(1);
         set_stmt_id(&mut first, client_id);
         self.client.write(&first).await?;
-        self.relay_prepare_defs(nparams, ncols, false).await?;
+        self.relay_prepare_defs(nparams, ncols).await?;
         self.client.flush().await?;
         self.backends[self.cur]
             .stmt_ids
@@ -1596,7 +1523,7 @@ impl Session {
         self.stmts.insert(
             client_id,
             Stmt {
-                sql: pkt[1..].to_vec(),
+                db: self.db.clone(),
                 entry,
                 num_params: nparams,
                 types: None,
@@ -1605,70 +1532,21 @@ impl Session {
         Ok(())
     }
 
-    /// Reads (and relays unless `discard`) the parameter and column
-    /// definitions of a prepare response.
-    async fn relay_prepare_defs(
-        &mut self,
-        nparams: usize,
-        ncols: usize,
-        discard: bool,
-    ) -> io::Result<()> {
+    /// Relays parameter and column definitions of a prepare response.
+    async fn relay_prepare_defs(&mut self, nparams: usize, ncols: usize) -> io::Result<()> {
         let deprecate_eof = self.deprecate_eof();
         for n in [nparams, ncols] {
             for _ in 0..n {
                 let p = self.backends[self.cur].conn.read().await?;
-                self.emit(&p, discard).await?;
+                self.client.write(&p).await?;
             }
             if n > 0 && !deprecate_eof {
                 let mut p = self.backends[self.cur].conn.read().await?;
                 self.take_status(&mut p, false, false);
-                self.emit(&p, discard).await?;
+                self.client.write(&p).await?;
             }
         }
         Ok(())
-    }
-
-    /// Reads the response of an on-demand `COM_STMT_PREPARE` for client
-    /// statement `id`. On error, the error is sent to the client.
-    async fn read_prepare_response(&mut self, id: u32) -> io::Result<bool> {
-        let first = self.backends[self.cur].conn.read().await?;
-        if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
-            self.client.send(&first).await?;
-            return Ok(false);
-        }
-        let backend_id = stmt_id(&first).unwrap_or(0);
-        let ncols = usize::from(u16::from_le_bytes([first[5], first[6]]));
-        let nparams = usize::from(u16::from_le_bytes([first[7], first[8]]));
-        self.relay_prepare_defs(nparams, ncols, true).await?;
-        let b = &mut self.backends[self.cur];
-        b.stmt_ids.insert(id, backend_id);
-        b.typed.remove(&id);
-        self.router
-            .counters
-            .lazy_prepare
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(true)
-    }
-
-    /// Makes sure client statement `id` is prepared on the current backend.
-    /// Returns false if preparing failed and the client got the error.
-    async fn ensure_prepared(&mut self, id: u32) -> io::Result<bool> {
-        let Some(st) = self.stmts.get(&id) else {
-            // Callers answer unknown statements themselves (`reply_unknown_stmt`).
-            return Ok(true);
-        };
-        if self.backends[self.cur].stmt_ids.contains_key(&id) {
-            return Ok(true);
-        }
-        let mut pkt = Vec::with_capacity(st.sql.len() + 1);
-        pkt.push(cmd::STMT_PREPARE);
-        pkt.extend_from_slice(&st.sql);
-        self.prelude.push(Internal {
-            pkt,
-            expect: Expect::Prepare(id),
-            barrier: true,
-        });
-        self.drain_prelude().await
     }
 
     /// Rewrites the client statement ID in `pkt` to the current backend's.
@@ -1708,7 +1586,6 @@ impl Session {
         !cursor
             && !self.is_sticky()
             && self.backends[self.cur].in_trans()
-            && self.prelude.is_empty()
             && !self.catch_up_needed(self.cur)
             && self.verify_from.is_none()
             && matches!(
@@ -1759,12 +1636,17 @@ impl Session {
             && let Some(c) = &entry
         {
             let addr = {
-                let types = self.stmts.get(&id).and_then(|st| st.types.as_deref());
+                let stmt = &self.stmts[&id];
+                let types = stmt.types.as_deref();
                 let utf8_client = is_utf8_collation(self.hs.collation);
                 let values = layout.and_then(|(at, n)| {
                     route_params_fast(pkt, at, n, types, c.max_param, utf8_client)
                 });
-                let (addr, _) = self.route(c, values.as_ref().map(InlineBuf::as_slice));
+                let (addr, _) = self.route(
+                    c,
+                    stmt.db.as_deref(),
+                    values.as_ref().map(InlineBuf::as_slice),
+                );
                 addr
             };
             if addr.is_some() {
@@ -1775,17 +1657,12 @@ impl Session {
             }
             self.switch_to(addr, c.prev_dependent).await;
         }
-        if !self.ensure_prepared(id).await? {
-            return Ok(());
-        }
         self.map_stmt_id(pkt);
         self.ensure_execute_types(id, layout, pkt);
         if self.can_pipeline_execute(cursor, entry.as_deref()) {
             return self.execute_pipelined_batch(pkt, entry).await;
         }
-        if !self.send_with_prelude(pkt).await? {
-            return Ok(());
-        }
+        self.send_with_catch_up(pkt).await?;
         self.long_data.remove(&id);
         let ok = match entry {
             Some(c) => self.relay_statement(cursor, &c, true).await?,
@@ -1997,13 +1874,6 @@ impl Session {
             return self.reply_unknown_stmt(id, "stmt_reset").await;
         }
         let id = stmt_id(pkt).unwrap_or(0);
-        if self.stmts.contains_key(&id) && !self.backends[self.cur].stmt_ids.contains_key(&id) {
-            // Not prepared here yet: nothing to reset.
-            self.long_data.remove(&id);
-            self.open_cursors.remove(&id);
-            let st = self.backends[self.cur].status;
-            return self.client.send(&wire::ok_packet(st)).await;
-        }
         self.map_stmt_id(pkt);
         self.forward(pkt).await?;
         if self.relay_one().await? {
@@ -2027,25 +1897,17 @@ impl Session {
         // Long data lives on one connection until the statement executes,
         // resets, or closes.
         self.long_data.insert(id);
-        if !self.ensure_prepared(id).await? {
-            return Ok(());
-        }
         self.map_stmt_id(pkt);
         self.forward(pkt).await
     }
 
     async fn on_fetch(&mut self, pkt: &mut [u8]) -> io::Result<()> {
-        if let Some(id) = stmt_id(pkt) {
-            if !self.stmts.contains_key(&id) {
-                return self.reply_unknown_stmt(id, "stmt_fetch").await;
-            }
-            // Known in the logical session, but not prepared on `cur`: a cursor
-            // exists only on the connection that executed it.
-            if !self.backends[self.cur].stmt_ids.contains_key(&id) {
-                return self.reply_cursor_not_open().await;
-            }
-        }
         let id = stmt_id(pkt);
+        if let Some(id) = id
+            && !self.stmts.contains_key(&id)
+        {
+            return self.reply_unknown_stmt(id, "stmt_fetch").await;
+        }
         self.map_stmt_id(pkt);
         self.forward(pkt).await?;
         let ok = self.relay_until_eof().await?;
@@ -2065,18 +1927,6 @@ impl Session {
         let msg = format!("Unknown prepared statement handler ({id}) given to {command}");
         self.client
             .send(&wire::err_packet(ER_UNKNOWN_STMT_HANDLER, b"HY000", &msg))
-            .await
-    }
-
-    /// Answers `COM_STMT_FETCH` for a known session statement without an open
-    /// cursor on the current backend (`ER_SP_CURSOR_NOT_OPEN`).
-    async fn reply_cursor_not_open(&mut self) -> io::Result<()> {
-        self.client
-            .send(&wire::err_packet(
-                ER_SP_CURSOR_NOT_OPEN,
-                b"24000",
-                "Cursor is not open",
-            ))
             .await
     }
 
@@ -2136,13 +1986,24 @@ impl Session {
         let a = self.show_session_states(from).await;
         let b = self.show_session_states(self.cur).await;
         let (a, b) = match (a, b) {
-            (Ok((a, _)), Ok((b, _))) => (normalize_states(&a), normalize_states(&b)),
+            (Ok((a, _)), Ok((b, _))) => (a, b),
             (Err(e), _) | (_, Err(e)) => {
                 eprintln!("locality-router: verify: {e}");
                 return Ok(());
             }
         };
         let counters = &self.router.counters;
+        let compare = |states: &str, i: usize| {
+            live_states(states, &self.backends[i].stmt_ids).map(normalize_states)
+        };
+        let (a, b) = match (compare(&a, from), compare(&b, self.cur)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                counters.verify_mismatch.fetch_add(1, Ordering::Relaxed);
+                eprintln!("locality-router: invalid session states: {e}");
+                return Ok(());
+            }
+        };
         if a == b {
             counters.verify_ok.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -2208,38 +2069,42 @@ fn set_states_packet(states: &str) -> Vec<u8> {
     sql
 }
 
-/// Prepares session states from `SHOW SESSION_STATES` for another
-/// connection: binary-protocol prepared statements are dropped (the router
-/// prepares them on demand), text-protocol ones (`PREPARE name FROM ...`)
-/// stay. Returns the states and the `LAST_INSERT_ID()` they carry.
-fn prepare_states(states: &str) -> io::Result<(String, u64)> {
+/// Keep named statements and every live binary statement with its original
+/// ID, database and parameter types. `TiDB` can retain closed statements for
+/// transaction retry. Migrating those would resurrect them on the target.
+/// If a live ID is missing, abort the switch and keep the source connection.
+fn live_states(states: &str, stmt_ids: &HashMap<u32, u32>) -> io::Result<Json> {
     let mut v: Json =
         serde_json::from_str(states).map_err(|e| other(format!("bad session states: {e}")))?;
-    let lii = v.get("last-insert-id").and_then(Json::as_u64).unwrap_or(0);
-    retain_text_prepared(&mut v);
-    Ok((v.to_string(), lii))
-}
-
-fn retain_text_prepared(v: &mut Json) {
-    let Some(obj) = v.as_object_mut() else { return };
-    if let Some(Json::Object(ps)) = obj.get_mut("prepared-stmts") {
-        ps.retain(|_, s| {
-            s.get("name")
-                .and_then(Json::as_str)
-                .is_some_and(|n| !n.is_empty())
+    let mut missing: HashSet<_> = stmt_ids.values().copied().collect();
+    if let Some(ps) = v.get_mut("prepared-stmts").and_then(Json::as_object_mut) {
+        ps.retain(|id, stmt| {
+            stmt["name"].as_str().is_some_and(|n| !n.is_empty())
+                || (stmt["text"].is_string()
+                    && id.parse::<u32>().is_ok_and(|id| missing.remove(&id)))
         });
-        if ps.is_empty() {
+        if ps.is_empty()
+            && let Some(obj) = v.as_object_mut()
+        {
             obj.remove("prepared-stmts");
         }
     }
+    if let Some(id) = missing.iter().next() {
+        return Err(other(format!(
+            "missing binary statement {id} in session states"
+        )));
+    }
+    Ok(v)
 }
 
-/// Session states without what legitimately differs between two connections
-/// of one session: statement-level results, binary prepared statements (they
-/// are router-owned), and the prepared statement ID counter.
-fn normalize_states(states: &str) -> Json {
-    let mut v: Json = serde_json::from_str(states).unwrap_or(Json::Null);
-    retain_text_prepared(&mut v);
+/// Parameter types are cached per connection and refreshed before execution.
+/// Verify the statement IDs, SQL and original database even on warm switches.
+fn normalize_states(mut v: Json) -> Json {
+    if let Some(ps) = v.get_mut("prepared-stmts").and_then(Json::as_object_mut) {
+        for stmt in ps.values_mut().filter_map(Json::as_object_mut) {
+            stmt.remove("types");
+        }
+    }
     if let Some(obj) = v.as_object_mut() {
         for k in [
             "prepared-stmt-id",
@@ -2647,6 +2512,52 @@ mod tests {
 
     type ExecTypeLog = Arc<std::sync::Mutex<Vec<(u8, Vec<u8>)>>>;
 
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct MockStmt {
+        text: String,
+        db: String,
+        #[serde(skip)]
+        types: Option<Vec<u8>>,
+    }
+
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default, rename_all = "kebab-case")]
+    struct MockSessionStates {
+        current_db: String,
+        prepared_stmt_id: u32,
+        prepared_stmts: HashMap<u32, MockStmt>,
+        last_insert_id: u64,
+        track: Option<String>,
+        tx_read_ts: Option<String>,
+    }
+
+    impl MockSessionStates {
+        fn prepare(&mut self, text: String, db: &str) -> u32 {
+            self.prepared_stmt_id += 1;
+            let id = self.prepared_stmt_id;
+            let old = self.prepared_stmts.insert(
+                id,
+                MockStmt {
+                    text,
+                    db: db.to_owned(),
+                    types: None,
+                },
+            );
+            assert!(old.is_none(), "reused live backend statement {id}");
+            id
+        }
+
+        fn restore(sql: &str) -> io::Result<Self> {
+            let states = sql
+                .strip_prefix("SET SESSION_STATES '")
+                .and_then(|s| s.strip_suffix('\''))
+                .ok_or_else(|| other("invalid SET SESSION_STATES"))?
+                .replace("\\'", "'")
+                .replace("\\\\", "\\");
+            serde_json::from_str(&states).map_err(io::Error::other)
+        }
+    }
+
     /// Mock `MySQL` backend for end-to-end pipelined routing and type-rebind tests.
     #[allow(clippy::too_many_lines)]
     async fn spawn_mock_backend(
@@ -2678,8 +2589,7 @@ mod tests {
                         return;
                     }
                     let mut in_trans = false;
-                    let mut next_stmt = 1u32;
-                    let mut stmt_params: HashMap<u32, (usize, Option<Vec<u8>>)> = HashMap::new();
+                    let mut states = MockSessionStates::default();
                     loop {
                         conn.reset_seq();
                         let Ok(pkt) = conn.read().await else {
@@ -2689,43 +2599,30 @@ mod tests {
                         let st = status::AUTOCOMMIT | if in_trans { status::IN_TRANS } else { 0 };
                         match c {
                             cmd::QUIT => break,
+                            cmd::RESET_CONNECTION => {
+                                states = MockSessionStates::default();
+                                in_trans = false;
+                                let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                            }
+                            cmd::STMT_CLOSE => {
+                                states.prepared_stmts.remove(&stmt_id(&pkt).unwrap_or(0));
+                            }
                             cmd::QUERY => {
-                                let sql = String::from_utf8_lossy(&pkt[1..]).to_uppercase();
-                                if sql.starts_with("SET SESSION TIDB_ONE_SESSION_TRACK")
-                                    || sql.starts_with("SET SESSION_STATES")
-                                {
+                                let raw = String::from_utf8_lossy(&pkt[1..]);
+                                let sql = raw.to_uppercase();
+                                if sql.starts_with("SET SESSION TIDB_ONE_SESSION_TRACK") {
+                                    states.track = Some("on".to_owned());
+                                    let _ = conn.send(&wire::ok_packet(st)).await;
+                                } else if sql.starts_with("SET SESSION_STATES") {
+                                    let Ok(restored) = MockSessionStates::restore(&raw) else {
+                                        return;
+                                    };
+                                    states = restored;
                                     let _ = conn.send(&wire::ok_packet(st)).await;
                                 } else if sql == "SHOW SESSION_STATES" {
-                                    // 2-column result set: (states, token).
-                                    let _ = conn.write(&[2]).await;
-                                    let _ = conn
-                                        .write(
-                                            b"\x03def\0\0\0\x01s\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0",
-                                        )
-                                        .await;
-                                    let _ = conn
-                                        .write(
-                                            b"\x03def\0\0\0\x01t\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0",
-                                        )
-                                        .await;
-                                    let mut row = Vec::new();
-                                    row.push(2);
-                                    row.extend_from_slice(b"{}");
-                                    row.push(3);
-                                    row.extend_from_slice(b"tok");
-                                    let _ = conn.write(&row).await;
-                                    let _ = conn
-                                        .write(&[
-                                            0xfe,
-                                            0,
-                                            0,
-                                            (st & 0xff) as u8,
-                                            (st >> 8) as u8,
-                                            0,
-                                            0,
-                                        ])
-                                        .await;
-                                    let _ = conn.flush().await;
+                                    "gasha".clone_into(&mut states.current_db);
+                                    let json = serde_json::json!(states).to_string();
+                                    let _ = send_row(&mut conn, &[&json, "tok"]).await;
                                 } else if sql.starts_with("BEGIN; INSERT INTO USER_GASHA_ENTRY") {
                                     if let Ok(mut guard) = log.lock() {
                                         guard.push(b'M');
@@ -2762,9 +2659,8 @@ mod tests {
                                         nparams = nparams.saturating_add(1);
                                     }
                                 }
-                                let id = next_stmt;
-                                next_stmt += 1;
-                                stmt_params.insert(id, (usize::from(nparams), None));
+                                let id = states
+                                    .prepare(String::from_utf8_lossy(sql).into_owned(), "gasha");
                                 let mut ok = vec![0x00];
                                 ok.extend_from_slice(&id.to_le_bytes());
                                 ok.extend_from_slice(&0u16.to_le_bytes()); // ncols
@@ -2783,16 +2679,24 @@ mod tests {
                             }
                             cmd::STMT_EXECUTE => {
                                 let id = stmt_id(&pkt).unwrap_or(0);
+                                let Some(stmt) = states.prepared_stmts.get_mut(&id) else {
+                                    let _ = conn
+                                        .send(&wire::err_packet(
+                                            ER_UNKNOWN_STMT_HANDLER,
+                                            b"HY000",
+                                            "unknown statement",
+                                        ))
+                                        .await;
+                                    continue;
+                                };
                                 let mut err = false;
-                                if let Some((nparams, stored_types)) = stmt_params.get_mut(&id)
-                                    && *nparams > 0
-                                {
+                                let nparams = stmt.text.matches('?').count();
+                                if nparams > 0 {
                                     let at = 10 + nparams.div_ceil(8);
                                     match pkt.get(at).copied() {
                                         Some(1) => {
-                                            if let Some(t) = pkt.get(at + 1..at + 1 + 2 * *nparams)
-                                            {
-                                                *stored_types = Some(t.to_vec());
+                                            if let Some(t) = pkt.get(at + 1..at + 1 + 2 * nparams) {
+                                                stmt.types = Some(t.to_vec());
                                                 if let Some(tl) = &tlog
                                                     && let Ok(mut g) = tl.lock()
                                                 {
@@ -2803,7 +2707,7 @@ mod tests {
                                             }
                                         }
                                         Some(0) => {
-                                            if let Some(cur_t) = stored_types.clone() {
+                                            if let Some(cur_t) = stmt.types.clone() {
                                                 if let Some(tl) = &tlog
                                                     && let Ok(mut g) = tl.lock()
                                                 {
@@ -3166,29 +3070,41 @@ mod tests {
     }
 
     #[test]
-    fn prepared_states_keep_text_statements() {
-        let states = r#"{"sys-vars":{"autocommit":"ON"},"prepared-stmts":{"1":{"text":"select ?"},"2":{"name":"s","text":"select 1"}},"prepared-stmt-id":2,"last-insert-id":42}"#;
-        let (out, lii) = prepare_states(states).unwrap_or_default();
-        assert_eq!(lii, 42);
-        let v: Json = serde_json::from_str(&out).unwrap_or(Json::Null);
-        assert!(v["prepared-stmts"].get("1").is_none());
-        assert_eq!(v["prepared-stmts"]["2"]["name"], "s");
-        assert_eq!(v["prepared-stmt-id"], 2);
-        let (out, lii) =
-            prepare_states(r#"{"prepared-stmts":{"1":{"text":"select ?"}}}"#).unwrap_or_default();
-        assert_eq!(lii, 0);
-        assert_eq!(out, "{}");
-        assert!(prepare_states("not json").is_err());
+    fn migration_requires_binary_statement_ids_and_preserves_database() -> io::Result<()> {
+        let states = r#"{"current-db":"b","prepared-stmts":{"7":{"text":"select ?","db":"a","types":"CAI="},"8":{"name":"s","text":"select 1"}},"last-insert-id":42}"#;
+        let live = live_states(states, &HashMap::from([(1, 7)]))?;
+        assert_eq!(live["last-insert-id"], 42);
+        assert_eq!(live["prepared-stmts"]["7"]["types"], "CAI=");
+        let closed = live_states(states, &HashMap::new())?;
+        assert!(closed["prepared-stmts"].get("7").is_none());
+        assert_eq!(closed["prepared-stmts"]["8"]["name"], "s");
+        assert_eq!(
+            live_states(
+                r#"{"prepared-stmts":{"1":{"text":"select ?"}}}"#,
+                &HashMap::new()
+            )?,
+            serde_json::json!({})
+        );
+        for id in [1, 8] {
+            assert!(live_states(states, &HashMap::from([(1, id)])).is_err());
+        }
+        assert!(live_states("not json", &HashMap::new()).is_err());
+        let v = normalize_states(live);
+        assert_eq!(v["prepared-stmts"]["7"]["db"], "a");
+        assert_eq!(v["prepared-stmts"]["8"]["name"], "s");
+        assert_eq!(v["current-db"], "b");
+        assert!(v["prepared-stmts"]["7"].get("types").is_none());
+        Ok(())
     }
 
     #[test]
     fn normalized_states_ignore_statement_results() {
-        let a = normalize_states(
-            r#"{"sys-vars":{"x":"1"},"found-rows":3,"query-info":{"a":1},"status":3,"prepared-stmt-id":9}"#,
-        );
-        let b = normalize_states(r#"{"sys-vars":{"x":"1"},"status":16387}"#);
+        let a = normalize_states(serde_json::json!({
+            "sys-vars":{"x":"1"}, "found-rows":3, "query-info":{"a":1}, "status":3, "prepared-stmt-id":9
+        }));
+        let b = normalize_states(serde_json::json!({"sys-vars":{"x":"1"},"status":16387}));
         assert_eq!(a, b);
-        let c = normalize_states(r#"{"sys-vars":{"x":"2"},"last-insert-id":5}"#);
+        let c = normalize_states(serde_json::json!({"sys-vars":{"x":"2"},"last-insert-id":5}));
         assert_ne!(a, c);
         let d = states_diff(&a, &c);
         assert!(d.contains("sys-vars[\"x\"]"), "{d}");
@@ -3409,6 +3325,7 @@ mod tests {
             request
         };
         let mut cur_user = b"root".to_vec();
+        let mut db = String::new();
         if let Some(hs) = parse_mock_handshake(&hs_pkt) {
             if hs.plugin == b"tidb_session_token"
                 && let Some(tok_user) = hs.auth.strip_prefix(b"tok:")
@@ -3432,6 +3349,7 @@ mod tests {
                 return Ok(());
             }
             cur_user = hs.user.to_vec();
+            db = String::from_utf8_lossy(hs.db.unwrap_or_default()).into_owned();
         }
         conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await?;
         let ok = wire::ok_packet(status::AUTOCOMMIT);
@@ -3439,8 +3357,7 @@ mod tests {
         let mut tracking = false;
         let mut in_trans = false;
         let mut one_shot_ts: Option<String> = None;
-        let mut next_stmt = 1u32;
-        let mut stmts: HashMap<u32, String> = HashMap::new();
+        let mut states = MockSessionStates::default();
         let mut cursors: HashSet<u32> = HashSet::new();
         let status_ok = |in_trans: bool, tracking: bool, changed: bool, blocked: bool| {
             let mut st = status::AUTOCOMMIT;
@@ -3483,9 +3400,9 @@ mod tests {
             match command {
                 cmd::QUIT => return Ok(()),
                 cmd::INIT_DB => {
-                    let db = String::from_utf8_lossy(&pkt[1..]).into_owned();
-                    log_push(&log, format!("{id} init_db {db}"));
-                    if db.eq_ignore_ascii_case("bad_db") {
+                    let new_db = String::from_utf8_lossy(&pkt[1..]).into_owned();
+                    log_push(&log, format!("{id} init_db {new_db}"));
+                    if new_db.eq_ignore_ascii_case("bad_db") {
                         conn.send(&wire::err_packet(
                             1049,
                             b"42000",
@@ -3493,6 +3410,7 @@ mod tests {
                         ))
                         .await?;
                     } else {
+                        db = new_db;
                         conn.send(&ok).await?;
                     }
                 }
@@ -3507,34 +3425,19 @@ mod tests {
                         let transport = if conn.is_tls() { "TLS" } else { "plain" };
                         send_row(&mut conn, &[transport]).await?;
                     } else if up == "SHOW SESSION_STATES" {
-                        let states = match (tracking, &one_shot_ts) {
-                            (true, Some(ts)) => format!(
-                                "{{\"last-insert-id\":{lii},\"track\":\"on\",\"tx-read-ts\":\"{ts}\"}}"
-                            ),
-                            (true, None) => {
-                                format!("{{\"last-insert-id\":{lii},\"track\":\"on\"}}")
-                            }
-                            (false, Some(ts)) => {
-                                format!("{{\"last-insert-id\":{lii},\"tx-read-ts\":\"{ts}\"}}")
-                            }
-                            (false, None) => format!("{{\"last-insert-id\":{lii}}}"),
-                        };
+                        states.current_db.clone_from(&db);
+                        states.last_insert_id = lii;
+                        states.track = tracking.then(|| "on".to_owned());
+                        states.tx_read_ts.clone_from(&one_shot_ts);
+                        let json = serde_json::to_string(&states).map_err(io::Error::other)?;
                         let tok = format!("tok:{}", String::from_utf8_lossy(&cur_user));
-                        send_row(&mut conn, &[&states, &tok]).await?;
+                        send_row(&mut conn, &[&json, &tok]).await?;
                     } else if up.starts_with("SET SESSION_STATES") {
-                        lii = sql
-                            .split("\"last-insert-id\":")
-                            .nth(1)
-                            .and_then(|s| {
-                                s.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
-                            })
-                            .unwrap_or(0);
-                        tracking = sql.contains("\"track\":\"on\"");
-                        one_shot_ts = sql
-                            .split("\"tx-read-ts\":\"")
-                            .nth(1)
-                            .and_then(|s| s.split('"').next())
-                            .map(str::to_owned);
+                        states = MockSessionStates::restore(&sql)?;
+                        db.clone_from(&states.current_db);
+                        lii = states.last_insert_id;
+                        tracking = states.track.as_deref() == Some("on");
+                        one_shot_ts = states.tx_read_ts.take();
                         conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
                             .await?;
                     } else if up == "USE BAD_DB" {
@@ -3544,6 +3447,9 @@ mod tests {
                             "Unknown database 'bad_db'",
                         ))
                         .await?;
+                    } else if up.starts_with("USE ") {
+                        sql[4..].trim().clone_into(&mut db);
+                        conn.send(&ok).await?;
                     } else if up.starts_with("SET TRANSACTION READ ONLY AS OF")
                         || up.starts_with("SET @@TX_READ_TS")
                     {
@@ -3630,7 +3536,7 @@ mod tests {
                     tracking = false;
                     in_trans = false;
                     one_shot_ts = None;
-                    stmts.clear();
+                    states = MockSessionStates::default();
                     cursors.clear();
                     conn.send(&ok).await?;
                 }
@@ -3650,10 +3556,11 @@ mod tests {
                         conn.send(&wire::err_packet(1045, b"28000", "access denied"))
                             .await?;
                     } else {
-                        if let Some((u, _)) = parse_change_user(&pkt, true) {
+                        if let Some((u, new_db)) = parse_change_user(&pkt, true) {
                             cur_user = u;
+                            db = new_db.unwrap_or_default();
                         }
-                        stmts.clear();
+                        states = MockSessionStates::default();
                         cursors.clear();
                         lii = 0;
                         tracking = false;
@@ -3664,10 +3571,9 @@ mod tests {
                 }
                 cmd::STMT_PREPARE => {
                     let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
-                    let sid = next_stmt;
-                    next_stmt += 1;
-                    log_push(&log, format!("{id} prepare #{sid} {sql}"));
-                    stmts.insert(sid, sql);
+                    let sid = states.prepare(sql, &db);
+                    let text = &states.prepared_stmts[&sid].text;
+                    log_push(&log, format!("{id} prepare #{sid} {text}"));
                     let mut p = vec![0x00];
                     p.extend_from_slice(&sid.to_le_bytes());
                     p.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
@@ -3676,7 +3582,8 @@ mod tests {
                 cmd::STMT_EXECUTE => {
                     let sid = stmt_id(&pkt).unwrap_or(0);
                     let use_cursor = pkt.get(5).copied().unwrap_or(0) != 0;
-                    if let Some(sql) = stmts.get(&sid) {
+                    if let Some(stmt) = states.prepared_stmts.get(&sid) {
+                        let sql = &stmt.text;
                         log_push(&log, format!("{id} execute #{sid} {sql}"));
                         if use_cursor {
                             cursors.insert(sid);
@@ -3738,13 +3645,13 @@ mod tests {
                 cmd::STMT_CLOSE => {
                     let sid = stmt_id(&pkt).unwrap_or(0);
                     log_push(&log, format!("{id} close #{sid}"));
-                    stmts.remove(&sid);
+                    states.prepared_stmts.remove(&sid);
                     cursors.remove(&sid);
                 }
                 cmd::STMT_SEND_LONG_DATA => {
                     let sid = stmt_id(&pkt).unwrap_or(0);
                     log_push(&log, format!("{id} long_data #{sid}"));
-                    if !stmts.contains_key(&sid) {
+                    if !states.prepared_stmts.contains_key(&sid) {
                         // Like TiDB: an error packet nobody asked for.
                         conn.send(&unknown(sid, "stmt_send_longdata")).await?;
                     }
@@ -3752,7 +3659,7 @@ mod tests {
                 cmd::STMT_RESET => {
                     let sid = stmt_id(&pkt).unwrap_or(0);
                     log_push(&log, format!("{id} reset #{sid}"));
-                    if stmts.contains_key(&sid) {
+                    if states.prepared_stmts.contains_key(&sid) {
                         cursors.remove(&sid);
                         conn.send(&ok).await?;
                     } else {
@@ -3773,7 +3680,7 @@ mod tests {
                         eof.extend_from_slice(&[0, 0]);
                         conn.write(&eof).await?;
                         conn.flush().await?;
-                    } else if stmts.contains_key(&sid) {
+                    } else if states.prepared_stmts.contains_key(&sid) {
                         conn.send(&wire::err_packet(
                             ER_SP_CURSOR_NOT_OPEN,
                             b"24000",
@@ -4230,6 +4137,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warm_backend_missing_a_statement_restores_original_ids() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let a = spawn_state_backend(2300, Arc::clone(&log_a), None).await?;
+        let b = spawn_state_backend(2400, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&a, 1), (&b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // Both connections are warm before either PREPARE.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        for (sql, id) in [
+            (b"\x16SELECT 'first' FROM t2".as_slice(), 1),
+            (b"\x16SELECT 'second' FROM t1", 2),
+        ] {
+            let prep = command(&mut cli, sql).await?;
+            assert_eq!(stmt_id(&prep), Some(id));
+            let reply = command(&mut cli, &execute_packet(id)).await?;
+            assert_eq!(wire::kind(&reply), PacketKind::Ok);
+        }
+        quit(cli, task).await;
+
+        // Each backend prepared one statement and executed the one restored
+        // from the other backend. The second PREPARE must use a fresh ID.
+        let log_a = logged(&log_a);
+        let log_b = logged(&log_b);
+        assert!(
+            log_a
+                .iter()
+                .any(|s| s == "2300 execute #2 SELECT 'second' FROM t1"),
+            "{log_a:?}"
+        );
+        assert!(
+            log_b
+                .iter()
+                .any(|s| s == "2400 execute #1 SELECT 'first' FROM t2"),
+            "{log_b:?}"
+        );
+        for log in [&log_a, &log_b] {
+            assert_eq!(log.iter().filter(|s| s.contains(" prepare #")).count(), 1);
+        }
+        assert_eq!(r.counters.switch_migrate.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unknown_statement_ids_are_not_forwarded() -> io::Result<()> {
         let (log_a, log_b) = (new_log(), new_log());
         let addr_a = spawn_state_backend(2100, Arc::clone(&log_a), None).await?;
@@ -4239,19 +4193,25 @@ mod tests {
         let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a.clone()).await?;
         let mut cli = connect_client(proxy).await?;
 
-        // S1 and S2 are client statements 1 and 2, prepared on a.
+        // Reserve backend ID 1, as a previous text PREPARE could have done.
+        // Client IDs 1 and 2 then map to backend IDs 2 and 3 on both servers.
+        expect_ok(
+            &mut cli,
+            r#"SET SESSION_STATES '{"current-db":"d","prepared-stmt-id":1,"track":"on"}'"#,
+        )
+        .await?;
         for sql in ["SELECT * FROM t1", "SELECT * FROM t2"] {
             let mut p = vec![cmd::STMT_PREPARE];
             p.extend_from_slice(sql.as_bytes());
             assert_eq!(wire::kind(&command(&mut cli, &p).await?), PacketKind::Ok);
         }
-        // S2 runs on b, where it is prepared as b's statement 1.
+        // S2 runs on b under its original backend ID, without a new PREPARE.
         assert_eq!(
             wire::kind(&command(&mut cli, &execute_packet(2)).await?),
             PacketKind::Ok
         );
-        // Close S1. Its ID, and IDs never handed out, name nothing; on b
-        // statement 1 is S2, which used to run in their place.
+        // Close S1. Client ID 3 must also be rejected even though it names
+        // a live statement on b.
         cli.reset_seq();
         cli.send(&stmt_packet(cmd::STMT_CLOSE, 1)).await?;
         for (pkt, what) in [
@@ -4283,7 +4243,8 @@ mod tests {
 
         let lb = logged(&log_b);
         let executed: Vec<_> = lb.iter().filter(|l| l.contains("execute")).collect();
-        assert_eq!(executed, ["2200 execute #1 SELECT * FROM t2"], "{lb:?}");
+        assert_eq!(executed, ["2200 execute #3 SELECT * FROM t2"], "{lb:?}");
+        assert!(!lb.iter().any(|s| s.contains(" prepare #")), "{lb:?}");
         assert!(
             !lb.iter().any(|l| l.contains("long_data")
                 || l.contains(" reset #")

@@ -34,7 +34,21 @@ and a single multi-statement `COM_QUERY` such as
 table's routing key to choose a backend before execution.
 
 The legacy `--no-pipeline-begin` flag is accepted and has no effect.
-The router no longer emits the `begin_total` series for deferred starts.
+The router no longer emits the `tiproxy_locality_begin_total` series for deferred starts.
+
+## Prepared statements
+
+TiDB restores binary and named statements through `SHOW SESSION_STATES` and
+`SET SESSION_STATES`. An unqualified reference to `t` prepared in database
+`a` still targets `a.t` after `USE b` and a backend switch. The router keeps
+the client's statement IDs and uses the database at prepare time as a
+routing hint. TiDB supplies the binding for execution.
+
+A warm connection can be reused if it has every live statement and the
+current session state. A full migration transfers all prepared statements,
+so it can cost more for sessions with many statements. If the source omits
+a live statement or the target rejects the state, the session stays on
+the source. The `tiproxy_locality_lazy_prepare_total` series is retired.
 
 ## Backend transport
 

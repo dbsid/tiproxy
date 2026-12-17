@@ -605,8 +605,6 @@ pub struct Counters {
     pub switch_seconds: [Histogram; 4],
     /// Round trips added on the critical path by switches.
     pub switch_round_trips: AtomicU64,
-    /// Prepared statements prepared on demand on a backend.
-    pub lazy_prepare: AtomicU64,
     /// Session-state changes reported by tidb-one session tracking.
     pub state_changed: AtomicU64,
     /// `KILL` statements rewritten to the connection that runs the session.
@@ -1779,7 +1777,6 @@ impl Router {
             &c.switch_prev_dependent,
         );
         put("switch_round_trips_total", "", &c.switch_round_trips);
-        put("lazy_prepare_total", "", &c.lazy_prepare);
         put("state_changed_total", "", &c.state_changed);
         put("kill_rewritten_total", "", &c.kill_rewritten);
         put("verify_total", "{result=\"ok\"}", &c.verify_ok);
