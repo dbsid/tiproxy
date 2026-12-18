@@ -109,42 +109,17 @@ impl Session {
     /// unconditionally. Reapplying variables, bindings or live statements
     /// would change the very session we are trying to inspect.
     async fn restore_probe_results(&mut self, states: &mut Json) -> io::Result<()> {
-        let Some(obj) = states.as_object_mut() else {
+        let Some(obj) = states.as_object() else {
             return Ok(());
         };
         // Status zero (e.g. AUTOCOMMIT=0) is omitted from the JSON.
-        if obj.get("found-rows").and_then(Json::as_u64) == Some(1) {
+        if obj.get("found-rows").and_then(Json::as_u64) == Some(1)
+            && obj.get("affected-rows").and_then(Json::as_i64).unwrap_or(0) == 0
+        {
             return Ok(());
         }
-        let no_escapes = obj.get("status").and_then(Json::as_u64).unwrap_or_default()
-            & u64::from(status::NO_BACKSLASH_ESCAPES)
-            != 0;
-        obj.retain(|key, _| {
-            matches!(
-                key.as_str(),
-                "prepared-stmt-id"
-                    | "status"
-                    | "current-db"
-                    | "txn-info"
-                    | "query-info"
-                    | "ddl-info"
-                    | "found-rows"
-                    | "in-plan-cache"
-                    | "in-binding"
-                    | "seq-values"
-                    | "affected-rows"
-                    | "last-insert-id"
-                    | "warnings"
-                    | "rs-group"
-                    | "hypo-indexes"
-                    | "hypo-tiflash-replicas"
-            )
-        });
-        let packet = if no_escapes {
-            let text = states.to_string().replace('\'', "''");
-            query_packet(format!("SET SESSION_STATES '{text}'").as_bytes())
-        } else {
-            super::set_states_packet(&states.to_string())
+        let Some(packet) = metadata_only_states_packet(states, false) else {
+            return Ok(());
         };
         let b = &mut self.backends[self.cur].conn;
         b.reset_seq();
@@ -156,6 +131,18 @@ impl Session {
             ));
         }
         Ok(())
+    }
+
+    async fn deselect_db_packet(&mut self, i: usize) -> io::Result<Vec<u8>> {
+        let (raw, _) = self.show_session_states(i).await?;
+        self.router
+            .counters
+            .switch_round_trips
+            .fetch_add(1, Ordering::Relaxed);
+        let mut states: Json = serde_json::from_str(&raw)
+            .map_err(|e| other(format!("bad target session states: {e}")))?;
+        metadata_only_states_packet(&mut states, true)
+            .ok_or_else(|| other("bad target session state object"))
     }
 
     /// A cold handoff would have to end the transaction to see the snapshot.
@@ -179,19 +166,20 @@ impl Session {
         if *actual == *want {
             return Ok(());
         }
-        let b = &mut self.backends[i];
         let mut changes = Vec::new();
         if actual.db != want.db {
             if want.db.is_empty() {
-                return Err(other("cannot deselect a database on the target"));
+                changes.push(self.deselect_db_packet(i).await?);
+            } else {
+                let mut packet = vec![cmd::INIT_DB];
+                packet.extend_from_slice(want.db.as_bytes());
+                changes.push(packet);
             }
-            let mut packet = vec![cmd::INIT_DB];
-            packet.extend_from_slice(want.db.as_bytes());
-            changes.push(packet);
         }
         if actual.vars != want.vars || actual.db != want.db {
             changes.push(want.assignments());
         }
+        let b = &mut self.backends[i];
         b.parse_context = None;
         for packet in changes {
             b.conn.reset_seq();
@@ -229,9 +217,12 @@ impl Session {
                 .ok_or_else(|| other("missing PREPARE context"))?;
             groups.entry(Arc::clone(ctx)).or_default().push(id);
         }
-        // Finish in the current environment when possible.
+        // Finish in the current environment when possible. Order empty-db
+        // groups first so a reset/no-db target avoids an extra deselect step.
         let last = groups.remove(current);
-        for (ctx, ids) in groups {
+        let mut ordered: Vec<_> = groups.into_iter().collect();
+        ordered.sort_by_key(|(ctx, _)| !ctx.db.is_empty());
+        for (ctx, ids) in ordered {
             self.set_parse_context(i, &ctx).await?;
             self.reprepare_group(i, ids).await?;
         }
@@ -244,13 +235,51 @@ impl Session {
 
     async fn reprepare_group(&mut self, i: usize, mut ids: Vec<u32>) -> io::Result<()> {
         ids.sort_unstable();
+        let trips = ids.len().div_ceil(super::PREPARE_BATCH_LIMIT) as u64;
         self.router
             .counters
             .switch_round_trips
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(trips, Ordering::Relaxed);
         if !self.prepare_on(i, &ids).await? {
             return Err(other("failed to restore binary prepared statements"));
         }
         Ok(())
     }
+}
+
+fn metadata_only_states_packet(states: &mut Json, clear_db: bool) -> Option<Vec<u8>> {
+    let obj = states.as_object_mut()?;
+    let no_escapes = obj.get("status").and_then(Json::as_u64).unwrap_or_default()
+        & u64::from(status::NO_BACKSLASH_ESCAPES)
+        != 0;
+    obj.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "prepared-stmt-id"
+                | "status"
+                | "current-db"
+                | "txn-info"
+                | "query-info"
+                | "ddl-info"
+                | "found-rows"
+                | "in-plan-cache"
+                | "in-binding"
+                | "seq-values"
+                | "affected-rows"
+                | "last-insert-id"
+                | "warnings"
+                | "rs-group"
+                | "hypo-indexes"
+                | "hypo-tiflash-replicas"
+        )
+    });
+    if clear_db {
+        obj.insert("current-db".to_owned(), Json::String(String::new()));
+    }
+    Some(if no_escapes {
+        let text = states.to_string().replace('\'', "''");
+        query_packet(format!("SET SESSION_STATES '{text}'").as_bytes())
+    } else {
+        super::set_states_packet(&states.to_string())
+    })
 }

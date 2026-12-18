@@ -97,6 +97,10 @@ const SWITCH_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// Most missing prepared statements a switch prepares on a warm target
 /// instead of migrating the session.
 const MAX_LAZY_PREPARE: usize = 16;
+/// Maximum `COM_STMT_PREPARE` packets pipelined per flush during full statement
+/// restoration so sessions with hundreds of open statements never risk filling
+/// both directions of TCP socket buffers before reading prepare responses.
+const PREPARE_BATCH_LIMIT: usize = 64;
 /// `BackendConn::synced` of a connection that holds none of the session
 /// state (`durable_version` starts at 0 and only grows).
 const NEVER_SYNCED: u64 = u64::MAX;
@@ -736,6 +740,7 @@ impl Session {
         self.stmts.clear();
         self.maybe_named = false;
         for b in &mut self.backends {
+            b.parse_context = None;
             b.stmt_ids.clear();
             b.typed.clear();
         }
@@ -1073,54 +1078,57 @@ impl Session {
         self.retire_backend(i, false).await;
     }
 
-    /// Prepares the client statements `ids` on connection `i` in one write
-    /// and adds them to its statement map. Returns false if one failed or got
-    /// a different parameter or result count; successful ones stay mapped.
+    /// Prepares the client statements `ids` on connection `i` in bounded
+    /// pipelined batches and adds them to its statement map. Returns false if
+    /// one failed or got a different parameter or result count; successful
+    /// ones stay mapped.
     async fn prepare_on(&mut self, i: usize, ids: &[u32]) -> io::Result<bool> {
         let deprecate_eof = self.deprecate_eof();
         let stmts = &self.stmts;
         let b = &mut self.backends[i];
-        for id in ids {
-            let mut pkt = Vec::with_capacity(1 + stmts[id].sql.len());
-            pkt.push(cmd::STMT_PREPARE);
-            pkt.extend_from_slice(&stmts[id].sql);
-            b.conn.reset_seq();
-            b.conn.write(&pkt).await?;
-        }
-        b.conn.flush().await?;
         let mut all = true;
-        for id in ids {
-            let first = b.conn.read().await?;
-            if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
-                eprintln!(
-                    "locality-router: prepare on {} failed: {}",
-                    b.addr,
-                    err_text(&first)
-                );
-                all = false;
-                continue;
-            }
-            let backend_id = stmt_id(&first).unwrap_or(0);
-            let ncols = usize::from(u16::from_le_bytes([first[5], first[6]]));
-            let nparams = usize::from(u16::from_le_bytes([first[7], first[8]]));
-            for n in [nparams, ncols] {
-                for _ in 0..n {
-                    b.conn.read().await?;
-                }
-                if n > 0 && !deprecate_eof {
-                    b.conn.read().await?;
-                }
-            }
-            if nparams != stmts[id].num_params || ncols != stmts[id].num_columns {
+        for chunk in ids.chunks(PREPARE_BATCH_LIMIT) {
+            for id in chunk {
+                let mut pkt = Vec::with_capacity(1 + stmts[id].sql.len());
+                pkt.push(cmd::STMT_PREPARE);
+                pkt.extend_from_slice(&stmts[id].sql);
                 b.conn.reset_seq();
-                b.conn
-                    .send(&stmt_packet_for(cmd::STMT_CLOSE, backend_id))
-                    .await?;
-                all = false;
-                continue;
+                b.conn.write(&pkt).await?;
             }
-            b.stmt_ids.insert(*id, backend_id);
-            b.typed.remove(id);
+            b.conn.flush().await?;
+            for id in chunk {
+                let first = b.conn.read().await?;
+                if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
+                    eprintln!(
+                        "locality-router: prepare on {} failed: {}",
+                        b.addr,
+                        err_text(&first)
+                    );
+                    all = false;
+                    continue;
+                }
+                let backend_id = stmt_id(&first).unwrap_or(0);
+                let ncols = usize::from(u16::from_le_bytes([first[5], first[6]]));
+                let nparams = usize::from(u16::from_le_bytes([first[7], first[8]]));
+                for n in [nparams, ncols] {
+                    for _ in 0..n {
+                        b.conn.read().await?;
+                    }
+                    if n > 0 && !deprecate_eof {
+                        b.conn.read().await?;
+                    }
+                }
+                if nparams != stmts[id].num_params || ncols != stmts[id].num_columns {
+                    b.conn.reset_seq();
+                    b.conn
+                        .send(&stmt_packet_for(cmd::STMT_CLOSE, backend_id))
+                        .await?;
+                    all = false;
+                    continue;
+                }
+                b.stmt_ids.insert(*id, backend_id);
+                b.typed.remove(id);
+            }
         }
         Ok(all)
     }
@@ -3450,6 +3458,30 @@ mod tests {
                 .replace("\\\\", "\\");
             serde_json::from_str(&states).map_err(io::Error::other)
         }
+
+        fn apply(&mut self, sql: &str) -> io::Result<()> {
+            let raw = sql
+                .strip_prefix("SET SESSION_STATES '")
+                .and_then(|s| s.strip_suffix('\''))
+                .ok_or_else(|| other("invalid SET SESSION_STATES"))?
+                .replace("\\'", "'")
+                .replace("\\\\", "\\");
+            let json: Json = serde_json::from_str(&raw).map_err(io::Error::other)?;
+            let parsed: Self = serde_json::from_value(json.clone()).map_err(io::Error::other)?;
+            let metadata_only = json.get("prepared-stmt-id").is_some()
+                && json.get("sys-vars").is_none()
+                && json.get("track").is_none()
+                && json.get("handoff").is_none()
+                && json.get("prepared-stmts").is_none();
+            if metadata_only {
+                self.current_db = parsed.current_db;
+                self.prepared_stmt_id = parsed.prepared_stmt_id;
+                self.last_insert_id = parsed.last_insert_id;
+            } else {
+                *self = parsed;
+            }
+            Ok(())
+        }
     }
 
     /// Mock `MySQL` backend for end-to-end pipelined routing and type-rebind tests.
@@ -4423,13 +4455,13 @@ mod tests {
                         ))
                         .await?;
                     } else if up.starts_with("SET SESSION_STATES") {
-                        states = MockSessionStates::restore(&sql)?;
+                        states.apply(&sql)?;
                         handoff = !mock_knob(&MOCK_NO_TXN_HANDOFF, id)
                             && states.handoff.as_deref() == Some("on");
                         db.clone_from(&states.current_db);
                         lii = states.last_insert_id;
                         tracking = states.track.as_deref() == Some("on");
-                        one_shot_ts = states.tx_read_ts.take();
+                        one_shot_ts = states.tx_read_ts.clone();
                         conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
                             .await?;
                     } else if let Some(rest) = up
@@ -7015,5 +7047,66 @@ mod tests {
         assert_eq!(next_client_stmt_id(&mut next, &live), u32::MAX);
         assert_eq!(next_client_stmt_id(&mut next, &live), 2);
         assert_eq!(next_client_stmt_id(&mut next, &live), 4);
+    }
+
+    #[tokio::test]
+    async fn full_restore_handles_empty_database_and_many_statements() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(14100, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(14200, Arc::clone(&log_b), None).await?;
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                verify_session_states: true,
+                ..SessionOptions::default()
+            },
+        );
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // 1. Drop active database `d` so current-db becomes "", prepare 70
+        // qualified statements (> PREPARE_BATCH_LIMIT = 64), then USE d and
+        // prepare 5 more statements, and migrate to B.
+        expect_ok(&mut cli, "DROP DATABASE d").await?;
+        let mut empty_db_ids = Vec::with_capacity(70);
+        for n in 0..70 {
+            let mut p = vec![cmd::STMT_PREPARE];
+            p.extend_from_slice(format!("SELECT {n} FROM d.t2").as_bytes());
+            let reply = command(&mut cli, &p).await?;
+            empty_db_ids.push(stmt_id(&reply).ok_or_else(|| other("prepare failed"))?);
+        }
+        expect_ok(&mut cli, "USE d").await?;
+        let mut d_ids = Vec::with_capacity(5);
+        for n in 0..5 {
+            let mut p = vec![cmd::STMT_PREPARE];
+            p.extend_from_slice(format!("SELECT {n} FROM t2").as_bytes());
+            let reply = command(&mut cli, &p).await?;
+            d_ids.push(stmt_id(&reply).ok_or_else(|| other("prepare failed"))?);
+        }
+        // Switch to B and execute both an empty-db statement and a `d`-db statement.
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(empty_db_ids[69])).await?),
+            PacketKind::Ok
+        );
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(d_ids[4])).await?),
+            PacketKind::Ok
+        );
+
+        // 2. Now drop `d` on B (current-db becomes "") while keeping `d_ids`
+        // (prepared in `d`) and `empty_db_ids` (prepared in "") alive, then
+        // switch back to A and verify session states match with 0 mismatches.
+        expect_ok(&mut cli, "DROP DATABASE d").await?;
+        expect_ok(&mut cli, "SELECT * FROM d.t1").await?;
+        expect_ok(&mut cli, "SELECT 1").await?;
+        quit(cli, task).await;
+
+        assert_eq!(r.counters.prepare_restore_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(r.counters.prepare_restore_ok.load(Ordering::Relaxed), 2);
+        assert_eq!(r.counters.verify_mismatch.load(Ordering::Relaxed), 0);
+        assert!(r.counters.verify_ok.load(Ordering::Relaxed) >= 2);
+        Ok(())
     }
 }
