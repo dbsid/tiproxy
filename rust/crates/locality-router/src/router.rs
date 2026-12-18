@@ -598,6 +598,12 @@ pub struct Counters {
     pub switch_failed: AtomicU64,
     /// Switches skipped because the session holds unmigratable state.
     pub switch_pinned: AtomicU64,
+    /// Switches skipped for unverified prepared statement state.
+    pub switch_prepare_unknown: AtomicU64,
+    /// Successful full restores of binary statements.
+    pub prepare_restore_ok: AtomicU64,
+    /// Failed restores for which the partial target was retired.
+    pub prepare_restore_failed: AtomicU64,
     /// Switches skipped because a switch to the same backend failed recently.
     pub switch_backoff: AtomicU64,
     /// Prepared statements a switch prepared on a warm connection instead of
@@ -625,6 +631,8 @@ pub struct Counters {
     /// Explicit transactions moved with their start TS to the backend of
     /// their first statement.
     pub txn_handoff: AtomicU64,
+    /// A BEGIN timestamp was part of a larger command response.
+    pub handoff_multi_result: AtomicU64,
     /// Transaction handoffs that failed; the transaction stayed where it began.
     pub txn_handoff_failed: AtomicU64,
     /// Client connections accepted.
@@ -1796,6 +1804,21 @@ impl Router {
             &c.switch_backoff,
         );
         put("lazy_prepare_total", "", &c.lazy_prepare);
+        put(
+            "switch_skipped_total",
+            "{reason=\"prepare_context_unknown\"}",
+            &c.switch_prepare_unknown,
+        );
+        put(
+            "prepare_restore_total",
+            "{result=\"ok\"}",
+            &c.prepare_restore_ok,
+        );
+        put(
+            "prepare_restore_total",
+            "{result=\"failed\"}",
+            &c.prepare_restore_failed,
+        );
         put("switch_round_trips_total", "", &c.switch_round_trips);
         put("state_changed_total", "", &c.state_changed);
         put("kill_rewritten_total", "", &c.kill_rewritten);
@@ -1803,6 +1826,11 @@ impl Router {
         put("verify_total", "{result=\"mismatch\"}", &c.verify_mismatch);
         put("txn_routed_total", "", &c.txn_routed);
         put("txn_handoff_total", "{result=\"ok\"}", &c.txn_handoff);
+        put(
+            "txn_handoff_skipped_total",
+            "{reason=\"multiple_results\"}",
+            &c.handoff_multi_result,
+        );
         put(
             "txn_handoff_total",
             "{result=\"failed\"}",

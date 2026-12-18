@@ -80,11 +80,13 @@ pub struct Classified {
     /// Whether executing the statement may change session state that a
     /// session migration must carry (variables, prepared statements, ...).
     pub dirty: bool,
-    /// For `USE db`: the database.
+    /// May create or change named prepared statements on this connection.
+    pub may_prepare: bool,
+    /// The last unambiguous `USE db`, applied only if the entire command succeeds.
     pub use_db: Option<String>,
     /// For `DROP {DATABASE | SCHEMA} [IF EXISTS] db`: the dropped database.
     pub drop_db: Option<String>,
-    /// The statement reads values that describe the previous statement
+    /// The statement may read values that describe the previous statement
     /// (`ROW_COUNT()`, `FOUND_ROWS()`, warnings), so it must run on the
     /// connection that ran the previous statement.
     pub prev_dependent: bool,
@@ -141,19 +143,38 @@ enum Tok {
     Var(String), // @name or @@name, lower-cased
 }
 
+#[derive(Default)]
+struct Scan {
+    /// Token offset of the first `MySQL` or `TiDB` executable comment, if any.
+    first_exec: Option<usize>,
+    /// We cannot prove statement boundaries or previous-result dependencies.
+    uncertain: bool,
+}
+
 #[allow(clippy::too_many_lines)]
-fn tokenize(sql: &[u8], limit: usize) -> Vec<Tok> {
+fn tokenize(sql: &[u8], limit: usize) -> (Vec<Tok>, Scan) {
     let mut out = Vec::new();
+    let mut scan = Scan::default();
     let mut i = 0;
     while i < sql.len() && out.len() < limit {
         let c = sql[i];
         if c.is_ascii_whitespace() {
             i += 1;
-        } else if c == b'#' || (c == b'-' && sql.get(i + 1) == Some(&b'-')) {
+        } else if c == b'#'
+            || (c == b'-'
+                && sql.get(i + 1) == Some(&b'-')
+                && sql.get(i + 2).is_none_or(u8::is_ascii_whitespace))
+        {
             while i < sql.len() && sql[i] != b'\n' {
                 i += 1;
             }
         } else if c == b'/' && sql.get(i + 1) == Some(&b'*') {
+            if sql.get(i + 2) == Some(&b'!')
+                || (matches!(sql.get(i + 2), Some(b'T' | b't')) && sql.get(i + 3) == Some(&b'!'))
+            {
+                scan.first_exec.get_or_insert(out.len());
+                scan.uncertain = true;
+            }
             i += 2;
             while i + 1 < sql.len() && !(sql[i] == b'*' && sql[i + 1] == b'/') {
                 i += 1;
@@ -175,6 +196,9 @@ fn tokenize(sql: &[u8], limit: usize) -> Vec<Tok> {
             let mut simple = c == b'\'';
             while i < sql.len() {
                 if sql[i] == b'\\' {
+                    // In NO_BACKSLASH_ESCAPES the quote ends the literal and
+                    // the apparent remainder may actually be another statement.
+                    scan.uncertain |= sql.get(i + 1) == Some(&c);
                     simple = false;
                     i += 2;
                     continue;
@@ -243,7 +267,8 @@ fn tokenize(sql: &[u8], limit: usize) -> Vec<Tok> {
             i += 1;
         }
     }
-    out
+    scan.uncertain |= i < sql.len();
+    (out, scan)
 }
 
 fn word(t: Option<&Tok>) -> Option<&str> {
@@ -662,64 +687,6 @@ fn max_param_index(c: &Classified) -> Option<usize> {
     max
 }
 
-/// Whether the first statement of `sql` carries an executable comment
-/// (`/*! ... */` or `/*T! ... */`), which the tokenizer skips but `TiDB` runs.
-/// Scanning stops at the first `;` outside quotes and comments so an
-/// executable comment in a later statement of a batch does not change how the
-/// leading `BEGIN` is treated.
-fn first_stmt_has_executable_comment(sql: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 2 < sql.len() {
-        match sql[i] {
-            b'\'' | b'"' | b'`' => {
-                let q = sql[i];
-                i += 1;
-                while i < sql.len() {
-                    if q != b'`' && sql[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if sql[i] == q {
-                        if sql.get(i + 1) == Some(&q) {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'#' => {
-                while i < sql.len() && sql[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'-' if sql.get(i + 1) == Some(&b'-') => {
-                while i < sql.len() && sql[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if sql.get(i + 1) == Some(&b'*') => {
-                if sql.get(i + 2) == Some(&b'!')
-                    || (matches!(sql.get(i + 2), Some(b'T' | b't'))
-                        && sql.get(i + 3) == Some(&b'!'))
-                {
-                    return true;
-                }
-                i += 2;
-                while i + 1 < sql.len() && !(sql[i] == b'*' && sql[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-            }
-            b';' => return false,
-            _ => i += 1,
-        }
-    }
-    false
-}
-
 fn is_one_shot_sysvar(name: &str) -> bool {
     matches!(name, "tx_read_ts" | "tx_isolation_one_shot")
 }
@@ -1106,8 +1073,8 @@ fn batch_one_shot_flags(toks: &[Tok]) -> (bool, bool) {
 /// The statement that starts the same transaction as `BEGIN` statement
 /// `stmt` on another server (see `Classified::handoff_begin`), for the forms
 /// whose meaning a transaction handoff preserves.
-fn handoff_begin(stmt: &[Tok], exec_comment: bool) -> Option<&'static str> {
-    if exec_comment {
+fn handoff_begin(stmt: &[Tok], uncertain: bool) -> Option<&'static str> {
+    if uncertain {
         return None;
     }
     let mut words = Vec::with_capacity(stmt.len());
@@ -1125,10 +1092,26 @@ fn handoff_begin(stmt: &[Tok], exec_comment: bool) -> Option<&'static str> {
     }
 }
 
-/// Classifies one SQL statement.
+/// A batch is routed as a unit using the original database. For subsequent
+/// commands look back from the end, stopping at anything that could have
+/// cleared or replaced the database selected by an earlier USE.
+fn batch_use_db(toks: &[Tok]) -> Option<String> {
+    for stmt in toks.rsplit(|t| *t == Tok::Punct(b';')) {
+        match (word(stmt.first()), word(stmt.get(1))) {
+            (Some("use"), _) if stmt.len() == 2 => return ident(stmt.get(1)).map(str::to_owned),
+            (Some("use"), _)
+            | (Some("drop"), Some("database" | "schema"))
+            | (Some("set"), Some("session_states")) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Classifies one SQL command.
 #[allow(clippy::too_many_lines)] // One arm per statement kind.
 pub fn classify(sql: &[u8]) -> Classified {
-    let toks = tokenize(sql, 4096);
+    let (toks, scan) = tokenize(sql, 4096);
     let has_var = toks.iter().any(|t| matches!(t, Tok::Var(_)));
     let mentions = |names: &[&str]| {
         toks.iter()
@@ -1146,13 +1129,13 @@ pub fn classify(sql: &[u8]) -> Classified {
     ]);
     // A multi-statement query: only the first statement is classified, so
     // assume the others change session state.
-    let multi = toks
-        .iter()
-        .position(|t| *t == Tok::Punct(b';'))
-        .is_some_and(|i| i + 1 < toks.len());
-    let exec_comment = matches!(word(toks.first()), Some("begin" | "start"))
-        && first_stmt_has_executable_comment(sql);
-    let stmt_toks = if multi && !exec_comment {
+    let separator = toks.iter().position(|t| *t == Tok::Punct(b';'));
+    let multi = separator
+        .is_some_and(|i| i + 1 < toks.len() || scan.first_exec.is_some_and(|offset| offset > i));
+    let leading_exec = scan
+        .first_exec
+        .is_some_and(|offset| offset <= separator.unwrap_or(toks.len()));
+    let stmt_toks = if multi && !leading_exec {
         skip_leading_begin(&toks)
     } else {
         toks.as_slice()
@@ -1167,7 +1150,9 @@ pub fn classify(sql: &[u8]) -> Classified {
     // in TiDB, so check it across the entire multi-statement batch; `ROW_COUNT()`
     // and warnings/errors are reset on every statement so only `first_stmt`
     // depends on the prior command.
-    let prev_dependent = mentions(&["found_rows"])
+    // Unparsed SQL may hide a previous-result reader or a second statement.
+    // Keep the whole command on this connection in either case.
+    let prev_dependent = scan.uncertain || mentions(&["found_rows"])
         || first_stmt
             .iter()
             .any(|t| matches!(t, Tok::Word(w) if w == "row_count"))
@@ -1186,7 +1171,12 @@ pub fn classify(sql: &[u8]) -> Classified {
         join_tables: Vec::new(),
         multi,
         dirty: true,
-        use_db: None,
+        may_prepare: scan.uncertain || mentions(&["prepare", "session_states"]),
+        use_db: if multi && !scan.uncertain {
+            batch_use_db(&toks)
+        } else {
+            None
+        },
         drop_db: None,
         prev_dependent,
         one_shot_txn: false,
@@ -1232,13 +1222,13 @@ pub fn classify(sql: &[u8]) -> Classified {
                     )) =>
         {
             c.kind = Kind::Begin;
-            c.handoff_begin = handoff_begin(first_stmt, exec_comment);
+            c.handoff_begin = handoff_begin(first_stmt, scan.uncertain);
         }
         "start" if !skipped_begin && !multi && word(first_stmt.get(1)) == Some("transaction") => {
             c.kind = Kind::Begin;
-            c.handoff_begin = handoff_begin(first_stmt, exec_comment);
+            c.handoff_begin = handoff_begin(first_stmt, scan.uncertain);
         }
-        "kill" if !multi => {
+        "kill" if !multi && !scan.uncertain => {
             let mut i = 1;
             let tidb = word(stmt_toks.get(i)) == Some("tidb");
             if tidb {
@@ -1264,7 +1254,9 @@ pub fn classify(sql: &[u8]) -> Classified {
         }
         "use" if !multi => {
             c.kind = Kind::Use;
-            c.use_db = ident(first_stmt.get(1)).map(str::to_owned);
+            if !scan.uncertain && first_stmt.len() == 2 {
+                c.use_db = ident(first_stmt.get(1)).map(str::to_owned);
+            }
             return c;
         }
         "drop" if !multi && matches!(word(first_stmt.get(1)), Some("database" | "schema")) => {
@@ -1313,26 +1305,25 @@ pub fn classify(sql: &[u8]) -> Classified {
         "update" => {
             c.kind = Kind::Update;
             let mut i = 1;
-            while matches!(word(stmt_toks.get(i)), Some("low_priority" | "ignore")) {
+            while matches!(word(first_stmt.get(i)), Some("low_priority" | "ignore")) {
                 i += 1;
             }
-            c.table = table_ref(stmt_toks, &mut i);
+            c.table = table_ref(first_stmt, &mut i);
             if c.table.is_some() {
-                c.points = where_points(stmt_toks, i);
+                c.points = where_points(first_stmt, i);
                 c.point = c.points.first().cloned();
             }
         }
         "delete" => {
             c.kind = Kind::Delete;
-            if let Some(pos) = stmt_toks
+            if let Some(pos) = first_stmt
                 .iter()
-                .take_while(|t| **t != Tok::Punct(b';'))
                 .position(|t| word(Some(t)) == Some("from"))
             {
                 let mut i = pos + 1;
-                c.table = table_ref(stmt_toks, &mut i);
+                c.table = table_ref(first_stmt, &mut i);
                 if c.table.is_some() {
-                    c.points = where_points(stmt_toks, i);
+                    c.points = where_points(first_stmt, i);
                     c.point = c.points.first().cloned();
                 }
             }
@@ -1341,14 +1332,14 @@ pub fn classify(sql: &[u8]) -> Classified {
             c.kind = Kind::Insert;
             let mut i = 1;
             while matches!(
-                word(stmt_toks.get(i)),
+                word(first_stmt.get(i)),
                 Some("low_priority" | "delayed" | "high_priority" | "ignore" | "into")
             ) {
                 i += 1;
             }
-            c.table = table_ref(stmt_toks, &mut i);
+            c.table = table_ref(first_stmt, &mut i);
             if c.table.is_some() {
-                let (named, positional) = insert_points(stmt_toks, i);
+                let (named, positional) = insert_points(first_stmt, i);
                 c.point = named
                     .iter()
                     .find(|p| p.column == "id")
@@ -1364,7 +1355,7 @@ pub fn classify(sql: &[u8]) -> Classified {
         }
     }
     c.max_param = max_param_index(&c);
-    c.dirty = has_var || session_fn || multi;
+    c.dirty = has_var || session_fn || multi || scan.uncertain;
     finalize_one_shot(&mut c);
     c
 }
@@ -1578,6 +1569,34 @@ mod tests {
         }
         assert_eq!(classify(b"BEGIN; SELECT 1").handoff_begin, None);
         assert_eq!(classify(b"SELECT 1").handoff_begin, None);
+    }
+
+    #[test]
+    fn opaque_batches_do_not_move_after_begin() {
+        for sql in [
+            "BEGIN; /*!40101 UPDATE t SET v=1 */",
+            "BEGIN; /*T! UPDATE t SET v=1 */",
+            "BEGIN; /*!40101 UPDATE t SET v=1 */;",
+        ] {
+            let c = classify(sql.as_bytes());
+            assert!(c.multi && c.dirty, "{sql}");
+            assert_eq!(c.handoff_begin, None, "{sql}");
+        }
+        assert_eq!(
+            classify(b"BEGIN; /* comment */").handoff_begin,
+            Some("BEGIN")
+        );
+        assert!(!classify(b"SELECT '; /*! */' FROM t; -- comment").prev_dependent);
+        // In TiDB two minus signs begin a comment only before whitespace or EOF.
+        assert!(classify(b"UPDATE t SET v=v--1; COMMIT").multi);
+        assert!(!classify(b"UPDATE t SET v=v -- 1; COMMIT").multi);
+        assert!(classify(b"SELECT * FROM t /*! WHERE FOUND_ROWS() > 0 */").prev_dependent);
+        assert!(classify(br"SELECT * FROM t WHERE a='\'; COMMIT; -- '").prev_dependent);
+        let long = format!(
+            "SELECT * FROM t WHERE id IN ({}1); COMMIT",
+            "1,".repeat(2100)
+        );
+        assert!(classify(long.as_bytes()).prev_dependent);
     }
 
     #[test]
@@ -1916,6 +1935,38 @@ mod tests {
             }]
         );
         assert_eq!(classify(b"ROLLBACK WORK TO sp").kind, Kind::Other);
+    }
+
+    #[test]
+    fn batch_routes_by_first_dml_but_tracks_later_session_changes() {
+        for first in [
+            "INSERT INTO t1 SET v=3",
+            "UPDATE t1 SET v=3",
+            "DELETE FROM t1",
+        ] {
+            let sql = format!("BEGIN; {first}; UPDATE t2 SET v=5 WHERE id=?; COMMIT; USE d2");
+            let c = classify(sql.as_bytes());
+            let single = classify(first.as_bytes());
+            assert_eq!(c.table, t(None, "t1"), "{sql}");
+            assert_eq!(c.points, single.points, "{sql}");
+            assert_eq!(c.max_param, None, "{sql}");
+            assert_eq!(c.use_db.as_deref(), Some("d2"), "{sql}");
+        }
+        for (sql, db) in [
+            ("SET @x = 1; USE d1", Some("d1")),
+            ("USE d1; SELECT 1; USE `D2`; SELECT 2;", Some("d2")),
+            ("DROP DATABASE d1; USE d2", Some("d2")),
+            ("USE d1; DROP SCHEMA IF EXISTS d1", None),
+            ("USE d1; SET SESSION_STATES '{}'", None),
+            ("USE d1; /*!40101 USE d2 */", None),
+            ("SELECT '; USE d2'; SELECT 1", None),
+        ] {
+            assert_eq!(classify(sql.as_bytes()).use_db.as_deref(), db, "{sql}");
+        }
+        assert!(classify(b"SET @x = 1; PREPARE s FROM 'SELECT 1'").may_prepare);
+        assert!(classify(b"SET SESSION_STATES '{}'").may_prepare);
+        assert!(classify(b"/*!40101 PREPARE s FROM 'SELECT 1' */").may_prepare);
+        assert!(!classify(b"SELECT 'prepare'; SELECT 1").may_prepare);
     }
 
     #[test]

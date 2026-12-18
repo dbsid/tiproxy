@@ -45,8 +45,9 @@
 //!   connection that is behind gets `DO LAST_INSERT_ID(n)` in the same write
 //!   as the next statement (no extra round trip).
 //! * **Binary-protocol prepared statements** have router-assigned client IDs.
-//!   The server migrates each backend ID, original database and parameter
-//!   types together. A warm target must already have every live statement.
+//!   The router installs the session without handles, then prepares original
+//!   SQL bytes in their saved parser contexts and maps the new backend IDs.
+//!   The next execute supplies parameter types if needed.
 //! * **Unmigratable state** (temporary tables, advisory locks, `LOCK TABLES`,
 //!   a pending `SET TRANSACTION`, which any catch-up statement would consume)
 //!   is reported by tracking and pins the session to its connection.
@@ -62,6 +63,9 @@
 //! while the client is idle. A session that cannot move (open transaction,
 //! unmigratable state) stays until it can, or until the backend goes away.
 
+mod prepare;
+
+use prepare::PrepareContext;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
@@ -136,6 +140,8 @@ struct BackendConn {
     handoff: bool,
     /// `Session::durable_version` this connection is in sync with.
     synced: u64,
+    /// Effective parser inputs read on this connection at `synced`.
+    parse_context: Option<Arc<PrepareContext>>,
     /// `LAST_INSERT_ID()` of this connection, if known.
     lii: Option<u64>,
     /// `Session::option_version` this connection has applied.
@@ -185,6 +191,7 @@ impl BackendConn {
             tracking: false,
             handoff: false,
             synced: 0,
+            parse_context: None,
             lii: Some(0),
             option_synced: 0,
             stmt_ids: HashMap::new(),
@@ -202,18 +209,20 @@ impl BackendConn {
 
 /// A binary-protocol prepared statement, owned by the router.
 struct Stmt {
-    /// Routing hint only. `TiDB` restores the actual prepare context from
-    /// session states even for database changes the classifier missed.
+    /// The server's effective parser inputs at PREPARE. A missing snapshot
+    /// pins this handle to its existing connection.
+    context: Option<Arc<PrepareContext>>,
+    /// Routing hint only. Never use this in place of the actual database.
     db: Option<String>,
     /// The prepared SQL.
     sql: Vec<u8>,
-    /// `Session::durable_version` when it was prepared. A connection in sync
-    /// with that same version has the same current database and can prepare
-    /// it again by its SQL (see `Session::warm_target`).
+    /// Only statements of this version can take the lazy path, after
+    /// comparing the target parser context (see `Session::warm_target`).
     version: u64,
     /// Classification of the prepared SQL.
     entry: Arc<Classified>,
     num_params: usize,
+    num_columns: usize,
     /// Parameter types from the last `COM_STMT_EXECUTE` that sent them.
     types: Option<Vec<u8>>,
 }
@@ -234,6 +243,9 @@ struct Observed {
     header_lii: u64,
     /// Start TS of the transaction a `BEGIN` started (transaction handoff).
     start_ts: Option<u64>,
+    /// Sticky across every result of one command, even if its last packet
+    /// is an OK advertising another start TS.
+    multiple_or_non_ok: bool,
     err: bool,
 }
 
@@ -275,6 +287,9 @@ pub struct Session {
     /// locally for one-shot transaction settings when tracking is disabled).
     blocked: bool,
     stmts: HashMap<u32, Stmt>,
+    /// SQL PREPARE handles do not appear in `stmts`. Clear only from an
+    /// authoritative snapshot or after a successful reset.
+    maybe_named: bool,
     next_stmt_id: u32,
     /// Compare session states with this connection before the next statement.
     verify_from: Option<usize>,
@@ -519,6 +534,7 @@ impl Session {
             lii: Some(0),
             blocked: false,
             stmts: HashMap::new(),
+            maybe_named: false,
             next_stmt_id: 1,
             verify_from: None,
             long_data: HashSet::new(),
@@ -593,6 +609,7 @@ impl Session {
 
     /// The durable session state changed on `cur`.
     fn bump_durable(&mut self) {
+        self.backends[self.cur].parse_context = None;
         self.durable_version += 1;
         self.backends[self.cur].synced = self.durable_version;
     }
@@ -717,6 +734,7 @@ impl Session {
     /// connection in `TiDB` and are preserved.
     fn reset_router_state(&mut self) {
         self.stmts.clear();
+        self.maybe_named = false;
         for b in &mut self.backends {
             b.stmt_ids.clear();
             b.typed.clear();
@@ -878,7 +896,8 @@ impl Session {
         }
         let start = Instant::now();
         match self.sync_to(&addr, refresh_warm).await {
-            Ok((i, kind)) => {
+            Ok(None) => self.skip_prepare_move(),
+            Ok(Some((i, kind))) => {
                 self.backoff.remove(&addr);
                 // Read `self.cur` after `sync_to` in case retiring a dead slot
                 // before `self.cur` shifted its index.
@@ -951,15 +970,22 @@ impl Session {
     /// than queued here so it stays bound to the connection that actually runs
     /// the next command. With `refresh_warm`, an already-synced idle target is
     /// pinged first to confirm liveness and reset its server-side idle timeout.
-    async fn sync_to(&mut self, addr: &str, refresh_warm: bool) -> io::Result<(usize, SwitchKind)> {
+    async fn sync_to(
+        &mut self,
+        addr: &str,
+        refresh_warm: bool,
+    ) -> io::Result<Option<(usize, SwitchKind)>> {
+        if self.stmts.values().any(|st| st.context.is_none()) {
+            return Ok(None);
+        }
         if let Some(r) = self.warm_target(addr, refresh_warm).await {
-            return Ok(r);
+            return Ok(Some(r));
         }
         self.migrate_to(addr).await
     }
 
     /// The connection to `addr`, if it can take the session without
-    /// `SHOW SESSION_STATES`: it is in sync with the durable state and has
+    /// resetting: it is in sync with the durable state and has
     /// every live prepared statement, or misses only statements prepared at
     /// the current durable version, which it prepares by their SQL (it then
     /// has the current database they were prepared in). A connection the
@@ -1003,6 +1029,20 @@ impl Session {
                 return None;
             }
         } else {
+            let ctx = match self.prepare_context(i).await {
+                Ok(Some(ctx)) => ctx,
+                Ok(None) => return None,
+                Err(_) => {
+                    self.retire_stale(i).await;
+                    return None;
+                }
+            };
+            if missing
+                .iter()
+                .any(|id| self.stmts[id].context.as_ref() != Some(&ctx))
+            {
+                return None;
+            }
             match self.prepare_on(i, &missing).await {
                 Ok(true) => {
                     self.router
@@ -1035,7 +1075,7 @@ impl Session {
 
     /// Prepares the client statements `ids` on connection `i` in one write
     /// and adds them to its statement map. Returns false if one failed or got
-    /// a different parameter count; the ones that succeeded stay mapped.
+    /// a different parameter or result count; successful ones stay mapped.
     async fn prepare_on(&mut self, i: usize, ids: &[u32]) -> io::Result<bool> {
         let deprecate_eof = self.deprecate_eof();
         let stmts = &self.stmts;
@@ -1071,7 +1111,7 @@ impl Session {
                     b.conn.read().await?;
                 }
             }
-            if nparams != stmts[id].num_params {
+            if nparams != stmts[id].num_params || ncols != stmts[id].num_columns {
                 b.conn.reset_seq();
                 b.conn
                     .send(&stmt_packet_for(cmd::STMT_CLOSE, backend_id))
@@ -1088,13 +1128,27 @@ impl Session {
     /// Copies the session to `addr` with `SHOW SESSION_STATES` on `cur`, then
     /// `COM_RESET_CONNECTION` + `SET SESSION_STATES` on an open connection or
     /// a new authenticated one.
-    async fn migrate_to(&mut self, addr: &str) -> io::Result<(usize, SwitchKind)> {
+    async fn migrate_to(&mut self, addr: &str) -> io::Result<Option<(usize, SwitchKind)>> {
         let existing = self.backends.iter().position(|b| b.addr == addr);
         let tracking = self.backends[self.cur].tracking;
         let handoff = self.backends[self.cur].handoff;
         let (states, token) = self.show_session_states(self.cur).await?;
-        let stmt_ids = self.backends[self.cur].stmt_ids.clone();
-        let states = live_states(&states, &stmt_ids)?;
+        let mut states = live_states(&states, &self.backends[self.cur].stmt_ids)?;
+        self.maybe_named = prepare::has_named(&states);
+        self.db = states
+            .get("current-db")
+            .and_then(Json::as_str)
+            .map(str::to_lowercase);
+        let current = PrepareContext::read(&states).map(Arc::new);
+        self.backends[self.cur].parse_context.clone_from(&current);
+        if !self.can_restore_prepared() || (!self.stmts.is_empty() && current.is_none()) {
+            return Ok(None);
+        }
+        // TiDB decodes prepared statements *before* its session variables.
+        // Never send it live handles to parse in the reset session.
+        if let Some(obj) = states.as_object_mut() {
+            obj.remove("prepared-stmts");
+        }
         let states_lii = states
             .get("last-insert-id")
             .and_then(Json::as_u64)
@@ -1134,14 +1188,14 @@ impl Session {
                     // leaves a known-dead connection in `self.backends`.
                     self.retire_backend(i, false).await;
                     let (idx, h_ok) = self
-                        .dial_and_apply(addr, &token, &states, want_handoff)
+                        .dial_and_apply(addr, token.as_deref(), &states, want_handoff)
                         .await?;
                     (idx, SwitchKind::Dial, h_ok)
                 }
             }
         } else {
             let (idx, h_ok) = self
-                .dial_and_apply(addr, &token, &states, want_handoff)
+                .dial_and_apply(addr, token.as_deref(), &states, want_handoff)
                 .await?;
             (idx, SwitchKind::Dial, h_ok)
         };
@@ -1150,12 +1204,26 @@ impl Session {
         b.lii = Some(states_lii);
         b.tracking = tracking;
         b.handoff = target_handoff;
-        // SET SESSION_STATES restores the exact server IDs. Install the
-        // client map only after SET succeeds. Reinject any newer types on
-        // first use, just as on a warm connection with stale types.
-        b.stmt_ids = stmt_ids;
+        b.parse_context = None;
+        b.stmt_ids.clear();
         b.typed.clear();
-        Ok((i, kind))
+        if !self.stmts.is_empty()
+            && let Some(ctx) = current
+        {
+            if let Err(e) = self.restore_prepared(i, &ctx).await {
+                self.router
+                    .counters
+                    .prepare_restore_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                self.retire_backend(i, false).await;
+                return Err(e);
+            }
+            self.router
+                .counters
+                .prepare_restore_ok
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some((i, kind)))
     }
 
     /// Sends `COM_PING` to idle connection `i` and checks for an `OK` reply,
@@ -1259,10 +1327,11 @@ impl Session {
     async fn dial_and_apply(
         &mut self,
         addr: &str,
-        token: &[u8],
+        token: Option<&[u8]>,
         states: &str,
         want_handoff: bool,
     ) -> io::Result<(usize, bool)> {
+        let token = token.ok_or_else(|| other("no session token for a new connection"))?;
         let mut conn = dial(addr).await?;
         let greeting = conn.read().await?;
         let g = wire::Greeting::parse(&greeting).ok_or_else(|| other("bad greeting"))?;
@@ -1322,15 +1391,18 @@ impl Session {
         Ok((self.backends.len() - 1, handoff_ok))
     }
 
-    /// Runs `SHOW SESSION_STATES` on backend `i`: the states JSON and a token.
-    async fn show_session_states(&mut self, i: usize) -> io::Result<(String, Vec<u8>)> {
+    /// The second column is NULL on servers without session signing certificates.
+    async fn show_session_states(&mut self, i: usize) -> io::Result<(String, Option<Vec<u8>>)> {
         let deprecate_eof = self.deprecate_eof();
         let b = &mut self.backends[i].conn;
         b.reset_seq();
         b.send(b"\x03SHOW SESSION_STATES").await?;
         let first = b.read().await?;
         if wire::kind(&first) == PacketKind::Err {
-            return Err(other(format!("SHOW SESSION_STATES: {}", err_text(&first))));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("SHOW SESSION_STATES: {}", err_text(&first)),
+            ));
         }
         let mut pos = 0;
         let ncols = wire::lenenc_int(&first, &mut pos).unwrap_or(0);
@@ -1346,27 +1418,28 @@ impl Session {
             match wire::kind(&p) {
                 PacketKind::Eof => break,
                 PacketKind::Err => {
-                    return Err(other(format!("SHOW SESSION_STATES: {}", err_text(&p))));
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("SHOW SESSION_STATES: {}", err_text(&p)),
+                    ));
                 }
                 _ => row = Some(p),
             }
         }
-        let row = row.ok_or_else(|| other("SHOW SESSION_STATES returned no row"))?;
-        let mut pos = 0;
-        let states =
-            wire::lenenc_bytes(&row, &mut pos).ok_or_else(|| other("bad session states"))?;
-        let token = wire::lenenc_bytes(&row, &mut pos).ok_or_else(|| other("bad session token"))?;
-        Ok((String::from_utf8_lossy(states).into_owned(), token.to_vec()))
+        let row =
+            row.ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no session state row"))?;
+        decode_session_row(&row)
     }
 
     // ---- statements -----------------------------------------------------
 
     async fn on_query(&mut self, pkt: &[u8]) -> io::Result<()> {
+        let pending = self.pending_handoff.take();
         let c = self.classify_cached(&pkt[1..]);
         if let Some(k) = c.kill {
             return self.on_kill(k).await;
         }
-        if let Some(h) = self.pending_handoff.take()
+        if let Some(h) = pending
             && self.may_hand_off(&c)
             && let (Some(addr), _) = self.route(&c, self.db.as_deref(), None)
             && self.may_hand_off_to(&addr)
@@ -1554,10 +1627,14 @@ impl Session {
         let mut ended = false;
         let mut ready = self.warm_target(&addr, false).await;
         if ready.is_none() {
+            if !self.can_restore_prepared() {
+                self.skip_prepare_move();
+                return self.run_in_place(h, pkt, c, exec, false).await;
+            }
             self.end_txn(self.cur).await?;
             ended = true;
             ready = match self.migrate_to(&addr).await {
-                Ok(r) => Some(r),
+                Ok(r) => r,
                 Err(e) => {
                     eprintln!(
                         "locality-router: transaction handoff to {addr} failed, staying on {}: {e}",
@@ -1865,13 +1942,16 @@ impl Session {
         if record {
             let o = &mut self.observed;
             o.status_seen = true;
+            o.multiple_or_non_ok |= s & status::MORE_RESULTS != 0;
             o.changed |= s & status::SESSION_STATE_CHANGED != 0;
             o.blocked = s & status::TIDB_ONE_UNMIGRATABLE != 0;
             if s & status::TIDB_ONE_LAST_INSERT_ID != 0 {
-                match wire::ok_last_insert_id(p).filter(|_| ok_form) {
-                    Some(v) => o.lii = Some(v),
-                    None => o.lii_unknown = true,
-                }
+                o.lii = wire::ok_last_insert_id(p).filter(|_| ok_form);
+                o.lii_unknown = o.lii.is_none();
+            } else if s & status::SESSION_STATE_CHANGED != 0 {
+                // A later LAST_INSERT_ID(0) only advertises a state change.
+                // Let the session snapshot win over any earlier nonzero ID.
+                o.lii = None;
             }
             if s & status::TIDB_ONE_TXN_START_TS != 0 && ok_form {
                 o.start_ts = wire::ok_last_insert_id(p);
@@ -1892,9 +1972,24 @@ impl Session {
     fn after_statement(&mut self, c: &Classified, was_in_trans: bool, is_stmt_execute: bool) {
         let o = std::mem::take(&mut self.observed);
         let cur = self.cur;
+        // Conservative hint only. The session snapshot decides whether
+        // there are live named statements before a full restore.
+        self.maybe_named |= c.may_prepare;
+        if o.multiple_or_non_ok && o.start_ts.is_some() {
+            self.router
+                .counters
+                .handoff_multi_result
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        // A start TS only describes the BEGIN that emitted it. A later
+        // result in the same COM_QUERY may already have written data, even
+        // when the classifier saw only BEGIN. Never roll back that source.
         self.pending_handoff = match (c.handoff_begin, o.start_ts) {
             (Some(begin), Some(start_ts))
-                if !o.err
+                if !c.multi
+                    && !o.multiple_or_non_ok
+                    && !o.err
+                    && !o.blocked
                     && start_ts != 0
                     && self.backends[cur].handoff
                     && self.backends[cur].in_trans() =>
@@ -1910,8 +2005,11 @@ impl Session {
                     .state_changed
                     .fetch_add(1, Ordering::Relaxed);
             }
-            // An error packet has no status; trust the classifier then.
-            if o.changed || (o.err && c.dirty) {
+            // ERR has no status. A SET can also disable tracking, in which
+            // case the old parser context must not survive a missing flag.
+            if o.changed
+                || (c.dirty && (o.err || c.multi || matches!(c.kind, Kind::Use | Kind::Other)))
+            {
                 self.bump_durable();
             }
             if let Some(v) = o.lii {
@@ -2041,9 +2139,12 @@ impl Session {
         let mut ok = true;
         'results: loop {
             self.backends[self.cur].conn.read_into(p).await?;
-            match wire::kind(p) {
+            let kind = wire::kind(p);
+            // A result set terminator may itself have OK format.
+            self.observed.multiple_or_non_ok |= kind != PacketKind::Ok;
+            match kind {
                 PacketKind::Ok | PacketKind::Eof => {
-                    let ok_form = wire::kind(p) == PacketKind::Ok || deprecate_eof;
+                    let ok_form = kind == PacketKind::Ok || deprecate_eof;
                     let s = self
                         .take_status(p, ok_form, true)
                         .unwrap_or(status::AUTOCOMMIT);
@@ -2139,6 +2240,11 @@ impl Session {
 
     async fn on_prepare(&mut self, pkt: &[u8]) -> io::Result<()> {
         let entry = self.classify_cached(&pkt[1..]);
+        let context = match self.prepare_context(self.cur).await {
+            Ok(ctx) => ctx,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
+            Err(e) => return Err(e),
+        };
         self.forward(pkt).await?;
         let mut first = self.backends[self.cur].conn.read().await?;
         if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
@@ -2158,11 +2264,16 @@ impl Session {
         self.stmts.insert(
             client_id,
             Stmt {
-                db: self.db.clone(),
+                db: context
+                    .as_ref()
+                    .map(|ctx| ctx.db.to_lowercase())
+                    .or_else(|| self.db.clone()),
+                context,
                 sql: pkt[1..].to_vec(),
                 version: self.durable_version,
                 entry,
                 num_params: nparams,
+                num_columns: ncols,
                 types: None,
             },
         );
@@ -2262,6 +2373,7 @@ impl Session {
     }
 
     async fn on_execute(&mut self, pkt: &mut Vec<u8>) -> io::Result<()> {
+        let pending = self.pending_handoff.take();
         if pkt.len() < 10 {
             self.forward(pkt).await?;
             self.relay_result(false, true).await?;
@@ -2295,7 +2407,6 @@ impl Session {
             }
         }
         let entry = self.stmts.get(&id).map(|st| Arc::clone(&st.entry));
-        let pending = self.pending_handoff.take();
         if let (Some(h), Some(c)) = (pending, &entry)
             && !cursor
             && self.may_hand_off(c)
@@ -2727,6 +2838,17 @@ fn parse_change_user(pkt: &[u8], secure_conn: bool) -> Option<(Vec<u8>, Option<S
         }
     })?;
     Some((user, db))
+}
+
+fn decode_session_row(row: &[u8]) -> io::Result<(String, Option<Vec<u8>>)> {
+    let mut pos = 0;
+    let states = wire::lenenc_bytes(row, &mut pos)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "bad session state row"))?;
+    let token = wire::lenenc_bytes(row, &mut pos)
+        .filter(|t| !t.is_empty())
+        .map(<[u8]>::to_vec);
+    Ok((states.to_owned(), token))
 }
 
 /// `SET SESSION_STATES '<states>'` as a `COM_QUERY` packet.
@@ -3292,6 +3414,18 @@ mod tests {
     }
 
     impl MockSessionStates {
+        fn snapshot(&self) -> String {
+            let mut states = serde_json::json!(self);
+            states["found-rows"] = Json::from(1);
+            states["sys-vars"] = serde_json::json!({
+                "sql_mode": "", "character_set_client": "utf8mb4",
+                "character_set_connection": "utf8mb4", "collation_connection": "utf8mb4_bin",
+                "tidb_enable_window_function":"ON", "tidb_enable_strict_double_type_check":"OFF",
+                "character_set_database":"utf8mb4", "collation_database":"utf8mb4_bin"
+            });
+            states.to_string()
+        }
+
         fn prepare(&mut self, text: String, db: &str) -> u32 {
             self.prepared_stmt_id += 1;
             let id = self.prepared_stmt_id;
@@ -3381,7 +3515,7 @@ mod tests {
                                     let _ = conn.send(&wire::ok_packet(st)).await;
                                 } else if sql == "SHOW SESSION_STATES" {
                                     "gasha".clone_into(&mut states.current_db);
-                                    let json = serde_json::json!(states).to_string();
+                                    let json = states.snapshot();
                                     let _ = send_row(&mut conn, &[&json, "tok"]).await;
                                 } else if sql.starts_with("BEGIN; INSERT INTO USER_GASHA_ENTRY") {
                                     if let Ok(mut guard) = log.lock() {
@@ -3830,6 +3964,16 @@ mod tests {
     }
 
     #[test]
+    fn nullable_session_token_allows_context_capture() -> io::Result<()> {
+        assert_eq!(decode_session_row(b"\x02{}\xfb")?, ("{}".into(), None));
+        assert_eq!(
+            decode_session_row(b"\x02{}\x01x")?,
+            ("{}".into(), Some(vec![b'x']))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn migration_requires_binary_statement_ids_and_preserves_database() -> io::Result<()> {
         let states = r#"{"current-db":"b","prepared-stmts":{"7":{"text":"select ?","db":"a","types":"CAI="},"8":{"name":"s","text":"select 1"}},"last-insert-id":42}"#;
         let live = live_states(states, &HashMap::from([(1, 7)]))?;
@@ -4266,7 +4410,7 @@ mod tests {
                         states.last_insert_id = lii;
                         states.track = tracking.then(|| "on".to_owned());
                         states.tx_read_ts.clone_from(&one_shot_ts);
-                        let json = serde_json::to_string(&states).map_err(io::Error::other)?;
+                        let json = states.snapshot();
                         let tok = format!("tok:{}", String::from_utf8_lossy(&cur_user));
                         send_row(&mut conn, &[&json, &tok]).await?;
                     } else if up.starts_with("SET SESSION_STATES")
@@ -4346,6 +4490,36 @@ mod tests {
                     } else if up == "BEGIN; COMMIT;" {
                         one_shot_ts = None;
                         conn.send(&status_ok(false, tracking, false, false)).await?;
+                    } else if up.starts_with("BEGIN; /*!") || up.starts_with("BEGIN /* MOCK ") {
+                        // Include responses to an apparently standalone BEGIN to
+                        // test the wire guard independently of the tokenizer.
+                        in_trans = true;
+                        let st = status::AUTOCOMMIT | status::IN_TRANS;
+                        let ts = status::TIDB_ONE_TXN_START_TS;
+                        if up == "BEGIN /* MOCK ROWS */" {
+                            conn.write(&[1]).await?;
+                            conn.write(b"column").await?;
+                            conn.write(b"\x011").await?;
+                            let mut end = ok_with(999_999, st | ts);
+                            end[0] = 0xfe;
+                            conn.send(&end).await?;
+                        } else {
+                            let more = st | status::MORE_RESULTS;
+                            if up == "BEGIN /* MOCK LAST TS */" {
+                                conn.write(&ok_with(0, more)).await?;
+                                conn.send(&ok_with(999_999, st | ts)).await?;
+                            } else {
+                                conn.write(&ok_with(999_999, more | ts)).await?;
+                                if up == "BEGIN /* MOCK ERR */" {
+                                    conn.send(&wire::err_packet(1062, b"23000", "duplicate"))
+                                        .await?;
+                                } else {
+                                    let mut update = ok_with(0, st);
+                                    update[1] = 1; // affected rows
+                                    conn.send(&update).await?;
+                                }
+                            }
+                        }
                     } else if plain_begin || up.starts_with("START TRANSACTION") {
                         if up.contains("AS OF") && (up.contains("2099") || one_shot_ts.is_some()) {
                             conn.send(&wire::err_packet(
@@ -4402,6 +4576,14 @@ mod tests {
                             "only support read-only statement during read-only staleness transactions",
                         ))
                         .await?;
+                    } else if up == "DO LAST_INSERT_ID(42); DO LAST_INSERT_ID(0)" {
+                        let flags = status::AUTOCOMMIT
+                            | status::TIDB_ONE_LAST_INSERT_ID
+                            | status::SESSION_STATE_CHANGED
+                            | status::MORE_RESULTS;
+                        conn.write(&ok_with(42, flags)).await?;
+                        lii = 0;
+                        conn.send(&ok_with_lii(lii)).await?;
                     } else if up.starts_with("INSERT") || up.starts_with("DO LAST_INSERT_ID(") {
                         lii = last_number(&sql);
                         conn.send(&ok_with_lii(lii)).await?;
@@ -5056,7 +5238,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warm_backend_missing_a_statement_restores_original_ids() -> io::Result<()> {
+    async fn unknown_prepare_context_never_rolls_back_the_source() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let a = spawn_state_backend(13200, Arc::clone(&log_a), None).await?;
+        let b = spawn_state_backend(13300, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&a, 1), (&b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), a).await?;
+        let mut cli = connect_client(proxy).await?;
+        // No migration has taken a snapshot. SHOW is forbidden in this txn.
+        expect_ok(&mut cli, "BEGIN").await?;
+        let prep = command(&mut cli, b"\x16SELECT * FROM t2").await?;
+        let id = stmt_id(&prep).ok_or_else(|| other("prepare failed"))?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        expect_ok(&mut cli, "BEGIN").await?;
+        let exec = command(&mut cli, &execute_packet(id)).await?;
+        assert_eq!(wire::kind(&exec), PacketKind::Ok);
+        expect_ok(&mut cli, "COMMIT").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert!(logged(&log_b).is_empty());
+        assert!(!logged(&log_a).iter().any(|l| l.ends_with("ROLLBACK")));
+        assert_eq!(r.counters.switch_prepare_unknown.load(Ordering::Relaxed), 2);
+        cli.reset_seq();
+        cli.send(&stmt_packet_for(cmd::STMT_CLOSE, id)).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        quit(cli, task).await;
+        assert!(
+            logged(&log_b)
+                .iter()
+                .any(|s| s.ends_with("SELECT * FROM t2"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_restore_remaps_every_live_statement_after_the_reset() -> io::Result<()> {
         let (log_a, log_b) = (new_log(), new_log());
         let a = spawn_state_backend(2300, Arc::clone(&log_a), None).await?;
         let b = spawn_state_backend(2400, Arc::clone(&log_b), None).await?;
@@ -5067,7 +5283,7 @@ mod tests {
 
         // Both connections are warm before either PREPARE, but a session
         // state change before each PREPARE leaves the other one behind, so it
-        // gets the statement by migration rather than by preparing it again.
+        // needs the base session restored before preparing either statement.
         expect_ok(&mut cli, "SELECT * FROM t2").await?;
         expect_ok(&mut cli, "SELECT * FROM t1").await?;
         for (sql, id) in [
@@ -5082,25 +5298,33 @@ mod tests {
         }
         quit(cli, task).await;
 
-        // Each backend prepared one statement and executed the one restored
-        // from the other backend. The second PREPARE must use a fresh ID.
+        // A prepares client #1. B re-prepares it as #2 and assigns #3 to
+        // client #2. Back on A these become #4 and #5 respectively.
         let log_a = logged(&log_a);
         let log_b = logged(&log_b);
         assert!(
             log_a
                 .iter()
-                .any(|s| s == "2300 execute #2 SELECT 'second' FROM t1"),
+                .any(|s| s == "2300 execute #5 SELECT 'second' FROM t1"),
             "{log_a:?}"
         );
         assert!(
             log_b
                 .iter()
-                .any(|s| s == "2400 execute #1 SELECT 'first' FROM t2"),
+                .any(|s| s == "2400 execute #2 SELECT 'first' FROM t2"),
             "{log_b:?}"
         );
-        for log in [&log_a, &log_b] {
-            assert_eq!(log.iter().filter(|s| s.contains(" prepare #")).count(), 1);
-        }
+        assert!(
+            log_a
+                .iter()
+                .any(|l| l.contains("prepare #4 SELECT 'first' FROM t2"))
+        );
+        assert!(
+            log_a
+                .iter()
+                .any(|l| l.contains("prepare #5 SELECT 'second' FROM t1"))
+        );
+        assert!(log_b.iter().all(|l| !l.contains("prepared-stmts")));
         assert_eq!(r.counters.switch_migrate.load(Ordering::Relaxed), 2);
         Ok(())
     }
@@ -5116,7 +5340,7 @@ mod tests {
         let mut cli = connect_client(proxy).await?;
 
         // Reserve backend ID 1, as a previous text PREPARE could have done.
-        // Client IDs 1 and 2 then map to backend IDs 2 and 3 on both servers.
+        // Client IDs 1 and 2 map to 2 and 3 on A, then 4 and 5 on B.
         expect_ok(
             &mut cli,
             r#"SET SESSION_STATES '{"current-db":"d","prepared-stmt-id":1,"track":"on"}'"#,
@@ -5127,18 +5351,18 @@ mod tests {
             p.extend_from_slice(sql.as_bytes());
             assert_eq!(wire::kind(&command(&mut cli, &p).await?), PacketKind::Ok);
         }
-        // S2 runs on b under its original backend ID, without a new PREPARE.
+        // S2 runs on B under its new backend ID.
         assert_eq!(
             wire::kind(&command(&mut cli, &execute_packet(2)).await?),
             PacketKind::Ok
         );
-        // Close S1. Client ID 3 must also be rejected even though it names
+        // Close S1. Client ID 5 must also be rejected even though it names
         // a live statement on b.
         cli.reset_seq();
         cli.send(&stmt_packet(cmd::STMT_CLOSE, 1)).await?;
         for (pkt, what) in [
             (execute_packet(1), "stmt_execute"),
-            (execute_packet(3), "stmt_execute"),
+            (execute_packet(5), "stmt_execute"),
             (stmt_packet(cmd::STMT_RESET, 1), "stmt_reset"),
             (fetch_packet(1, 1), "stmt_fetch"),
         ] {
@@ -5165,8 +5389,8 @@ mod tests {
 
         let lb = logged(&log_b);
         let executed: Vec<_> = lb.iter().filter(|l| l.contains("execute")).collect();
-        assert_eq!(executed, ["2200 execute #3 SELECT * FROM t2"], "{lb:?}");
-        assert!(!lb.iter().any(|s| s.contains(" prepare #")), "{lb:?}");
+        assert_eq!(executed, ["2200 execute #5 SELECT * FROM t2"], "{lb:?}");
+        assert!(lb.iter().any(|s| s.contains(" close #4")), "{lb:?}");
         assert!(
             !lb.iter().any(|l| l.contains("long_data")
                 || l.contains(" reset #")
@@ -5587,6 +5811,19 @@ mod tests {
         expect_ok(&mut cli, "INSERT INTO t1 VALUES (42)").await?;
         expect_ok(&mut cli, "DO LAST_INSERT_ID(0)").await?;
         expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(query_value(&mut cli, "SELECT LAST_INSERT_ID()").await?, "0");
+
+        // An earlier result in the same command must not overwrite the
+        // reset delivered in the last OK when the session switches again.
+        let batch = query_packet(b"DO LAST_INSERT_ID(42); DO LAST_INSERT_ID(0)");
+        let first = command(&mut cli, &batch).await?;
+        assert_eq!(wire::ok_last_insert_id(&first), Some(42));
+        assert_eq!(
+            wire::ok_status(&first),
+            Some(status::AUTOCOMMIT | status::MORE_RESULTS)
+        );
+        assert_eq!(wire::ok_last_insert_id(&cli.read().await?), Some(0));
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
         let got = query_value(&mut cli, "SELECT LAST_INSERT_ID()").await?;
         quit(cli, task).await;
 
@@ -6696,6 +6933,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_single_top_level_begin_ok_can_move_a_transaction() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(10900, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(11000, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        let st = status::AUTOCOMMIT | status::IN_TRANS;
+        for warm in [false, true] {
+            if warm {
+                expect_ok(&mut cli, "SELECT * FROM t2").await?;
+                expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            }
+            let before = logged(&log_b);
+            for sql in [
+                "BEGIN; /*!40101 UPDATE t1 SET v=v+7 WHERE id=9 */",
+                "BEGIN /* MOCK FIRST TS */",
+                "BEGIN /* MOCK LAST TS */",
+                "BEGIN /* MOCK ERR */",
+                "BEGIN /* MOCK ROWS */",
+            ] {
+                let first = command(&mut cli, &query_packet(sql.as_bytes())).await?;
+                if sql == "BEGIN /* MOCK ROWS */" {
+                    assert_eq!(first, [1]);
+                    assert_eq!(cli.read().await?, b"column");
+                    assert_eq!(cli.read().await?, b"\x011");
+                    let mut end = ok_with(0, st);
+                    end[0] = 0xfe;
+                    assert_eq!(cli.read().await?, end);
+                } else {
+                    assert_eq!(first, ok_with(0, st | status::MORE_RESULTS));
+                    let last = cli.read().await?;
+                    if sql == "BEGIN /* MOCK ERR */" {
+                        assert_eq!(last, wire::err_packet(1062, b"23000", "duplicate"));
+                    } else {
+                        let mut expected = ok_with(0, st);
+                        expected[1] = u8::from(sql != "BEGIN /* MOCK LAST TS */");
+                        assert_eq!(last, expected);
+                    }
+                }
+                expect_ok(&mut cli, "SELECT * FROM t2").await?;
+                expect_ok(&mut cli, "COMMIT").await?;
+                assert_eq!(logged(&log_b), before, "{sql}");
+            }
+        }
+        assert!(!logged(&log_a).iter().any(|s| s.ends_with("ROLLBACK")));
+        assert_eq!(r.counters.txn_handoff.load(Ordering::Relaxed), 0);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn multi_statement_query_after_begin_stays_in_place() -> io::Result<()> {
         let (log_a, log_b) = (new_log(), new_log());
         let addr_a = spawn_state_backend(10700, Arc::clone(&log_a), None).await?;
@@ -6707,6 +6997,9 @@ mod tests {
 
         expect_ok(&mut cli, "BEGIN").await?;
         expect_ok(&mut cli, "SELECT * FROM t2; SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2; /*!40101 COMMIT */").await?;
         expect_ok(&mut cli, "COMMIT").await?;
         assert!(logged(&log_b).is_empty(), "{:?}", logged(&log_b));
         assert_eq!(r.counters.txn_handoff.load(Ordering::Relaxed), 0);

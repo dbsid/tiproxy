@@ -61,7 +61,17 @@ the first statement every command stays on the backend of the transaction,
 including batches of prepared DML.
 Autocommit commands and a single multi-statement `COM_QUERY` such as
 `BEGIN; INSERT INTO t (id) VALUES (1); COMMIT` use the first table's routing
-key to choose a backend before execution.
+key to choose a backend before execution. The router sends the whole
+command to that backend. Later statements cannot supply an earlier
+statement's routing key. For executable comments, ambiguous quoting
+or a truncated scan, the command stays on the current connection.
+
+Enabling multi-statements does not disable normal transaction routing.
+The router grants handoff only after receiving a single top-level OK
+for a standalone transaction start. Any `MORE_RESULTS` flag disqualifies
+the entire response, including when a later OK carries a new start TS.
+`tiproxy_locality_txn_handoff_skipped_total{reason="multiple_results"}`
+counts commands that report a start TS as part of a larger response.
 
 Use `--no-txn-handoff` to keep every explicit transaction on the backend where
 `BEGIN` ran. `tiproxy_locality_txn_handoff_total{result="ok|failed"}` counts
@@ -70,27 +80,36 @@ The router no longer emits the `tiproxy_locality_begin_total` series.
 
 ## Prepared statements
 
-TiDB restores binary and named statements through `SHOW SESSION_STATES` and
-`SET SESSION_STATES`. An unqualified reference to `t` prepared in database
-`a` still targets `a.t` after `USE b` and a backend switch. The router keeps
-the client's statement IDs and uses the database at prepare time as a
-routing hint. TiDB supplies the binding for execution.
+A client statement ID stays stable even when TiDB assigns a different ID
+on another backend. The router saves the original binary SQL bytes and
+the effective database, SQL mode, character sets, collations and parser
+switches at prepare time. A later `USE b` cannot rebind a reference to
+`a.t` prepared in database `a`. Two handles with identical SQL may need
+different environments.
 
-A warm connection can be reused if it has the current session state. If it
-lacks statements that were prepared under that same session state, the
-router prepares them there by their SQL, in one write, instead of migrating
-the session (`tiproxy_locality_lazy_prepare_total`). Any change to the
-current database or other session state makes the connection fall behind,
-so such a statement always resolves names as it did when it was prepared. A
-full migration transfers all prepared statements, so it can cost more for
-sessions with many statements.
+* An existing, synchronized connection with all handles needs no new work.
+  For missing handles prepared at the current version, the router checks
+  the parser context, then prepares them in one write
+  (`tiproxy_locality_lazy_prepare_total`).
+* A full switch installs session state **without** prepared statements.
+  TiDB would otherwise parse them before applying the session variables.
+  The router checks the effective settings, groups statements by their
+  original environment, issues `COM_STMT_PREPARE` and restores the current
+  database and settings. It maps the new IDs and resends types on demand.
+  A failed restore retires the partial target before any user execution.
+  See `tiproxy_locality_prepare_restore_total{result="ok|failed"}`.
+* The router caches the parser context per connection and state version.
+  A cache miss can cost a `SHOW SESSION_STATES` and a metadata restore to
+  preserve `FOUND_ROWS()`. Full restores add round trips per distinct
+  context. SQL-level named statements and handles without a usable snapshot
+  (for example a first prepare inside a transaction) can pin the session
+  until deallocation, close or reset. The router checks for these conditions
+  before rolling back a source for a cold handoff. See
+  `tiproxy_locality_switch_skipped_total{reason="prepare_context_unknown"}`.
 
-If a switch fails, for example because the target rejects the session state
-of a statement whose table was dropped, the session stays on the source. It
-does not try that backend again for one second, doubling the wait up to 30
-seconds while switches keep failing
-(`tiproxy_locality_switch_skipped_total{reason="backoff"}`). A rejected
-session state does not cause a redial.
+After a failed switch the router backs off for one second, doubling the
+wait up to 30 seconds while switches keep failing
+(`tiproxy_locality_switch_skipped_total{reason="backoff"}`).
 
 ## Backend transport
 

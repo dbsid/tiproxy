@@ -57,6 +57,8 @@ pub mod status {
     pub const AUTOCOMMIT: u16 = 0x0002;
     /// `SERVER_MORE_RESULTS_EXISTS`.
     pub const MORE_RESULTS: u16 = 0x0008;
+    /// `SERVER_STATUS_NO_BACKSLASH_ESCAPES`.
+    pub const NO_BACKSLASH_ESCAPES: u16 = 0x0200;
     /// `SERVER_STATUS_CURSOR_EXISTS`.
     pub const CURSOR_EXISTS: u16 = 0x0040;
     /// tidb-one session tracking (`tidb_one_session_track = ON`): the session
