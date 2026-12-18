@@ -93,47 +93,120 @@ impl Session {
         let ctx = PrepareContext::read(&states).map(Arc::new);
         if i == self.cur {
             self.maybe_named = has_named(&states);
-            self.restore_probe_results(&mut states).await?;
+            if self.found_rows.is_none() {
+                self.found_rows =
+                    Some(states.get("found-rows").and_then(Json::as_u64).unwrap_or(0));
+            }
         } else {
             self.router
                 .counters
                 .switch_round_trips
                 .fetch_add(1, Ordering::Relaxed);
         }
+        self.restore_probe_results_on(i, &mut states).await?;
         self.backends[i].parse_context.clone_from(&ctx);
         Ok(ctx)
     }
 
-    /// SHOW returns one row, replacing the client's `FOUND_ROWS()`. Replay
+    /// SHOW returns one row, replacing the backend's `FOUND_ROWS()`. Replay
     /// only the statement metadata and fields `DecodeSessionStates` assigns
     /// unconditionally. Reapplying variables, bindings or live statements
     /// would change the very session we are trying to inspect.
-    async fn restore_probe_results(&mut self, states: &mut Json) -> io::Result<()> {
+    pub(super) async fn restore_probe_results_on(
+        &mut self,
+        i: usize,
+        states: &mut Json,
+    ) -> io::Result<()> {
         let Some(obj) = states.as_object() else {
             return Ok(());
         };
+        let pre_fr = obj.get("found-rows").and_then(Json::as_u64).unwrap_or(0);
+        let has_warnings = obj
+            .get("warnings")
+            .and_then(Json::as_array)
+            .is_some_and(|w| !w.is_empty());
         // Status zero (e.g. AUTOCOMMIT=0) is omitted from the JSON.
-        if obj.get("found-rows").and_then(Json::as_u64) == Some(1)
+        if pre_fr == 1
             && obj.get("affected-rows").and_then(Json::as_i64).unwrap_or(0) == 0
+            && !has_warnings
         {
+            self.backends[i].found_rows = Some(1);
             return Ok(());
         }
         let Some(packet) = metadata_only_states_packet(states, false) else {
             return Ok(());
         };
-        let b = &mut self.backends[self.cur].conn;
+        let b = &mut self.backends[i].conn;
         b.reset_seq();
         b.send(&packet).await?;
         let reply = b.read().await?;
         if wire::kind(&reply) != PacketKind::Ok {
             return Err(other(
-                "unable to restore results after PREPARE context probe",
+                "unable to restore results after SESSION_STATES probe",
             ));
         }
+        self.backends[i].found_rows = Some(pre_fr);
         Ok(())
     }
 
-    async fn deselect_db_packet(&mut self, i: usize) -> io::Result<Vec<u8>> {
+    /// Synchronizes `LastFoundRows` (`FOUND_ROWS()`) on idle non-transactional
+    /// backend `i` to `want` using a metadata-only `SET SESSION_STATES` update,
+    /// preserving any live binary prepared statements already mapped on `i`.
+    pub(super) async fn sync_backend_found_rows(
+        &mut self,
+        i: usize,
+        want: u64,
+    ) -> io::Result<bool> {
+        let raw = match self.show_session_states(i).await {
+            Ok((raw, _)) => raw,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        self.router
+            .counters
+            .switch_round_trips
+            .fetch_add(1, Ordering::Relaxed);
+        let Ok(mut states) = serde_json::from_str::<Json>(&raw) else {
+            return Ok(false);
+        };
+        let Some(obj) = states.as_object_mut() else {
+            return Ok(false);
+        };
+        let has_warnings = obj
+            .get("warnings")
+            .and_then(Json::as_array)
+            .is_some_and(|w| !w.is_empty());
+        if want == 1
+            && obj.get("affected-rows").and_then(Json::as_i64).unwrap_or(0) == 0
+            && !has_warnings
+        {
+            self.backends[i].found_rows = Some(1);
+            return Ok(true);
+        }
+        if want == 0 {
+            obj.remove("found-rows");
+        } else {
+            obj.insert("found-rows".to_owned(), Json::from(want));
+        }
+        let Some(packet) = metadata_only_states_packet(&mut states, false) else {
+            return Ok(false);
+        };
+        let b = &mut self.backends[i].conn;
+        b.reset_seq();
+        b.send(&packet).await?;
+        let reply = b.read().await?;
+        self.router
+            .counters
+            .switch_round_trips
+            .fetch_add(1, Ordering::Relaxed);
+        if wire::kind(&reply) != PacketKind::Ok {
+            return Ok(false);
+        }
+        self.backends[i].found_rows = Some(want);
+        Ok(true)
+    }
+
+    async fn deselect_db_packet(&mut self, i: usize) -> io::Result<(Vec<u8>, u64)> {
         let (raw, _) = self.show_session_states(i).await?;
         self.router
             .counters
@@ -141,8 +214,10 @@ impl Session {
             .fetch_add(1, Ordering::Relaxed);
         let mut states: Json = serde_json::from_str(&raw)
             .map_err(|e| other(format!("bad target session states: {e}")))?;
-        metadata_only_states_packet(&mut states, true)
-            .ok_or_else(|| other("bad target session state object"))
+        let pre_fr = states.get("found-rows").and_then(Json::as_u64).unwrap_or(0);
+        let pkt = metadata_only_states_packet(&mut states, true)
+            .ok_or_else(|| other("bad target session state object"))?;
+        Ok((pkt, pre_fr))
     }
 
     /// A cold handoff would have to end the transaction to see the snapshot.
@@ -166,10 +241,13 @@ impl Session {
         if *actual == *want {
             return Ok(());
         }
+        let mut restored_fr = None;
         let mut changes = Vec::new();
         if actual.db != want.db {
             if want.db.is_empty() {
-                changes.push(self.deselect_db_packet(i).await?);
+                let (pkt, pre_fr) = self.deselect_db_packet(i).await?;
+                changes.push(pkt);
+                restored_fr = Some(pre_fr);
             } else {
                 let mut packet = vec![cmd::INIT_DB];
                 packet.extend_from_slice(want.db.as_bytes());
@@ -195,6 +273,9 @@ impl Session {
                 .counters
                 .switch_round_trips
                 .fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(fr) = restored_fr {
+            self.backends[i].found_rows = Some(fr);
         }
         if self.prepare_context(i).await?.as_deref() != Some(want) {
             return Err(other("target prepared statement context differs"));

@@ -59,12 +59,14 @@ transactions, causal-consistency transactions, multi-statement queries, and
 statements that depend on the previous result stay on the source backend. After
 the first statement every command stays on the backend of the transaction,
 including batches of prepared DML.
-Autocommit commands and a single multi-statement `COM_QUERY` such as
-`BEGIN; INSERT INTO t (id) VALUES (1); COMMIT` use the first table's routing
-key to choose a backend before execution. The router sends the whole
-command to that backend. Later statements cannot supply an earlier
-statement's routing key. For executable comments, ambiguous quoting
-or a truncated scan, the command stays on the current connection.
+Outside an open transaction, autocommit commands and a single multi-statement
+`COM_QUERY` (such as `BEGIN; INSERT INTO t (id) VALUES (1); COMMIT` or
+`UPDATE t1 ...; UPDATE t2 ...`) use the first routable statement's table and
+key to choose a backend before execution. The router forwards the whole packet
+once to that backend without splitting or replaying individual statements across
+backends. Later statements cannot supply an earlier statement's routing key.
+For executable comments, ambiguous quoting or a truncated scan, the command
+stays on the current connection.
 
 Enabling multi-statements does not disable normal transaction routing.
 The router grants handoff only after receiving a single top-level OK

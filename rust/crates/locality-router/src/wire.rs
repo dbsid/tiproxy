@@ -294,14 +294,17 @@ impl PacketConn {
 
     /// Relays any buffered single-frame row packets (neither EOF `0xfe` nor
     /// ERR `0xff`) directly from `self.io` to `dst.io` when sequence
-    /// numbers match, stopping before the next EOF/ERR or unbuffered frame.
+    /// numbers match, stopping before the next EOF/ERR or unbuffered frame,
+    /// and returns the number of row packets relayed.
     ///
     /// # Errors
     ///
     /// Read or write errors.
-    pub async fn relay_buffered_rows_raw(&mut self, dst: &mut PacketConn) -> io::Result<()> {
+    pub async fn relay_buffered_rows_raw(&mut self, dst: &mut PacketConn) -> io::Result<u64> {
+        let mut total_rows = 0u64;
         loop {
             let mut span = 0usize;
+            let mut batch_rows = 0u64;
             let mut next_src_seq = self.seq;
             let mut next_dst_seq = dst.seq;
             {
@@ -323,17 +326,19 @@ impl PacketConn {
                     next_src_seq = hdr[3].wrapping_add(1);
                     next_dst_seq = next_dst_seq.wrapping_add(1);
                     span += 4 + len;
+                    batch_rows += 1;
                 }
                 if span > 0 {
                     dst.io.write_all(&buf[..span]).await?;
                 }
             }
             if span == 0 {
-                return Ok(());
+                return Ok(total_rows);
             }
             self.io.consume(span);
             self.seq = next_src_seq;
             dst.seq = next_dst_seq;
+            total_rows += batch_rows;
         }
     }
 

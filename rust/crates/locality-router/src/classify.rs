@@ -80,6 +80,10 @@ pub struct Classified {
     /// Whether executing the statement may change session state that a
     /// session migration must carry (variables, prepared statements, ...).
     pub dirty: bool,
+    /// Whether the statement or batch may alter parser-affecting session
+    /// context (`sql_mode`, connection/database charsets or collations,
+    /// `current-db`) or disable `tidb_one_session_track`.
+    pub may_change_parse_context: bool,
     /// May create or change named prepared statements on this connection.
     pub may_prepare: bool,
     /// The last unambiguous `USE db`, applied only if the entire command succeeds.
@@ -1161,6 +1165,7 @@ pub fn classify(sql: &[u8]) -> Classified {
         })
         || (word(first_stmt.first()) == Some("show")
             && matches!(word(first_stmt.get(1)), Some("warnings" | "errors" | "count")));
+    let may_change_parse_context = scan.uncertain || batch_may_change_parse_context(&toks);
     let mut c = Classified {
         kind: Kind::Other,
         table: None,
@@ -1171,6 +1176,7 @@ pub fn classify(sql: &[u8]) -> Classified {
         join_tables: Vec::new(),
         multi,
         dirty: true,
+        may_change_parse_context,
         may_prepare: scan.uncertain || mentions(&["prepare", "session_states"]),
         use_db: if multi && !scan.uncertain {
             batch_use_db(&toks)
@@ -1369,6 +1375,32 @@ pub fn insert_candidates(sql: &[u8]) -> Vec<(String, Value)> {
         return Vec::new();
     }
     c.points.into_iter().map(|p| (p.column, p.value)).collect()
+}
+
+fn batch_may_change_parse_context(toks: &[Tok]) -> bool {
+    let mut has_stmt = false;
+    for sub in toks.split(|t| *t == Tok::Punct(b';')) {
+        if sub.is_empty() {
+            continue;
+        }
+        has_stmt = true;
+        let first = match sub.first() {
+            Some(Tok::Word(w)) => w.as_str(),
+            Some(Tok::Punct(b'(')) => "(",
+            _ => return true,
+        };
+        match first {
+            "select" | "with" | "(" => {
+                if sub.iter().any(|t| word(Some(t)) == Some("into")) {
+                    return true;
+                }
+            }
+            "insert" | "replace" | "update" | "delete" | "begin" | "start" | "commit"
+            | "rollback" => {}
+            _ => return true,
+        }
+    }
+    !has_stmt
 }
 
 #[cfg(test)]
@@ -1989,5 +2021,29 @@ mod tests {
         }
         assert!(!classify(b"SELECT * FROM t WHERE id = 1;").multi);
         assert!(classify(b"SELECT * FROM t WHERE id = 1; COMMIT").multi);
+    }
+
+    #[test]
+    fn pure_dml_and_select_multi_batches_preserve_parse_context() {
+        for sql in [
+            "SELECT FOUND_ROWS(); UPDATE rt.t1 SET v=v+7 WHERE id=1; SELECT v FROM rt.t1 WHERE id=1",
+            "BEGIN; INSERT INTO t1 VALUES (1); UPDATE t2 SET v=2; DELETE FROM t3 WHERE id=1; COMMIT",
+            "WITH c AS (SELECT 1) SELECT * FROM c; (SELECT 2); ROLLBACK;",
+            "SELECT @@port FROM rt.t1 WHERE id=1",
+        ] {
+            let c = classify(sql.as_bytes());
+            assert!(!c.may_change_parse_context, "{sql}");
+        }
+        for sql in [
+            "SELECT 1; SET SESSION sql_mode = 'ANSI_QUOTES'",
+            "SELECT 1; USE d2",
+            "SELECT 1 INTO @x; UPDATE t1 SET v=1",
+            "SELECT 1; /*!40101 SET SESSION sql_mode = '' */",
+            "DROP DATABASE d1",
+            "SET autocommit = 0",
+        ] {
+            let c = classify(sql.as_bytes());
+            assert!(c.may_change_parse_context, "{sql}");
+        }
     }
 }
