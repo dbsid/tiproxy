@@ -586,8 +586,9 @@ pub struct Counters {
     pub route_default: AtomicU64,
     /// Backend switches to a connection that was already in sync.
     pub switch_warm: AtomicU64,
-    /// Switches to an open connection needing only result metadata or
-    /// capability updates. Row-count updates require an acknowledgement.
+    /// Switches to an open connection that only needed pipelined catch-up
+    /// statements (`DO LAST_INSERT_ID(n)`, `COM_SET_OPTION`), or, on a server
+    /// without `tidb_one_found_rows`, a `FOUND_ROWS()` update before it.
     pub switch_delta: AtomicU64,
     /// Switches that re-synchronized an open connection
     /// (`SHOW SESSION_STATES`, then `COM_RESET_CONNECTION` + `SET SESSION_STATES`).

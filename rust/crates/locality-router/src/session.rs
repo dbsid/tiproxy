@@ -45,10 +45,15 @@
 //!   connection that is behind gets `DO LAST_INSERT_ID(n)` in the same write
 //!   as the next statement (no extra round trip).
 //! * **`FOUND_ROWS()`** survives DML, errors and transaction boundaries. A
-//!   warm target with a different count must confirm the update before the
-//!   first client command. Delaying SET until a reader would overwrite the
-//!   previous statement's affected rows and warnings. Older servers use
-//!   metadata-only `SET SESSION_STATES` instead of `tidb_one_found_rows`.
+//!   connection that holds another value gets
+//!   `SET SESSION tidb_one_found_rows = n` in the same write as the next
+//!   command that may read it or whose effect on it the router cannot track
+//!   (see `may_read_found_rows`). `TiDB` passes `ROW_COUNT()` and the warnings
+//!   of the statement before such a SET to the next statement, so the client
+//!   cannot see it. A result set read there first makes the connection
+//!   current again; an error leaves the value, as `TiDB` does. A server without
+//!   that variable gets the value with `SHOW SESSION_STATES` and a
+//!   metadata-only `SET SESSION_STATES` before the switch.
 //! * **Binary-protocol prepared statements** have router-assigned client IDs.
 //!   The router installs the session without handles, then prepares original
 //!   SQL bytes in their saved parser contexts and maps the new backend IDs.
@@ -159,7 +164,7 @@ struct BackendConn {
     lii: Option<u64>,
     /// `FOUND_ROWS()` (`LastFoundRows`) of this connection, if known.
     found_rows: Option<u64>,
-    /// The server has `tidb_one_found_rows`, so row counts take one round trip.
+    /// The server has `tidb_one_found_rows`, so a catch-up sets `FOUND_ROWS()`.
     found_rows_var: bool,
     /// `Session::option_version` this connection has applied.
     option_synced: u64,
@@ -270,7 +275,7 @@ struct Observed {
     /// Row count of a single completed result set (`PacketKind::Data` -> `Eof`).
     found_rows: Option<u64>,
     /// Set when `LastFoundRows` cannot be proven from wire packets alone
-    /// (cursors, `LOCAL INFILE`, mid-stream errors, or multi-result batches).
+    /// (cursors, `LOCAL INFILE`). Errors leave it alone.
     found_rows_uncertain: bool,
     err: bool,
 }
@@ -282,6 +287,25 @@ struct Handoff {
     start_ts: u64,
     /// Starts the same kind of transaction (`Classified::handoff_begin`).
     begin: &'static str,
+}
+
+/// Whether command `c` (`None`: not classified) may read `FOUND_ROWS()`, show
+/// it (`SHOW SESSION_STATES`), or change it in a way the router cannot track,
+/// so a connection that owes the value must get it first. Errs towards true:
+/// any mention of `found_rows` or `tidb_one_found_rows`, SQL the classifier
+/// could not scan, multi-statement commands, `PREPARE` / `SESSION_STATES`
+/// text and every kind it does not classify (`SHOW`, `SET`, `LOAD DATA`,
+/// SQL-level `EXECUTE`, ...). Cursor executes are added by the caller.
+fn may_read_found_rows(c: Option<&Classified>) -> bool {
+    c.is_none_or(|c| c.prev_dependent || c.may_prepare || c.multi || c.kind == Kind::Other)
+}
+
+/// What a catch-up command brings up to date (see `Session::take_catch_up`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatchUp {
+    LastInsertId,
+    FoundRows,
+    SetOption,
 }
 
 /// Only a target failure permits falling back to the current connection.
@@ -1044,9 +1068,9 @@ impl Session {
         self.migrate_to(addr).await
     }
 
-    /// The first command can retain the old count even if it is a SELECT
-    /// that fails. Establish the invariant before any statement can be sent,
-    /// including an entire batch of pipelined executes.
+    /// A server with `tidb_one_found_rows` gets the count with the next
+    /// command that may read it (`take_catch_up`). An older server gets it
+    /// here, before any statement can be sent.
     async fn warm_target(
         &mut self,
         addr: &str,
@@ -1056,9 +1080,7 @@ impl Session {
             return Ok(None);
         };
         let mut delta = self.catch_up_needed(i);
-        if let Some(want) = self.found_rows
-            && self.backends[i].found_rows != Some(want)
-        {
+        if let Some(want) = self.needs_found_rows_sync(i) {
             if let Err(e) = self.sync_backend_found_rows(i, want).await {
                 self.retire_backend(i, false).await;
                 return Err(e);
@@ -1151,7 +1173,7 @@ impl Session {
         }
         if !probed
             && refresh_warm
-            && self.backends[i].found_rows == self.found_rows
+            && self.needs_found_rows_sync(i).is_none()
             && !self.ping_backend(i).await
         {
             self.retire_stale(i).await;
@@ -1231,6 +1253,8 @@ impl Session {
         let existing = self.backends.iter().position(|b| b.addr == addr);
         let tracking = self.backends[self.cur].tracking;
         let handoff = self.backends[self.cur].handoff;
+        // `FOUND_ROWS()` that `cur` has not received yet (`take_catch_up`).
+        let owed_found_rows = self.found_rows.filter(|_| self.found_rows_owed(self.cur));
         let (raw_states, token) = self.show_session_states(self.cur).await.map_err(|e| {
             if e.kind() == io::ErrorKind::Unsupported {
                 SwitchError::Target(e)
@@ -1254,6 +1278,13 @@ impl Session {
             .get("current-db")
             .and_then(Json::as_str)
             .map(str::to_lowercase);
+        if let (Some(v), Some(obj)) = (owed_found_rows, states.as_object_mut()) {
+            if v == 0 {
+                obj.remove("found-rows");
+            } else {
+                obj.insert("found-rows".to_owned(), Json::from(v));
+            }
+        }
         let states_found_rows = states.get("found-rows").and_then(Json::as_u64).unwrap_or(0);
         self.found_rows = Some(states_found_rows);
         let current = PrepareContext::read(&states).map(Arc::new);
@@ -1380,12 +1411,28 @@ impl Session {
 
     /// Whether backend `i` is behind on values the session states do not
     /// carry: `LAST_INSERT_ID()` (when tracking reports it) or the last
-    /// `COM_SET_OPTION`. Row counts are synchronized before entering a target.
+    /// `COM_SET_OPTION`. `FOUND_ROWS()` is caught up only before a command
+    /// that may read it (`found_rows_owed`).
     fn catch_up_needed(&self, i: usize) -> bool {
         let b = &self.backends[i];
         let tracked = self.backends[self.cur].tracking && b.tracking;
         (tracked && self.lii.is_some() && b.lii != self.lii)
             || (self.set_option.is_some() && b.option_synced < self.option_version)
+    }
+
+    /// Whether backend `i` has `tidb_one_found_rows` and holds another
+    /// `FOUND_ROWS()` than the session.
+    fn found_rows_owed(&self, i: usize) -> bool {
+        let b = &self.backends[i];
+        b.found_rows_var && self.found_rows.is_some() && b.found_rows != self.found_rows
+    }
+
+    /// The count backend `i`, a server without `tidb_one_found_rows`, must
+    /// get before it takes the session.
+    fn needs_found_rows_sync(&self, i: usize) -> Option<u64> {
+        let b = &self.backends[i];
+        self.found_rows
+            .filter(|&want| !b.found_rows_var && b.found_rows != Some(want))
     }
 
     /// Builds the commands that bring the current
@@ -1395,7 +1442,7 @@ impl Session {
     /// connection must not reach another one after a later switch, be lost
     /// when a switch fails, or be replayed after the client changed the same
     /// value (`COM_SET_OPTION`, `COM_RESET_CONNECTION`, `COM_CHANGE_USER`).
-    fn take_catch_up(&mut self) -> Vec<Vec<u8>> {
+    fn take_catch_up(&mut self, reads_found_rows: bool) -> Vec<(CatchUp, Vec<u8>)> {
         let cur = self.cur;
         let mut items = Vec::new();
         if self.backends[cur].tracking
@@ -1403,13 +1450,21 @@ impl Session {
             && self.backends[cur].lii != Some(v)
         {
             let sql = format!("DO LAST_INSERT_ID({v})");
-            items.push(query_packet(sql.as_bytes()));
+            items.push((CatchUp::LastInsertId, query_packet(sql.as_bytes())));
             self.backends[cur].lii = Some(v);
+        }
+        if reads_found_rows
+            && self.found_rows_owed(cur)
+            && let Some(v) = self.found_rows
+        {
+            let sql = format!("SET SESSION tidb_one_found_rows = {v}");
+            items.push((CatchUp::FoundRows, query_packet(sql.as_bytes())));
+            self.backends[cur].found_rows = Some(v);
         }
         if let Some(opt) = &self.set_option
             && self.backends[cur].option_synced < self.option_version
         {
-            items.push(opt.clone());
+            items.push((CatchUp::SetOption, opt.clone()));
             self.backends[cur].option_synced = self.option_version;
         }
         items
@@ -1569,7 +1624,8 @@ impl Session {
             }
             self.switch_to(addr, c.prev_dependent).await?;
         }
-        self.send_with_catch_up(pkt).await?;
+        self.send_with_catch_up(pkt, may_read_found_rows(Some(&c)))
+            .await?;
         self.relay_statement(false, &c, false).await?;
         Ok(())
     }
@@ -1633,11 +1689,11 @@ impl Session {
 
     /// Send catch-up commands in one write with the client command. For
     /// verification, compare states after catch-up and before execution.
-    async fn send_with_catch_up(&mut self, pkt: &[u8]) -> io::Result<()> {
-        let items = self.take_catch_up();
+    async fn send_with_catch_up(&mut self, pkt: &[u8], reads_found_rows: bool) -> io::Result<()> {
+        let items = self.take_catch_up(reads_found_rows);
         let cur = self.cur;
         let b = &mut self.backends[cur].conn;
-        for item in &items {
+        for (_, item) in &items {
             b.reset_seq();
             b.write(item).await?;
         }
@@ -1648,7 +1704,7 @@ impl Session {
         } else if !items.is_empty() {
             b.flush().await?;
         }
-        self.read_catch_up(cur, items.len()).await?;
+        self.read_catch_up(cur, &items).await?;
         if let Some(from) = verify {
             self.verify(from).await?;
             self.forward(pkt).await?;
@@ -1656,10 +1712,11 @@ impl Session {
         Ok(())
     }
 
-    /// Reads one reply per pipelined catch-up command.
-    async fn read_catch_up(&mut self, cur: usize, count: usize) -> io::Result<()> {
+    /// Reads the replies to the catch-up commands `items` sent to connection
+    /// `cur`.
+    async fn read_catch_up(&mut self, cur: usize, items: &[(CatchUp, Vec<u8>)]) -> io::Result<()> {
         let deprecate_eof = self.deprecate_eof();
-        for _ in 0..count {
+        for (what, _) in items {
             let p = self.backends[cur].conn.read().await?;
             match wire::kind(&p) {
                 PacketKind::Ok | PacketKind::Eof => {
@@ -1674,6 +1731,16 @@ impl Session {
                     }
                 }
                 _ => {
+                    // The command behind it may have read the old value.
+                    // The variable answered the probe on this connection,
+                    // so only interference (KILL QUERY) gets here.
+                    if *what == CatchUp::FoundRows {
+                        return Err(other(format!(
+                            "FOUND_ROWS() catch-up failed on {}: {}",
+                            self.backends[cur].addr,
+                            err_text(&p)
+                        )));
+                    }
                     eprintln!(
                         "locality-router: catch-up command failed on {}: {}",
                         self.backends[cur].addr,
@@ -1812,7 +1879,7 @@ impl Session {
             self.map_stmt_id(&mut moved);
             self.ensure_execute_types(id, layout, &mut moved);
         }
-        let began = self.begin_at(h, &moved).await;
+        let began = self.begin_at(h, &moved, may_read_found_rows(Some(c))).await;
         if !matches!(began, Ok(true)) {
             // Whatever reached `to`, the statement did not run there in the
             // transaction, and a broken connection rolls back what did.
@@ -1904,22 +1971,27 @@ impl Session {
     /// any catch-up. Returns true if the transaction started at that TS: the
     /// statement's response is next. Otherwise the statement did not run in
     /// the transaction; its response was dropped and `cur` has no transaction.
-    async fn begin_at(&mut self, h: Handoff, pkt: &[u8]) -> io::Result<bool> {
-        let items = self.take_catch_up();
+    async fn begin_at(
+        &mut self,
+        h: Handoff,
+        pkt: &[u8],
+        reads_found_rows: bool,
+    ) -> io::Result<bool> {
+        let items = self.take_catch_up(reads_found_rows);
         let arm =
             query_packet(format!("SET SESSION tidb_one_txn_start_ts = {}", h.start_ts).as_bytes());
         let begin_pkt = query_packet(h.begin.as_bytes());
         let cur = self.cur;
         {
             let b = &mut self.backends[cur].conn;
-            for item in items.iter().chain([&arm, &begin_pkt]) {
+            for item in items.iter().map(|(_, p)| p).chain([&arm, &begin_pkt]) {
                 b.reset_seq();
                 b.write(item).await?;
             }
             b.reset_seq();
             b.send(pkt).await?;
         }
-        self.read_catch_up(cur, items.len()).await?;
+        self.read_catch_up(cur, &items).await?;
         let armed = self.backends[cur].conn.read().await?;
         let began = self.backends[cur].conn.read().await?;
         if !matches!(wire::kind(&armed), PacketKind::Ok | PacketKind::Err)
@@ -2036,13 +2108,14 @@ impl Session {
             {
                 self.sync_backend_found_rows(self.cur, want).await?;
             }
-            if !self.begin_at(h, &pkt).await? {
+            if !self.begin_at(h, &pkt, may_read_found_rows(Some(c))).await? {
                 return Err(other(
                     "a transaction could not be moved or started again at its start TS",
                 ));
             }
         } else {
-            self.send_with_catch_up(&pkt).await?;
+            self.send_with_catch_up(&pkt, may_read_found_rows(Some(c)))
+                .await?;
         }
         self.relay_statement(false, c, exec.is_some()).await?;
         if let Some((id, _)) = exec {
@@ -2178,21 +2251,26 @@ impl Session {
             }
             _ => None,
         };
-        // Conservative `LastFoundRows` tracking: single non-cursor result sets
-        // count exact row packets; single OK statements leave `LastFoundRows`
-        // untouched; multi-statement/multi-result commands, cursors, errors,
-        // `LOCAL INFILE`, or direct `SESSION_STATES`/`PREPARE` commands mark it
-        // unknown until the next result set or `SHOW SESSION_STATES` snapshot.
-        // A client SET can also assign tidb_one_found_rows directly.
+        // `LastFoundRows` tracking: single non-cursor result sets count exact
+        // row packets; OK statements and errors leave `LastFoundRows`
+        // untouched, as TiDB sets it only when a result set completes;
+        // multi-statement/multi-result commands, cursors, `LOCAL INFILE`, or
+        // direct `SESSION_STATES`/`PREPARE` commands mark it unknown until the
+        // next result set or `SHOW SESSION_STATES` snapshot. A client SET can
+        // also assign tidb_one_found_rows directly. `may_read_found_rows`
+        // covers each command that marks it unknown, so a connection that
+        // owed the value got it first.
         if o.found_rows_uncertain
             || o.more_results
-            || o.err
             || c.multi
             || c.may_prepare
             || (c.kind == Kind::Other && c.prev_dependent && o.found_rows.is_none())
         {
             self.found_rows = None;
             self.backends[cur].found_rows = None;
+        } else if o.err {
+            // TiDB keeps LastFoundRows when a statement fails, even after
+            // some rows were sent.
         } else if let Some(rows) = o.found_rows {
             self.found_rows = Some(rows);
             self.backends[cur].found_rows = Some(rows);
@@ -2356,7 +2434,6 @@ impl Session {
                 }
                 PacketKind::Err => {
                     self.observed.err = true;
-                    self.observed.found_rows_uncertain = true;
                     ok = false;
                     self.client.write(p).await?;
                     break;
@@ -2428,7 +2505,6 @@ impl Session {
                             }
                             PacketKind::Err => {
                                 self.observed.err = true;
-                                self.observed.found_rows_uncertain = true;
                                 ok = false;
                                 self.client.write(p).await?;
                                 break 'results;
@@ -2547,11 +2623,13 @@ impl Session {
     }
 
     fn can_pipeline_execute(&self, cursor: bool, entry: Option<&Classified>) -> bool {
-        // All executes run on the same synchronized transaction backend.
+        // A pipelined batch carries no catch-up, and any command in it after
+        // the first may read FOUND_ROWS().
         !cursor
             && !self.is_sticky()
             && self.backends[self.cur].in_trans()
             && !self.catch_up_needed(self.cur)
+            && !self.found_rows_owed(self.cur)
             && self.verify_from.is_none()
             && matches!(
                 entry.map(|c| c.kind),
@@ -2648,7 +2726,8 @@ impl Session {
         if self.can_pipeline_execute(cursor, entry.as_deref()) {
             return self.execute_pipelined_batch(pkt, entry).await;
         }
-        self.send_with_catch_up(pkt).await?;
+        self.send_with_catch_up(pkt, cursor || may_read_found_rows(entry.as_deref()))
+            .await?;
         self.long_data.remove(&id);
         let ok = match entry {
             Some(c) => self.relay_statement(cursor, &c, true).await?,
@@ -2993,7 +3072,10 @@ impl Session {
                 return Ok(());
             }
         };
+        let tracked = self.backends[self.cur].found_rows;
         let b = self.probe_and_restore(self.cur).await?;
+        // The probe reports what the target really holds.
+        let held = self.backends[self.cur].found_rows;
         let counters = &self.router.counters;
         let compare = |states: &str, i: usize| {
             let ids = &self.backends[i].stmt_ids;
@@ -3009,9 +3091,12 @@ impl Session {
                 return Ok(());
             }
         };
-        // A cold switch has already probed the source, so compare the
-        // target with the logical count captured before that SHOW.
-        if self.backends[self.cur].found_rows != self.found_rows {
+        // The target holds what the router tracked for it, and either the
+        // session's count or, on a server with tidb_one_found_rows, another
+        // count the next reader gets first. A cold switch has already probed
+        // the source, so the session's count dates from before that SHOW.
+        let owed = self.backends[self.cur].found_rows_var && self.found_rows.is_some();
+        if tracked.is_some_and(|t| Some(t) != held) || (held != self.found_rows && !owed) {
             counters.verify_mismatch.fetch_add(1, Ordering::Relaxed);
             return Err(other("FOUND_ROWS differs after switch"));
         }
@@ -4117,9 +4202,10 @@ mod tests {
         let l1 = log1.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(l1, b"EBEEECM");
         assert_eq!(r.counters.switch_dial.load(Ordering::Relaxed), 1);
-        // The first return restores the zero count replaced by SHOW on dial.
-        assert_eq!(r.counters.switch_delta.load(Ordering::Relaxed), 1);
-        assert_eq!(r.counters.switch_warm.load(Ordering::Relaxed), 2);
+        // The count SHOW left on the dial target is owed, not sent: no
+        // statement here reads FOUND_ROWS().
+        assert_eq!(r.counters.switch_delta.load(Ordering::Relaxed), 0);
+        assert_eq!(r.counters.switch_warm.load(Ordering::Relaxed), 3);
         Ok(())
     }
 
@@ -5003,6 +5089,32 @@ mod tests {
                         let cur_fr = found_rows;
                         send_row(&mut conn, &[&cur_fr.to_string()]).await?;
                         found_rows = 1;
+                    } else if let Some(rest) = up.strip_prefix("SELECT MOCK_FAIL_AFTER ") {
+                        // Rows, then an error. Like TiDB, LastFoundRows stays.
+                        let n = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|w| w.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        conn.write(&[1]).await?;
+                        conn.write(b"\x03def\0\0\0\x01v\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0")
+                            .await?;
+                        for idx in 0..n {
+                            let v = idx.to_string();
+                            let mut row = Vec::new();
+                            wire::put_lenenc_int(&mut row, v.len() as u64);
+                            row.extend_from_slice(v.as_bytes());
+                            conn.write(&row).await?;
+                        }
+                        conn.send(&wire::err_packet(
+                            1317,
+                            b"70100",
+                            "Query execution was interrupted",
+                        ))
+                        .await?;
+                    } else if up.starts_with("SELECT MOCK_FAIL ") {
+                        conn.send(&wire::err_packet(1105, b"HY000", "mock failure"))
+                            .await?;
                     } else if let Some(rest) = up.strip_prefix("SELECT MOCK_ROWS ") {
                         let n = rest
                             .split_whitespace()
@@ -7682,6 +7794,35 @@ mod tests {
         Ok(())
     }
 
+    /// Runs a statement whose first reply must be an error.
+    async fn expect_err(cli: &mut PacketConn, sql: &str) -> io::Result<()> {
+        let p = command(cli, &query_packet(sql.as_bytes())).await?;
+        if wire::kind(&p) == PacketKind::Err {
+            Ok(())
+        } else {
+            Err(other(format!("{sql}: expected an error")))
+        }
+    }
+
+    /// Runs a query that sends `rows` rows and then fails.
+    async fn expect_err_after_rows(cli: &mut PacketConn, sql: &str, rows: usize) -> io::Result<()> {
+        let first = command(cli, &query_packet(sql.as_bytes())).await?;
+        if wire::kind(&first) != PacketKind::Data {
+            return Err(other(format!("{sql}: {}", err_text(&first))));
+        }
+        cli.read().await?; // column definition
+        for _ in 0..rows {
+            let row = cli.read().await?;
+            assert_ne!(row.first(), Some(&0xfe), "premature EOF for {sql}");
+        }
+        let last = cli.read().await?;
+        if wire::kind(&last) == PacketKind::Err {
+            Ok(())
+        } else {
+            Err(other(format!("{sql}: expected an error after {rows} rows")))
+        }
+    }
+
     async fn query_n_rows(cli: &mut PacketConn, sql: &str, want: usize) -> io::Result<()> {
         let first = command(cli, &query_packet(sql.as_bytes())).await?;
         if wire::kind(&first) != PacketKind::Data {
@@ -7698,7 +7839,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn found_rows_refusal_keeps_the_source_before_sending_dml() -> io::Result<()> {
+    async fn found_rows_catch_up_failure_ends_the_session() -> io::Result<()> {
         for (a, b, txn) in [(31000, 31100, false), (31200, 31300, true)] {
             let (log_a, log_b) = (new_log(), new_log());
             let addr_a = spawn_state_backend(a, Arc::clone(&log_a), None).await?;
@@ -7709,27 +7850,31 @@ mod tests {
             let mut cli = connect_client(proxy).await?;
             query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
             query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
-            // The setup probe succeeded, but the real SET is rejected.
+            // The setup probe succeeded, but the catch-up SET fails.
             set_mock_knob(&MOCK_NO_FOUND_ROWS_VAR, b);
             if txn {
                 expect_ok(&mut cli, "BEGIN").await?;
             }
             expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
-            expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
-            if txn {
-                expect_ok(&mut cli, "COMMIT").await?;
-            }
-            quit(cli, task).await;
+            // The reader behind the failed SET may have read B's own count,
+            // so the client must not get its result.
+            assert!(
+                expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()")
+                    .await
+                    .is_err()
+            );
+            let Err(error) = task.await.map_err(io::Error::other)? else {
+                return Err(other("session continued after a failed catch-up"));
+            };
+            assert!(
+                error.to_string().contains("FOUND_ROWS() catch-up failed"),
+                "{error}"
+            );
             assert!(logged_in_order(
                 &log_b,
-                &["SET SESSION tidb_one_found_rows = 3"]
+                &["UPDATE t2 SET v = 1", "SET SESSION tidb_one_found_rows = 3"]
             ));
-            assert!(!logged(&log_b).iter().any(|s| s.contains("UPDATE t2")));
-            assert!(!logged(&log_a).iter().any(|s| s.contains("ROLLBACK")));
-            assert!(logged_in_order(
-                &log_a,
-                &["UPDATE t2 SET v = 1", "wrote_found_rows=3"]
-            ));
+            assert!(!logged(&log_a).iter().any(|l| l.contains("UPDATE t2")));
         }
         Ok(())
     }
@@ -7763,7 +7908,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn found_rows_are_synced_before_the_first_statement() -> io::Result<()> {
+    async fn found_rows_catch_up_waits_for_a_reader() -> io::Result<()> {
         let (log_a, log_b) = (new_log(), new_log());
         let addr_a = spawn_state_backend(17500, Arc::clone(&log_a), None).await?;
         let addr_b = spawn_state_backend(17600, Arc::clone(&log_b), None).await?;
@@ -7771,34 +7916,42 @@ mod tests {
         seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
         let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
         let mut cli = connect_client(proxy).await?;
-        let set_on_b = || {
-            logged(&log_b)
+        let sets = |log: &CmdLog| {
+            logged(log)
                 .iter()
                 .filter(|l| l.contains("set_found_rows="))
                 .count()
         };
 
-        // A SET between the UPDATE and the reader would clobber ROW_COUNT()
-        // and warnings. Even a non-reader must see a synchronized target.
+        // B holds 2, the session 3: statements that do not read FOUND_ROWS()
+        // switch to B without setting it. Failed statements, with or without
+        // rows, leave the count on both sides, so B still owes it.
         query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
         query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
         expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+        expect_err(&mut cli, "SELECT MOCK_FAIL FROM t2").await?;
+        expect_err_after_rows(&mut cli, "SELECT MOCK_FAIL_AFTER 2 FROM t2", 2).await?;
         expect_ok(&mut cli, "UPDATE t2 SET v = 2 WHERE id = 1").await?;
-        assert_eq!(set_on_b(), 1);
+        assert_eq!(sets(&log_b), 0);
+        // The first reader gets it in the same write.
+        expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+        assert_eq!(sets(&log_b), 1);
         assert!(logged_in_order(
             &log_b,
-            &["set_found_rows=3", "UPDATE t2 SET v = 1"]
+            &[
+                "UPDATE t2 SET v = 2",
+                "set_found_rows=3",
+                "wrote_found_rows=3"
+            ]
         ));
-        expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
-        assert_eq!(set_on_b(), 1);
 
-        // The next switch must also be safe if the SELECT fails.
+        // A result set read on B makes B current again: nothing to set.
         query_n_rows(&mut cli, "SELECT MOCK_ROWS 4 FROM t1", 4).await?;
         query_n_rows(&mut cli, "SELECT MOCK_ROWS 1 FROM t2", 1).await?;
         expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
         quit(cli, task).await;
 
-        assert_eq!(set_on_b(), 2);
+        assert_eq!(sets(&log_b), 1);
         let writes: Vec<String> = logged(&log_b)
             .into_iter()
             .filter(|l| l.contains("wrote_found_rows="))
@@ -7806,24 +7959,16 @@ mod tests {
         assert_eq!(writes.len(), 2, "{writes:?}");
         assert!(writes[0].ends_with("wrote_found_rows=3"), "{writes:?}");
         assert!(writes[1].ends_with("wrote_found_rows=1"), "{writes:?}");
-        // A already has 3 on the second return. Equal counts cost no SET.
-        assert_eq!(
-            logged(&log_a)
-                .iter()
-                .filter(|l| l.contains("set_found_rows="))
-                .count(),
-            1
-        );
-        assert_eq!(r.counters.switch_delta.load(Ordering::Relaxed), 3);
-        assert_eq!(r.counters.switch_warm.load(Ordering::Relaxed), 1);
-        assert_eq!(r.counters.switch_round_trips.load(Ordering::Relaxed), 4 + 3);
+        assert_eq!(sets(&log_a), 0);
+        // No switch waited for a count.
+        assert_eq!(r.counters.switch_delta.load(Ordering::Relaxed), 0);
         Ok(())
     }
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn found_rows_preserved_across_warm_migrate_handoff_and_verify() -> io::Result<()> {
-        // Servers with `tidb_one_found_rows` get the value in one round trip;
+        // Servers with `tidb_one_found_rows` get the value in catch-ups;
         // older ones through `SHOW SESSION_STATES` + `SET SESSION_STATES`.
         for (verify_states, found_rows_var) in
             [(false, true), (true, true), (false, false), (true, false)]
@@ -7940,7 +8085,7 @@ mod tests {
             if found_rows_var {
                 assert!(
                     catch_ups >= 3,
-                    "B must receive FOUND_ROWS() before switching (verify={verify_states}): {catch_ups}"
+                    "B must get FOUND_ROWS() in catch-ups (verify={verify_states}): {catch_ups}"
                 );
             } else {
                 assert_eq!(catch_ups, 0, "an older server has no tidb_one_found_rows");
