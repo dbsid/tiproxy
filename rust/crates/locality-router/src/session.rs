@@ -4,10 +4,27 @@
 //! One client session with transaction-level backend routing.
 //!
 //! The client authenticates against one backend. TLS is negotiated independently
-//! on each hop. At each transaction boundary the first statement
-//! of the next transaction picks the backend next to the Region leader of its
-//! first table (by primary-key Region, else the table's affinity leader). A
-//! `BEGIN` is held until that statement arrives.
+//! on each hop. At a transaction boundary the router can choose a backend near
+//! the first table's Region leader when the command already identifies that
+//! table. A standalone `BEGIN` runs immediately on the current backend, so
+//! the client gets its own result and `TiDB` takes the snapshot when `BEGIN`
+//! runs.
+//!
+//! # Transaction handoff
+//!
+//! An explicit transaction is routed by its first statement. With
+//! `tidb_one_txn_handoff = ON`, `TiDB` reports the start TS of the transaction
+//! in the OK packet of `BEGIN`. When the first statement belongs on another
+//! backend, the router moves the empty transaction there: it sends
+//! `SET SESSION tidb_one_txn_start_ts = <start TS>`, the `BEGIN` and the
+//! statement in one write, so the transaction keeps its snapshot, and rolls
+//! back the empty transaction it left. While a start TS is armed `TiDB` runs
+//! nothing but that `BEGIN`, so the statement never runs outside the
+//! transaction. When the move fails the statement runs where the transaction
+//! began (starting it there again at the same TS if it was already rolled
+//! back), and the session ends if even that fails. The target needs no extra
+//! round trip when it is warm; otherwise the empty transaction is rolled back
+//! first, because `SHOW SESSION_STATES` refuses an open transaction.
 //!
 //! # Session state
 //!
@@ -16,7 +33,7 @@
 //! versions:
 //!
 //! * **Durable state** (everything `SHOW SESSION_STATES` carries: variables,
-//!   current database, text-protocol prepared statements, sequences, ...)
+//!   current database, prepared statements, sequences, ...)
 //!   has a version. With tidb-one session tracking
 //!   (`tidb_one_session_track = ON`) `TiDB` reports in the server status of each
 //!   response whether the statement may have changed it; otherwise the
@@ -27,15 +44,21 @@
 //! * **`LAST_INSERT_ID()`** is reported by tracking in the OK packet; a
 //!   connection that is behind gets `DO LAST_INSERT_ID(n)` in the same write
 //!   as the next statement (no extra round trip).
-//! * **Binary-protocol prepared statements** are owned by the router: it gives
-//!   the client its own statement IDs and prepares a statement on a backend
-//!   the first time it executes there.
+//! * **`FOUND_ROWS()`** survives DML, errors and transaction boundaries. A
+//!   warm target with a different count must confirm the update before the
+//!   first client command. Delaying SET until a reader would overwrite the
+//!   previous statement's affected rows and warnings. Older servers use
+//!   metadata-only `SET SESSION_STATES` instead of `tidb_one_found_rows`.
+//! * **Binary-protocol prepared statements** have router-assigned client IDs.
+//!   The router installs the session without handles, then prepares original
+//!   SQL bytes in their saved parser contexts and maps the new backend IDs.
+//!   The next execute supplies parameter types if needed.
 //! * **Unmigratable state** (temporary tables, advisory locks, `LOCK TABLES`,
 //!   a pending `SET TRANSACTION`, which any catch-up statement would consume)
 //!   is reported by tracking and pins the session to its connection.
-//! * Values that describe the previous statement (`ROW_COUNT()`,
-//!   `FOUND_ROWS()`, warnings) are not migrated; a statement that reads them
-//!   does not switch backends.
+//! * Other values that describe the previous statement (`ROW_COUNT()`,
+//!   warnings) are not migrated; a statement that reads them does not switch
+//!   backends.
 //!
 //! `KILL` with any connection ID of a routed session is rewritten to the
 //! connection that runs the session now (see `kill.rs`).
@@ -45,6 +68,9 @@
 //! while the client is idle. A session that cannot move (open transaction,
 //! unmigratable state) stays until it can, or until the backend goes away.
 
+mod prepare;
+
+use prepare::PrepareContext;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
@@ -68,10 +94,30 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const CLASSIFY_CACHE_LIMIT: usize = 512;
 const MAX_PIPELINE_PACKETS: usize = 32;
 const MAX_PIPELINE_BYTES: usize = 32 * 1024;
+/// First and longest wait before a session tries again to switch to a backend
+/// where the switch failed (for example `SET SESSION_STATES` refused the
+/// states because a prepared statement's table was dropped).
+const SWITCH_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const SWITCH_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Most missing prepared statements a switch prepares on a warm target
+/// instead of migrating the session.
+const MAX_LAZY_PREPARE: usize = 16;
+/// Maximum `COM_STMT_PREPARE` packets pipelined per flush during full statement
+/// restoration so sessions with hundreds of open statements never risk filling
+/// both directions of TCP socket buffers before reading prepare responses.
+const PREPARE_BATCH_LIMIT: usize = 64;
+/// `BackendConn::synced` of a connection that holds none of the session
+/// state (`durable_version` starts at 0 and only grows).
+const NEVER_SYNCED: u64 = u64::MAX;
+
+/// Whether the server has `tidb_one_found_rows`, without changing
+/// `FOUND_ROWS()`; pipelined with other setup commands.
+const FOUND_ROWS_PROBE: &[u8] = b"SET SESSION tidb_one_found_rows = @@tidb_one_found_rows";
 
 /// `ER_UNKNOWN_STMT_HANDLER`.
 const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
 /// `ER_SP_CURSOR_NOT_OPEN`.
+#[cfg(test)]
 const ER_SP_CURSOR_NOT_OPEN: u16 = 1326;
 const ENABLE_TRACKING: &[u8] = b"\x03SET SESSION tidb_one_session_track = ON";
 
@@ -102,10 +148,19 @@ struct BackendConn {
     conn_id: u32,
     /// tidb-one session tracking is on for this connection.
     tracking: bool,
+    /// tidb-one transaction handoff (`tidb_one_txn_handoff`) is on for this
+    /// connection.
+    handoff: bool,
     /// `Session::durable_version` this connection is in sync with.
     synced: u64,
+    /// Effective parser inputs read on this connection at `synced`.
+    parse_context: Option<Arc<PrepareContext>>,
     /// `LAST_INSERT_ID()` of this connection, if known.
     lii: Option<u64>,
+    /// `FOUND_ROWS()` (`LastFoundRows`) of this connection, if known.
+    found_rows: Option<u64>,
+    /// The server has `tidb_one_found_rows`, so row counts take one round trip.
+    found_rows_var: bool,
     /// `Session::option_version` this connection has applied.
     option_synced: u64,
     /// Client statement ID → statement ID on this connection.
@@ -151,8 +206,12 @@ impl BackendConn {
             status,
             conn_id,
             tracking: false,
+            handoff: false,
             synced: 0,
+            parse_context: None,
             lii: Some(0),
+            found_rows: Some(0),
+            found_rows_var: false,
             option_synced: 0,
             stmt_ids: HashMap::new(),
             typed: HashSet::new(),
@@ -169,10 +228,20 @@ impl BackendConn {
 
 /// A binary-protocol prepared statement, owned by the router.
 struct Stmt {
+    /// The server's effective parser inputs at PREPARE. A missing snapshot
+    /// pins this handle to its existing connection.
+    context: Option<Arc<PrepareContext>>,
+    /// Routing hint only. Never use this in place of the actual database.
+    db: Option<String>,
+    /// The prepared SQL.
     sql: Vec<u8>,
+    /// Only statements of this version can take the lazy path, after
+    /// comparing the target parser context (see `Session::warm_target`).
+    version: u64,
     /// Classification of the prepared SQL.
     entry: Arc<Classified>,
     num_params: usize,
+    num_columns: usize,
     /// Parameter types from the last `COM_STMT_EXECUTE` that sent them.
     types: Option<Vec<u8>>,
 }
@@ -191,25 +260,44 @@ struct Observed {
     lii_unknown: bool,
     /// Last-insert-id field of the last OK packet (for untracked backends).
     header_lii: u64,
+    /// Start TS of the transaction a `BEGIN` started (transaction handoff).
+    start_ts: Option<u64>,
+    /// Sticky across every result of one command, even if its last packet
+    /// is an OK advertising another start TS.
+    multiple_or_non_ok: bool,
+    /// Sticky `SERVER_MORE_RESULTS_EXISTS` across intermediate frames.
+    more_results: bool,
+    /// Row count of a single completed result set (`PacketKind::Data` -> `Eof`).
+    found_rows: Option<u64>,
+    /// Set when `LastFoundRows` cannot be proven from wire packets alone
+    /// (cursors, `LOCAL INFILE`, mid-stream errors, or multi-result batches).
+    found_rows_uncertain: bool,
     err: bool,
 }
 
-/// What an internal (router-issued) command expects as its response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Expect {
-    /// One OK / EOF / ERR packet.
-    Ok,
-    /// The held `BEGIN`: an error is the client's reply.
-    Begin,
-    /// A `COM_STMT_PREPARE` for this client statement ID.
-    Prepare(u32),
+/// An empty explicit transaction that may move to the backend of its first
+/// statement (see the module documentation).
+#[derive(Debug, Clone, Copy)]
+struct Handoff {
+    start_ts: u64,
+    /// Starts the same kind of transaction (`Classified::handoff_begin`).
+    begin: &'static str,
 }
 
-struct Internal {
-    pkt: Vec<u8>,
-    expect: Expect,
-    /// Its response must be read before anything after it is sent.
-    barrier: bool,
+/// Only a target failure permits falling back to the current connection.
+/// An incomplete probe or failed restore on the source ends the session.
+enum SwitchError {
+    Source(io::Error),
+    Target(io::Error),
+}
+
+/// Outcome of `COM_RESET_CONNECTION` + `SET SESSION_STATES` on an open connection.
+enum Apply {
+    Applied(bool),
+    /// The reset failed: the connection must be replaced.
+    ResetRefused,
+    /// The server refused the session states; a new connection would too.
+    Rejected(String),
 }
 
 /// A routed client session.
@@ -227,15 +315,16 @@ pub struct Session {
     durable_version: u64,
     /// `LAST_INSERT_ID()` of the session, when tracking reports it.
     lii: Option<u64>,
+    /// `FOUND_ROWS()` (`LastFoundRows`) of the logical session, when provable.
+    found_rows: Option<u64>,
     /// The session holds unmigratable state (reported by tracking, or inferred
     /// locally for one-shot transaction settings when tracking is disabled).
     blocked: bool,
     stmts: HashMap<u32, Stmt>,
+    /// SQL PREPARE handles do not appear in `stmts`. Clear only from an
+    /// authoritative snapshot or after a successful reset.
+    maybe_named: bool,
     next_stmt_id: u32,
-    /// Held `BEGIN` as a `COM_QUERY` packet, and whether it has no options.
-    pending_begin: Option<(Vec<u8>, bool)>,
-    /// Catch-up commands for `cur`, sent before the next statement.
-    prelude: Vec<Internal>,
     /// Compare session states with this connection before the next statement.
     verify_from: Option<usize>,
     /// Client statement IDs with accumulated `COM_STMT_SEND_LONG_DATA` on `cur`.
@@ -254,6 +343,11 @@ pub struct Session {
     drain_rx: watch::Receiver<u64>,
     /// Reusable packet buffer for relaying backend responses without per-packet allocation.
     relay_buf: Vec<u8>,
+    /// The `BEGIN` just run on `cur` started an empty transaction that may
+    /// move with its first statement.
+    pending_handoff: Option<Handoff>,
+    /// Backends a switch to failed: retry after, and the last wait.
+    backoff: HashMap<String, (Instant, Duration)>,
 }
 
 fn other(msg: impl Into<String>) -> io::Error {
@@ -323,6 +417,13 @@ fn query_packet(sql: &[u8]) -> Vec<u8> {
 fn stmt_id(pkt: &[u8]) -> Option<u32> {
     pkt.get(1..5)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// A `COM_STMT_CLOSE` / `COM_STMT_RESET` style packet for statement `id`.
+fn stmt_packet_for(command: u8, id: u32) -> Vec<u8> {
+    let mut p = vec![command];
+    p.extend_from_slice(&id.to_le_bytes());
+    p
 }
 
 fn set_stmt_id(pkt: &mut [u8], id: u32) {
@@ -465,11 +566,11 @@ impl Session {
             cur: 0,
             durable_version: 0,
             lii: Some(0),
+            found_rows: Some(0),
             blocked: false,
             stmts: HashMap::new(),
+            maybe_named: false,
             next_stmt_id: 1,
-            pending_begin: None,
-            prelude: Vec::new(),
             verify_from: None,
             long_data: HashSet::new(),
             open_cursors: HashSet::new(),
@@ -481,6 +582,8 @@ impl Session {
             client_conn_id: g.conn_id,
             drain_rx,
             relay_buf: Vec::with_capacity(4096),
+            pending_handoff: None,
+            backoff: HashMap::new(),
         };
         s.enable_tracking(0).await?;
         Ok(Some(s))
@@ -497,27 +600,44 @@ impl Session {
         if !self.router.options.session_track {
             return Ok(());
         }
-        let with_group = query_packet(
-            format!(
-                "SET SESSION tidb_one_session_track = ON, tidb_one_session_group = {}",
-                self.client_conn_id
-            )
-            .as_bytes(),
+        let group = format!(
+            "SET SESSION tidb_one_session_track = ON, tidb_one_session_group = {}",
+            self.client_conn_id
         );
-        let b = &mut self.backends[i];
-        b.conn.reset_seq();
-        b.conn.send(&with_group).await?;
-        let mut p = b.conn.read().await?;
-        if wire::kind(&p) != PacketKind::Ok {
-            b.conn.reset_seq();
-            b.conn.send(ENABLE_TRACKING).await?;
-            p = b.conn.read().await?;
+        let mut attempts = Vec::with_capacity(3);
+        if self.router.options.txn_handoff {
+            attempts.push((
+                query_packet(format!("{group}, tidb_one_txn_handoff = ON").as_bytes()),
+                true,
+            ));
         }
-        b.tracking = wire::kind(&p) == PacketKind::Ok;
-        if b.tracking {
-            let s = wire::ok_status(&p).unwrap_or(b.status) & !status::TIDB_ONE_MASK;
-            wire::set_terminator_status(&mut p, true, s);
-            b.status = s;
+        attempts.push((query_packet(group.as_bytes()), false));
+        attempts.push((ENABLE_TRACKING.to_vec(), false));
+        let b = &mut self.backends[i];
+        b.tracking = false;
+        b.handoff = false;
+        b.found_rows_var = false;
+        let mut probe = true;
+        for (pkt, handoff) in attempts {
+            b.conn.reset_seq();
+            if probe {
+                b.conn.write(&pkt).await?;
+                b.conn.reset_seq();
+                b.conn.send(&query_packet(FOUND_ROWS_PROBE)).await?;
+            } else {
+                b.conn.send(&pkt).await?;
+            }
+            let p = b.conn.read().await?;
+            if probe {
+                probe = false;
+                b.found_rows_var = wire::kind(&b.conn.read().await?) == PacketKind::Ok;
+            }
+            if wire::kind(&p) == PacketKind::Ok {
+                b.tracking = true;
+                b.handoff = handoff;
+                b.status = wire::ok_status(&p).unwrap_or(b.status) & !status::TIDB_ONE_MASK;
+                break;
+            }
         }
         Ok(())
     }
@@ -536,6 +656,7 @@ impl Session {
 
     /// The durable session state changed on `cur`.
     fn bump_durable(&mut self) {
+        self.backends[self.cur].parse_context = None;
         self.durable_version += 1;
         self.backends[self.cur].synced = self.durable_version;
     }
@@ -623,12 +744,13 @@ impl Session {
     }
 
     async fn on_other(&mut self, pkt: &[u8], command: u8) -> io::Result<()> {
-        if command != cmd::PING && !self.flush_begin_or_reply().await? {
-            return Ok(());
-        }
         self.forward(pkt).await?;
         let ok = match command {
-            cmd::FIELD_LIST => self.relay_until_eof().await?,
+            cmd::FIELD_LIST => {
+                self.found_rows = None;
+                self.backends[self.cur].found_rows = None;
+                self.relay_until_eof().await?
+            }
             _ => self.relay_one().await?,
         };
         if !ok {
@@ -663,15 +785,20 @@ impl Session {
     /// connection in `TiDB` and are preserved.
     fn reset_router_state(&mut self) {
         self.stmts.clear();
+        self.maybe_named = false;
         for b in &mut self.backends {
+            b.parse_context = None;
             b.stmt_ids.clear();
             b.typed.clear();
         }
         self.long_data.clear();
         self.open_cursors.clear();
         self.lii = Some(0);
+        self.found_rows = Some(0);
         self.backends[self.cur].lii = Some(0);
+        self.backends[self.cur].found_rows = Some(0);
         self.blocked = false;
+        self.pending_handoff = None;
         self.bump_durable();
     }
 
@@ -697,12 +824,13 @@ impl Session {
     fn route(
         &self,
         c: &Classified,
+        db: Option<&str>,
         exec: Option<&[Option<RouteVal<'_>>]>,
     ) -> (Option<String>, Reason) {
         let Some((tdb, table)) = &c.table else {
             return (None, Reason::Default);
         };
-        if tdb.is_none() && self.db.is_none() && c.join_tables.iter().all(|(d, _)| d.is_none()) {
+        if tdb.is_none() && db.is_none() && c.join_tables.iter().all(|(d, _)| d.is_none()) {
             return (None, Reason::Default);
         }
         let utf8_client = is_utf8_collation(self.hs.collation);
@@ -727,7 +855,7 @@ impl Session {
             joins.push((jdb.as_deref(), jt.as_str()));
         }
         self.router.route_statement(
-            self.db.as_deref(),
+            db,
             (tdb.as_deref(), table.as_str()),
             joins.as_slice(),
             named.as_slice(),
@@ -747,11 +875,7 @@ impl Session {
             }
         }
         let cur_addr = self.backends[self.cur].addr.clone();
-        if !self.router.is_draining(&cur_addr)
-            || !self.at_boundary()
-            || self.blocked
-            || !self.prelude.is_empty()
-        {
+        if !self.router.is_draining(&cur_addr) || !self.at_boundary() || self.blocked {
             return Ok(());
         }
         let Some(target) = self.router.pick_open() else {
@@ -760,7 +884,7 @@ impl Session {
         // Refresh a warm target before releasing `cur_addr` so its server-side
         // `wait_timeout` is reset to now and a target that already closed is
         // redialed while `cur_addr` still holds the session state.
-        self.switch_to_inner(Some(target), false, true).await;
+        self.switch_to_inner(Some(target), false, true).await?;
         if self.backends[self.cur].addr != cur_addr
             && let Some(old) = self.backends.iter().position(|b| b.addr == cur_addr)
         {
@@ -795,8 +919,8 @@ impl Session {
     }
 
     /// Moves the session to `addr` if it is not already there and may move.
-    async fn switch_to(&mut self, addr: Option<String>, prev_dependent: bool) {
-        self.switch_to_inner(addr, prev_dependent, false).await;
+    async fn switch_to(&mut self, addr: Option<String>, prev_dependent: bool) -> io::Result<()> {
+        self.switch_to_inner(addr, prev_dependent, false).await
     }
 
     async fn switch_to_inner(
@@ -804,25 +928,31 @@ impl Session {
         addr: Option<String>,
         prev_dependent: bool,
         refresh_warm: bool,
-    ) {
-        let Some(addr) = addr else { return };
+    ) -> io::Result<()> {
+        let Some(addr) = addr else { return Ok(()) };
         if self.backends[self.cur].addr == addr {
-            return;
+            return Ok(());
         }
         let counters = &self.router.counters;
         if self.blocked || self.is_sticky() {
             counters.switch_pinned.fetch_add(1, Ordering::Relaxed);
-            return;
+            return Ok(());
         }
         if prev_dependent {
             counters
                 .switch_prev_dependent
                 .fetch_add(1, Ordering::Relaxed);
-            return;
+            return Ok(());
+        }
+        if self.backing_off(&addr) {
+            counters.switch_backoff.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
         }
         let start = Instant::now();
         match self.sync_to(&addr, refresh_warm).await {
-            Ok((i, kind)) => {
+            Ok(None) => self.skip_prepare_move(),
+            Ok(Some((i, kind))) => {
+                self.backoff.remove(&addr);
                 // Read `self.cur` after `sync_to` in case retiring a dead slot
                 // before `self.cur` shifted its index.
                 let from = self.cur;
@@ -830,26 +960,13 @@ impl Session {
                 // it (an idle drain move, then a switch) still owes its
                 // catch-up; comparing its states would report that.
                 let from_behind = self.catch_up_needed(from);
-                self.cur = i;
-                let b = &self.backends[i];
-                self.handle.set_current(&b.addr, b.conn_id);
-                let counters = &self.router.counters;
-                let (counter, trips) = match kind {
-                    SwitchKind::Warm => (&counters.switch_warm, 0),
-                    SwitchKind::Delta => (&counters.switch_delta, 0),
-                    SwitchKind::Migrate => (&counters.switch_migrate, 2),
-                    SwitchKind::Dial => (&counters.switch_dial, 4),
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-                counters
-                    .switch_round_trips
-                    .fetch_add(trips, Ordering::Relaxed);
-                counters.switch_seconds[kind as usize].observe(start.elapsed());
+                self.enter(i, kind, start);
                 if self.router.options.verify_session_states && !from_behind {
                     self.verify_from = Some(from);
                 }
             }
-            Err(e) => {
+            Err(SwitchError::Source(e)) => return Err(e),
+            Err(SwitchError::Target(e)) => {
                 eprintln!(
                     "locality-router: switch to {addr} failed, staying on {}: {e}",
                     self.backends[self.cur].addr
@@ -858,86 +975,387 @@ impl Session {
                     .counters
                     .switch_failed
                     .fetch_add(1, Ordering::Relaxed);
+                self.back_off(&addr);
             }
         }
+        Ok(())
+    }
+
+    /// Makes connection `i` current after a switch of `kind` that began at
+    /// `start`.
+    fn enter(&mut self, i: usize, kind: SwitchKind, start: Instant) {
+        self.cur = i;
+        let b = &self.backends[i];
+        self.handle.set_current(&b.addr, b.conn_id);
+        let counters = &self.router.counters;
+        let (counter, trips) = match kind {
+            SwitchKind::Warm => (&counters.switch_warm, 0),
+            SwitchKind::Delta => (&counters.switch_delta, 0),
+            SwitchKind::Migrate => (&counters.switch_migrate, 2),
+            SwitchKind::Dial => (&counters.switch_dial, 4),
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        counters
+            .switch_round_trips
+            .fetch_add(trips, Ordering::Relaxed);
+        counters.switch_seconds[kind as usize].observe(start.elapsed());
+    }
+
+    /// Whether a switch to `addr` failed recently enough to skip it.
+    fn backing_off(&self, addr: &str) -> bool {
+        self.backoff
+            .get(addr)
+            .is_some_and(|(until, _)| Instant::now() < *until)
+    }
+
+    /// Records a failed switch to `addr`: the session does not try again for
+    /// `SWITCH_BACKOFF_MIN`, doubling up to `SWITCH_BACKOFF_MAX` while it
+    /// keeps failing. Without it every statement for `addr` would repeat the
+    /// failed switch (a `SHOW SESSION_STATES`, a reset and a redial).
+    fn back_off(&mut self, addr: &str) {
+        let wait = self.backoff.get(addr).map_or(SWITCH_BACKOFF_MIN, |(_, w)| {
+            (*w * 2).min(SWITCH_BACKOFF_MAX)
+        });
+        self.backoff
+            .insert(addr.to_owned(), (Instant::now() + wait, wait));
     }
 
     /// Brings the connection to `addr` in sync with the session, opening or
     /// replacing it if needed. Lightweight catch-up (`LAST_INSERT_ID()`,
-    /// `COM_SET_OPTION`) is computed at send time (`queue_catch_up`) rather
+    /// `COM_SET_OPTION`) is computed at send time (`take_catch_up`) rather
     /// than queued here so it stays bound to the connection that actually runs
     /// the next command. With `refresh_warm`, an already-synced idle target is
     /// pinged first to confirm liveness and reset its server-side idle timeout.
-    async fn sync_to(&mut self, addr: &str, refresh_warm: bool) -> io::Result<(usize, SwitchKind)> {
-        let mut existing = self.backends.iter().position(|b| b.addr == addr);
-        let tracking = self.backends[self.cur].tracking;
-        // A connection the server closed while it sat idle (`wait_timeout`,
-        // which the session states carry to every connection, or a restart)
-        // must not get the statement: the write would succeed, the read fail,
-        // and the client lose its session. Replace it with a new one.
-        let mut stale = existing.is_some_and(|i| !self.backends[i].conn.is_idle_open());
-        if let Some(i) = existing
-            && !stale
-            && self.backends[i].synced == self.durable_version
-            && !self.backends[i].in_trans()
-            && (self.lii.is_some() || !tracking)
+    async fn sync_to(
+        &mut self,
+        addr: &str,
+        refresh_warm: bool,
+    ) -> Result<Option<(usize, SwitchKind)>, SwitchError> {
+        if self.stmts.values().any(|st| st.context.is_none()) {
+            return Ok(None);
+        }
+        if let Some(r) = self
+            .warm_target(addr, refresh_warm)
+            .await
+            .map_err(SwitchError::Target)?
         {
-            if refresh_warm && !self.ping_backend(i).await {
-                stale = true;
-            } else {
-                let delta = self.catch_up_needed(i);
-                return Ok((
-                    i,
-                    if delta {
-                        SwitchKind::Delta
-                    } else {
-                        SwitchKind::Warm
-                    },
-                ));
-            }
+            return Ok(Some(r));
         }
-        if stale {
-            self.router
-                .counters
-                .stale_conns
-                .fetch_add(1, Ordering::Relaxed);
-            if let Some(i) = existing.take() {
+        self.migrate_to(addr).await
+    }
+
+    /// The first command can retain the old count even if it is a SELECT
+    /// that fails. Establish the invariant before any statement can be sent,
+    /// including an entire batch of pipelined executes.
+    async fn warm_target(
+        &mut self,
+        addr: &str,
+        refresh_warm: bool,
+    ) -> io::Result<Option<(usize, SwitchKind)>> {
+        let Some(i) = self.warm_candidate(addr, refresh_warm).await else {
+            return Ok(None);
+        };
+        let mut delta = self.catch_up_needed(i);
+        if let Some(want) = self.found_rows
+            && self.backends[i].found_rows != Some(want)
+        {
+            if let Err(e) = self.sync_backend_found_rows(i, want).await {
                 self.retire_backend(i, false).await;
+                return Err(e);
+            }
+            delta = true;
+        }
+        Ok(Some((
+            i,
+            if delta {
+                SwitchKind::Delta
+            } else {
+                SwitchKind::Warm
+            },
+        )))
+    }
+
+    /// The connection to `addr`, if it can take the session without
+    /// resetting: it is in sync with the durable state and has
+    /// every live prepared statement, or misses only statements prepared at
+    /// the current durable version, which it prepares by their SQL (it then
+    /// has the current database they were prepared in). A connection the
+    /// server closed while it sat idle (`wait_timeout`, which the session
+    /// states carry to every connection, or a restart) must not get the
+    /// statement: the write would succeed, the read fail, and the client lose
+    /// its session. It is retired here, and the caller opens a new one.
+    async fn warm_candidate(&mut self, addr: &str, refresh_warm: bool) -> Option<usize> {
+        let i = self.backends.iter().position(|b| b.addr == addr)?;
+        if !self.backends[i].conn.is_idle_open() {
+            self.retire_stale(i).await;
+            return None;
+        }
+        let tracking = self.backends[self.cur].tracking;
+        let b = &self.backends[i];
+        if b.synced != self.durable_version
+            || b.in_trans()
+            || (self.lii.is_none() && tracking)
+            || self.found_rows.is_none()
+        {
+            return None;
+        }
+        // PREPARE adds to cur only, CLOSE removes from every backend and
+        // RESET clears all maps. Each idle map is a subset of the live IDs,
+        // so a size check suffices on the hot path.
+        let missing: Vec<u32> = if b.stmt_ids.len() == self.stmts.len() {
+            Vec::new()
+        } else {
+            self.stmts
+                .keys()
+                .filter(|id| !b.stmt_ids.contains_key(id))
+                .copied()
+                .collect()
+        };
+        if missing.len() > MAX_LAZY_PREPARE
+            || missing
+                .iter()
+                .any(|id| self.stmts[id].version != self.durable_version)
+        {
+            return None;
+        }
+        let mut probed = false;
+        if !missing.is_empty() {
+            probed = true;
+            let ctx = match self.prepare_context(i).await {
+                Ok(Some(ctx)) => ctx,
+                Ok(None) => return None,
+                Err(_) => {
+                    self.retire_stale(i).await;
+                    return None;
+                }
+            };
+            if missing
+                .iter()
+                .any(|id| self.stmts[id].context.as_ref() != Some(&ctx))
+            {
+                return None;
+            }
+            match self.prepare_on(i, &missing).await {
+                Ok(true) => {
+                    self.router
+                        .counters
+                        .lazy_prepare
+                        .fetch_add(missing.len() as u64, Ordering::Relaxed);
+                }
+                Ok(false) => return None,
+                Err(_) => {
+                    self.retire_stale(i).await;
+                    return None;
+                }
             }
         }
-        let (states, token) = self.show_session_states(self.cur).await?;
-        let (states, states_lii) = prepare_states(&states)?;
+        if !probed
+            && refresh_warm
+            && self.backends[i].found_rows == self.found_rows
+            && !self.ping_backend(i).await
+        {
+            self.retire_stale(i).await;
+            return None;
+        }
+        Some(i)
+    }
+
+    async fn retire_stale(&mut self, i: usize) {
+        self.router
+            .counters
+            .stale_conns
+            .fetch_add(1, Ordering::Relaxed);
+        self.retire_backend(i, false).await;
+    }
+
+    /// Prepares the client statements `ids` on connection `i` in bounded
+    /// pipelined batches and adds them to its statement map. Returns false if
+    /// one failed or got a different parameter or result count; successful
+    /// ones stay mapped.
+    async fn prepare_on(&mut self, i: usize, ids: &[u32]) -> io::Result<bool> {
+        let deprecate_eof = self.deprecate_eof();
+        let stmts = &self.stmts;
+        let b = &mut self.backends[i];
+        let mut all = true;
+        for chunk in ids.chunks(PREPARE_BATCH_LIMIT) {
+            for id in chunk {
+                let mut pkt = Vec::with_capacity(1 + stmts[id].sql.len());
+                pkt.push(cmd::STMT_PREPARE);
+                pkt.extend_from_slice(&stmts[id].sql);
+                b.conn.reset_seq();
+                b.conn.write(&pkt).await?;
+            }
+            b.conn.flush().await?;
+            for id in chunk {
+                let first = b.conn.read().await?;
+                if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
+                    eprintln!(
+                        "locality-router: prepare on {} failed: {}",
+                        b.addr,
+                        err_text(&first)
+                    );
+                    all = false;
+                    continue;
+                }
+                let backend_id = stmt_id(&first).unwrap_or(0);
+                let ncols = usize::from(u16::from_le_bytes([first[5], first[6]]));
+                let nparams = usize::from(u16::from_le_bytes([first[7], first[8]]));
+                for n in [nparams, ncols] {
+                    for _ in 0..n {
+                        b.conn.read().await?;
+                    }
+                    if n > 0 && !deprecate_eof {
+                        b.conn.read().await?;
+                    }
+                }
+                if nparams != stmts[id].num_params || ncols != stmts[id].num_columns {
+                    b.conn.reset_seq();
+                    b.conn
+                        .send(&stmt_packet_for(cmd::STMT_CLOSE, backend_id))
+                        .await?;
+                    all = false;
+                    continue;
+                }
+                b.stmt_ids.insert(*id, backend_id);
+                b.typed.remove(id);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Copies the session to `addr` with `SHOW SESSION_STATES` on `cur`, then
+    /// `COM_RESET_CONNECTION` + `SET SESSION_STATES` on an open connection or
+    /// a new authenticated one.
+    #[allow(clippy::too_many_lines)]
+    async fn migrate_to(&mut self, addr: &str) -> Result<Option<(usize, SwitchKind)>, SwitchError> {
+        let existing = self.backends.iter().position(|b| b.addr == addr);
+        let tracking = self.backends[self.cur].tracking;
+        let handoff = self.backends[self.cur].handoff;
+        let (raw_states, token) = self.show_session_states(self.cur).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::Unsupported {
+                SwitchError::Target(e)
+            } else {
+                SwitchError::Source(e)
+            }
+        })?;
+        let mut cur_probe: Json = serde_json::from_str(&raw_states)
+            .map_err(|e| SwitchError::Source(other(format!("bad session states: {e}"))))?;
+        let mut states = match live_states(&raw_states, &self.backends[self.cur].stmt_ids) {
+            Ok(s) => s,
+            Err(e) => {
+                self.restore_probe_results_on(self.cur, &mut cur_probe)
+                    .await
+                    .map_err(SwitchError::Source)?;
+                return Err(SwitchError::Target(e));
+            }
+        };
+        self.maybe_named = prepare::has_named(&states);
+        self.db = states
+            .get("current-db")
+            .and_then(Json::as_str)
+            .map(str::to_lowercase);
+        let states_found_rows = states.get("found-rows").and_then(Json::as_u64).unwrap_or(0);
+        self.found_rows = Some(states_found_rows);
+        let current = PrepareContext::read(&states).map(Arc::new);
+        self.backends[self.cur].parse_context.clone_from(&current);
+        if !self.can_restore_prepared() || (!self.stmts.is_empty() && current.is_none()) {
+            self.restore_probe_results_on(self.cur, &mut cur_probe)
+                .await
+                .map_err(SwitchError::Source)?;
+            return Ok(None);
+        }
+        // TiDB decodes prepared statements *before* its session variables.
+        // Never send it live handles to parse in the reset session.
+        if let Some(obj) = states.as_object_mut() {
+            obj.remove("prepared-stmts");
+        }
+        let states_lii = states
+            .get("last-insert-id")
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+        let states_handoff = states
+            .get("sys-vars")
+            .and_then(|sv| sv.get("tidb_one_txn_handoff"))
+            .or_else(|| states.get("handoff"))
+            .and_then(Json::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("on"));
+        let want_handoff = handoff && states_handoff;
+        let states = states.to_string();
         if tracking && self.lii.is_none() {
             // Only `cur` knew it; the session states carry it.
             self.lii = Some(states_lii);
             self.backends[self.cur].lii = Some(states_lii);
         }
-        let (i, kind) = if let Some(i) = existing {
-            if let Ok(true) = self.reset_and_apply(i, &states).await {
-                (i, SwitchKind::Migrate)
-            } else {
-                // The reset was refused or the connection broke: retire the
-                // dead slot before redialing so a failed redial never leaves a
-                // known-dead connection in `self.backends`.
-                self.retire_backend(i, false).await;
-                (
-                    self.dial_and_apply(addr, &token, &states).await?,
-                    SwitchKind::Dial,
-                )
+        let applied = if let Some(i) = existing {
+            match self.reset_and_apply(i, &states, want_handoff).await {
+                Ok(Apply::Applied(h_ok)) => Ok((i, SwitchKind::Migrate, h_ok)),
+                Ok(Apply::Rejected(msg)) => {
+                    // The server refused these states (for example a
+                    // prepared statement whose table was dropped). A new
+                    // connection would refuse them too, so do not redial.
+                    // The reset left this one with a fresh session: keep it
+                    // for a later switch, which resets it again.
+                    let b = &mut self.backends[i];
+                    b.synced = NEVER_SYNCED;
+                    b.lii = None;
+                    b.found_rows = Some(0);
+                    b.stmt_ids.clear();
+                    b.typed.clear();
+                    Err(other(format!("SET SESSION_STATES on {addr}: {msg}")))
+                }
+                Ok(Apply::ResetRefused) | Err(_) => {
+                    // The reset was refused or the connection broke: retire
+                    // the dead slot before redialing so a failed redial never
+                    // leaves a known-dead connection in `self.backends`.
+                    self.retire_backend(i, false).await;
+                    self.dial_and_apply(addr, token.as_deref(), &states, want_handoff)
+                        .await
+                        .map(|(idx, h_ok)| (idx, SwitchKind::Dial, h_ok))
+                }
             }
         } else {
-            (
-                self.dial_and_apply(addr, &token, &states).await?,
-                SwitchKind::Dial,
-            )
+            self.dial_and_apply(addr, token.as_deref(), &states, want_handoff)
+                .await
+                .map(|(idx, h_ok)| (idx, SwitchKind::Dial, h_ok))
+        };
+        let (i, kind, target_handoff) = match applied {
+            Ok(v) => v,
+            Err(e) => {
+                self.restore_probe_results_on(self.cur, &mut cur_probe)
+                    .await
+                    .map_err(SwitchError::Source)?;
+                return Err(SwitchError::Target(e));
+            }
         };
         let b = &mut self.backends[i];
         b.synced = self.durable_version;
         b.lii = Some(states_lii);
+        b.found_rows = Some(states_found_rows);
         b.tracking = tracking;
+        b.handoff = target_handoff;
+        b.parse_context.clone_from(&current);
         b.stmt_ids.clear();
         b.typed.clear();
-        Ok((i, kind))
+        if !self.stmts.is_empty()
+            && let Some(ctx) = current
+        {
+            if let Err(e) = self.restore_prepared(i, &ctx).await {
+                self.router
+                    .counters
+                    .prepare_restore_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                self.retire_backend(i, false).await;
+                self.restore_probe_results_on(self.cur, &mut cur_probe)
+                    .await
+                    .map_err(SwitchError::Source)?;
+                return Err(SwitchError::Target(e));
+            }
+            self.router
+                .counters
+                .prepare_restore_ok
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Some((i, kind)))
     }
 
     /// Sends `COM_PING` to idle connection `i` and checks for an `OK` reply,
@@ -962,7 +1380,7 @@ impl Session {
 
     /// Whether backend `i` is behind on values the session states do not
     /// carry: `LAST_INSERT_ID()` (when tracking reports it) or the last
-    /// `COM_SET_OPTION`.
+    /// `COM_SET_OPTION`. Row counts are synchronized before entering a target.
     fn catch_up_needed(&self, i: usize) -> bool {
         let b = &self.backends[i];
         let tracked = self.backends[self.cur].tracking && b.tracking;
@@ -970,14 +1388,14 @@ impl Session {
             || (self.set_option.is_some() && b.option_synced < self.option_version)
     }
 
-    /// Puts in front of `prelude` the commands that bring the current
+    /// Builds the commands that bring the current
     /// connection up to date (see `catch_up_needed`), and records them as
     /// applied there. They are computed when something is about to be sent
     /// to `cur`, never when a switch happens: a catch-up queued for one
     /// connection must not reach another one after a later switch, be lost
     /// when a switch fails, or be replayed after the client changed the same
     /// value (`COM_SET_OPTION`, `COM_RESET_CONNECTION`, `COM_CHANGE_USER`).
-    fn queue_catch_up(&mut self) {
+    fn take_catch_up(&mut self) -> Vec<Vec<u8>> {
         let cur = self.cur;
         let mut items = Vec::new();
         if self.backends[cur].tracking
@@ -985,62 +1403,58 @@ impl Session {
             && self.backends[cur].lii != Some(v)
         {
             let sql = format!("DO LAST_INSERT_ID({v})");
-            items.push(Internal {
-                pkt: query_packet(sql.as_bytes()),
-                expect: Expect::Ok,
-                barrier: false,
-            });
+            items.push(query_packet(sql.as_bytes()));
             self.backends[cur].lii = Some(v);
         }
         if let Some(opt) = &self.set_option
             && self.backends[cur].option_synced < self.option_version
         {
-            items.push(Internal {
-                pkt: opt.clone(),
-                expect: Expect::Ok,
-                barrier: false,
-            });
+            items.push(opt.clone());
             self.backends[cur].option_synced = self.option_version;
         }
-        if !items.is_empty() {
-            self.prelude.splice(0..0, items);
-        }
+        items
     }
 
-    /// Re-synchronizes the open connection `i`: `COM_RESET_CONNECTION` and
-    /// `SET SESSION_STATES` in one write. Returns false if the reset was
-    /// refused (the connection must be replaced).
-    async fn reset_and_apply(&mut self, i: usize, states: &str) -> io::Result<bool> {
+    /// Re-synchronizes the open connection `i`: `COM_RESET_CONNECTION`,
+    /// `SET SESSION_STATES`, and (when `want_handoff`) a pipelined probe for
+    /// `tidb_one_txn_handoff` in one write.
+    async fn reset_and_apply(
+        &mut self,
+        i: usize,
+        states: &str,
+        want_handoff: bool,
+    ) -> io::Result<Apply> {
+        let probe_fr = self.backends[self.cur].tracking;
         let b = &mut self.backends[i];
         b.conn.reset_seq();
         b.conn.write(&[cmd::RESET_CONNECTION]).await?;
-        b.conn.reset_seq();
-        b.conn.write(&set_states_packet(states)).await?;
-        b.conn.flush().await?;
+        write_states_and_handoff_probe(&mut b.conn, states, want_handoff, probe_fr).await?;
         let reset = b.conn.read().await?;
-        let applied = b.conn.read().await?;
-        if wire::kind(&reset) != PacketKind::Ok {
-            return Ok(false);
+        let (applied, handoff_ok, fr_ok) =
+            read_states_and_handoff_probe(&mut b.conn, want_handoff, probe_fr).await?;
+        b.found_rows_var = fr_ok;
+        if idle_ok_status(&reset).is_none() {
+            return Ok(Apply::ResetRefused);
         }
-        if wire::kind(&applied) != PacketKind::Ok {
-            return Err(other(format!(
-                "SET SESSION_STATES on {}: {}",
-                b.addr,
-                err_text(&applied)
-            )));
+        if wire::kind(&applied) == PacketKind::Err {
+            return Ok(Apply::Rejected(err_text(&applied)));
         }
-        b.status = wire::ok_status(&applied).unwrap_or(status::AUTOCOMMIT) & !status::TIDB_ONE_MASK;
-        Ok(true)
+        b.status =
+            idle_ok_status(&applied).ok_or_else(|| other("invalid SET SESSION_STATES reply"))?;
+        Ok(Apply::Applied(handoff_ok))
     }
 
     /// Opens a connection to `addr`, logs in with the session token and
-    /// applies `states`.
+    /// applies `states`, probing `tidb_one_txn_handoff` in the same write
+    /// when `want_handoff` is set.
     async fn dial_and_apply(
         &mut self,
         addr: &str,
-        token: &[u8],
+        token: Option<&[u8]>,
         states: &str,
-    ) -> io::Result<usize> {
+        want_handoff: bool,
+    ) -> io::Result<(usize, bool)> {
+        let token = token.ok_or_else(|| other("no session token for a new connection"))?;
         let mut conn = dial(addr).await?;
         let greeting = conn.read().await?;
         let g = wire::Greeting::parse(&greeting).ok_or_else(|| other("bad greeting"))?;
@@ -1067,17 +1481,18 @@ impl Session {
                 }
             }
         }
-        conn.reset_seq();
-        conn.send(&set_states_packet(states)).await?;
-        let p = conn.read().await?;
+        let probe_fr = self.backends[self.cur].tracking;
+        write_states_and_handoff_probe(&mut conn, states, want_handoff, probe_fr).await?;
+        let (p, handoff_ok, fr_ok) =
+            read_states_and_handoff_probe(&mut conn, want_handoff, probe_fr).await?;
         if wire::kind(&p) != PacketKind::Ok {
             return Err(other(format!(
                 "SET SESSION_STATES on {addr}: {}",
                 err_text(&p)
             )));
         }
-        let st = wire::ok_status(&p).unwrap_or(status::AUTOCOMMIT) & !status::TIDB_ONE_MASK;
-        let fresh = BackendConn::new(
+        let st = idle_ok_status(&p).ok_or_else(|| other("invalid SET SESSION_STATES reply"))?;
+        let mut fresh = BackendConn::new(
             addr,
             conn,
             g.conn_id,
@@ -1085,19 +1500,23 @@ impl Session {
             Arc::clone(&self.router),
             Arc::clone(&self.handle),
         );
+        fresh.found_rows_var = fr_ok;
         self.backends.push(fresh);
-        Ok(self.backends.len() - 1)
+        Ok((self.backends.len() - 1, handoff_ok))
     }
 
-    /// Runs `SHOW SESSION_STATES` on backend `i`: the states JSON and a token.
-    async fn show_session_states(&mut self, i: usize) -> io::Result<(String, Vec<u8>)> {
+    /// The second column is NULL on servers without session signing certificates.
+    async fn show_session_states(&mut self, i: usize) -> io::Result<(String, Option<Vec<u8>>)> {
         let deprecate_eof = self.deprecate_eof();
         let b = &mut self.backends[i].conn;
         b.reset_seq();
         b.send(b"\x03SHOW SESSION_STATES").await?;
         let first = b.read().await?;
         if wire::kind(&first) == PacketKind::Err {
-            return Err(other(format!("SHOW SESSION_STATES: {}", err_text(&first))));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("SHOW SESSION_STATES: {}", err_text(&first)),
+            ));
         }
         let mut pos = 0;
         let ncols = wire::lenenc_int(&first, &mut pos).unwrap_or(0);
@@ -1115,72 +1534,49 @@ impl Session {
                 PacketKind::Err => {
                     return Err(other(format!("SHOW SESSION_STATES: {}", err_text(&p))));
                 }
+                _ if row.is_some() => return Err(other("unexpected extra session state row")),
                 _ => row = Some(p),
             }
         }
-        let row = row.ok_or_else(|| other("SHOW SESSION_STATES returned no row"))?;
-        let mut pos = 0;
-        let states =
-            wire::lenenc_bytes(&row, &mut pos).ok_or_else(|| other("bad session states"))?;
-        let token = wire::lenenc_bytes(&row, &mut pos).ok_or_else(|| other("bad session token"))?;
-        Ok((String::from_utf8_lossy(states).into_owned(), token.to_vec()))
+        let row = row.ok_or_else(|| other("no session state row"))?;
+        // `SHOW SESSION_STATES` returns one row, setting server-side `LastFoundRows` to 1.
+        self.backends[i].found_rows = Some(1);
+        decode_session_row(&row)
     }
 
     // ---- statements -----------------------------------------------------
 
     async fn on_query(&mut self, pkt: &[u8]) -> io::Result<()> {
+        let pending = self.pending_handoff.take();
         let c = self.classify_cached(&pkt[1..]);
         if let Some(k) = c.kill {
             return self.on_kill(k).await;
         }
-        let held = self.pending_begin.is_some();
-        if self.at_boundary() || held {
-            match c.kind {
-                Kind::Begin if c.hold_begin && !self.blocked => {
-                    // Hold the BEGIN until the first statement names a table.
-                    // Snapshot-taking `START TRANSACTION` forms (`!c.hold_begin`)
-                    // and sessions already pinned by unmigratable state
-                    // (`self.blocked`, e.g. a pending one-shot `SET TRANSACTION`)
-                    // are sent immediately instead.
-                    let autocommit = self.backends[self.cur].status & status::AUTOCOMMIT;
-                    self.pending_begin = Some((pkt.to_vec(), c.simple_begin));
-                    return self
-                        .client
-                        .send(&wire::ok_packet(autocommit | status::IN_TRANS))
-                        .await;
-                }
-                Kind::Commit | Kind::Rollback if held => {
-                    self.pending_begin = None;
-                    let autocommit = self.backends[self.cur].status & status::AUTOCOMMIT;
-                    return self.client.send(&wire::ok_packet(autocommit)).await;
-                }
-                _ => {}
-            }
-            let (addr, _) = self.route(&c, None);
+        if let Some(h) = pending
+            && self.may_hand_off(&c)
+            && let (Some(addr), _) = self.route(&c, self.db.as_deref(), None)
+            && self.may_hand_off_to(&addr)
+        {
+            return self.hand_off(addr, h, pkt, &c, None).await;
+        }
+        if self.at_boundary() {
+            let (addr, _) = self.route(&c, self.db.as_deref(), None);
             if addr.is_some() {
                 self.router
                     .counters
                     .txn_routed
                     .fetch_add(1, Ordering::Relaxed);
             }
-            self.switch_to(addr, c.prev_dependent).await;
+            self.switch_to(addr, c.prev_dependent).await?;
         }
-        if !self.send_with_prelude(pkt).await? {
-            return Ok(());
-        }
-        let ok = self.relay_statement(false, &c, false).await?;
-        if ok && let Some(db) = &c.use_db {
-            self.db = Some(db.clone());
-        }
+        self.send_with_catch_up(pkt).await?;
+        self.relay_statement(false, &c, false).await?;
         Ok(())
     }
 
     /// `KILL [TIDB] [CONNECTION | QUERY] id`: if `id` belongs to a session of
     /// this router, target the connection that runs that session now.
     async fn on_kill(&mut self, k: Kill) -> io::Result<()> {
-        if !self.flush_begin_or_reply().await? {
-            return Ok(());
-        }
         let target = kill::lookup(k.id);
         let id = match &target {
             Some(h) => {
@@ -1235,154 +1631,465 @@ impl Session {
         .await
     }
 
-    /// Sends a held `BEGIN` to the current backend on its own. Returns false if
-    /// it failed and the error was already sent to the client as the reply to
-    /// the current command.
-    async fn flush_begin_or_reply(&mut self) -> io::Result<bool> {
-        let Some((begin, _)) = self.pending_begin.take() else {
-            return Ok(true);
-        };
-        self.router
-            .counters
-            .begin_waited
-            .fetch_add(1, Ordering::Relaxed);
-        self.prelude.push(Internal {
-            pkt: begin,
-            expect: Expect::Begin,
-            barrier: true,
-        });
-        self.drain_prelude().await
-    }
-
-    /// Sends the queued catch-up commands, the held `BEGIN`, and then `pkt` to
-    /// the current backend. Commands that cannot fail share one write with
-    /// `pkt`; a `BEGIN` with options is answered before `pkt` is sent. Returns
-    /// false if the client already got an error reply.
-    async fn send_with_prelude(&mut self, pkt: &[u8]) -> io::Result<bool> {
-        self.queue_catch_up();
-        if self.verify_from.is_none() && self.pending_begin.is_none() && self.prelude.is_empty() {
-            let b = &mut self.backends[self.cur].conn;
+    /// Send catch-up commands in one write with the client command. For
+    /// verification, compare states after catch-up and before execution.
+    async fn send_with_catch_up(&mut self, pkt: &[u8]) -> io::Result<()> {
+        let items = self.take_catch_up();
+        let cur = self.cur;
+        let b = &mut self.backends[cur].conn;
+        for item in &items {
+            b.reset_seq();
+            b.write(item).await?;
+        }
+        let verify = self.verify_from.take();
+        if verify.is_none() {
             b.reset_seq();
             b.send(pkt).await?;
-            return Ok(true);
+        } else if !items.is_empty() {
+            b.flush().await?;
         }
-        if let Some(from) = self.verify_from.take() {
-            // Apply the catch-up first so that the states can be compared,
-            // and compare before a held BEGIN opens a transaction.
-            if !self.drain_prelude().await? {
-                return Ok(false);
-            }
+        self.read_catch_up(cur, items.len()).await?;
+        if let Some(from) = verify {
             self.verify(from).await?;
+            self.forward(pkt).await?;
         }
-        if let Some((begin, simple)) = self.pending_begin.take() {
-            let pipelined = simple && self.router.options.pipeline_begin;
-            let counter = if pipelined {
-                &self.router.counters.begin_pipelined
-            } else {
-                &self.router.counters.begin_waited
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            self.prelude.push(Internal {
-                pkt: begin,
-                expect: Expect::Begin,
-                barrier: !pipelined,
-            });
-        }
-        let mut unread = Vec::new();
-        for item in std::mem::take(&mut self.prelude) {
-            let b = &mut self.backends[self.cur].conn;
-            b.reset_seq();
-            b.write(&item.pkt).await?;
-            unread.push(item.expect);
-            if item.barrier {
-                b.flush().await?;
-                if !self.read_internal(&mut unread, false).await? {
-                    return Ok(false);
+        Ok(())
+    }
+
+    /// Reads one reply per pipelined catch-up command.
+    async fn read_catch_up(&mut self, cur: usize, count: usize) -> io::Result<()> {
+        let deprecate_eof = self.deprecate_eof();
+        for _ in 0..count {
+            let p = self.backends[cur].conn.read().await?;
+            match wire::kind(&p) {
+                PacketKind::Ok | PacketKind::Eof => {
+                    let ok_form = wire::kind(&p) == PacketKind::Ok || deprecate_eof;
+                    let s = if ok_form {
+                        wire::ok_status(&p)
+                    } else {
+                        wire::eof_status(&p, false)
+                    };
+                    if let Some(s) = s {
+                        self.backends[cur].status = s & !status::TIDB_ONE_MASK;
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "locality-router: catch-up command failed on {}: {}",
+                        self.backends[cur].addr,
+                        err_text(&p)
+                    );
+                    self.backends[cur].lii = None;
                 }
             }
         }
-        let b = &mut self.backends[self.cur].conn;
-        b.reset_seq();
-        b.write(pkt).await?;
-        b.flush().await?;
-        self.read_internal(&mut unread, true).await
+        Ok(())
     }
 
-    /// Sends the catch-up commands and every queued command, and reads their
-    /// responses.
-    async fn drain_prelude(&mut self) -> io::Result<bool> {
-        self.queue_catch_up();
-        if self.prelude.is_empty() {
+    // ---- transaction handoff --------------------------------------------
+
+    /// Whether the empty transaction on `cur` may move for its first
+    /// statement `c` (see the module documentation).
+    fn may_hand_off(&self, c: &Classified) -> bool {
+        let b = &self.backends[self.cur];
+        b.handoff
+            && b.in_trans()
+            && !self.blocked
+            && !self.is_sticky()
+            && !c.multi
+            && !c.prev_dependent
+            && matches!(
+                c.kind,
+                Kind::Select | Kind::Insert | Kind::Update | Kind::Delete
+            )
+    }
+
+    /// Whether the transaction may move to `addr`. An open connection there
+    /// must have handoff on: the `SET` that arms the start TS must not fail,
+    /// or nothing would keep the statement from running outside the
+    /// transaction if `BEGIN` failed too. A connection opened for the move
+    /// gets the session states of `cur`, which turn handoff on.
+    fn may_hand_off_to(&self, addr: &str) -> bool {
+        addr != self.backends[self.cur].addr
+            && !self.backing_off(addr)
+            && !self.router.is_draining(addr)
+            && self
+                .backends
+                .iter()
+                .find(|b| b.addr == addr)
+                .is_none_or(|b| b.handoff)
+    }
+
+    /// Moves the empty transaction `h` that `BEGIN` started on `cur` to
+    /// `addr`, where its first statement `pkt` belongs, and runs the statement
+    /// there; `exec` is the client statement ID and parameter layout of a
+    /// `COM_STMT_EXECUTE`. See the module documentation.
+    async fn ready_handoff_target(
+        &mut self,
+        addr: &str,
+    ) -> io::Result<Result<(Option<(usize, SwitchKind)>, bool), ()>> {
+        match self.warm_target(addr, false).await {
+            Ok(Some(ready)) => return Ok(Ok((Some(ready), false))),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("locality-router: warm handoff to {addr} failed: {e}");
+                self.router
+                    .counters
+                    .switch_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(Ok((None, false)));
+            }
+        }
+        if !self.can_restore_prepared() {
+            self.skip_prepare_move();
+            return Ok(Err(()));
+        }
+        if self.found_rows.is_none() {
+            self.router
+                .counters
+                .switch_prev_dependent
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(Err(()));
+        }
+        self.end_txn(self.cur).await?;
+        let ready = match self.migrate_to(addr).await {
+            Ok(r) => r,
+            Err(SwitchError::Source(e)) => return Err(e),
+            Err(SwitchError::Target(e)) => {
+                eprintln!(
+                    "locality-router: transaction handoff to {addr} failed, staying on {}: {e}",
+                    self.backends[self.cur].addr
+                );
+                self.router
+                    .counters
+                    .switch_failed
+                    .fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        };
+        Ok(Ok((ready, true)))
+    }
+
+    async fn hand_off(
+        &mut self,
+        addr: String,
+        h: Handoff,
+        pkt: &[u8],
+        c: &Arc<Classified>,
+        exec: Option<(u32, Option<(usize, usize)>)>,
+    ) -> io::Result<()> {
+        let start = Instant::now();
+        // `verify` runs `SHOW SESSION_STATES`, which an open transaction refuses.
+        self.verify_from = None;
+        // Ready the target. One that needs the session states gets them only
+        // after the empty transaction on `cur` is rolled back.
+        let Ok((ready, ended)) = self.ready_handoff_target(&addr).await? else {
+            return self.run_in_place(h, pkt, c, exec, false).await;
+        };
+        let Some((to, kind)) = ready else {
+            self.back_off(&addr);
+            self.router
+                .counters
+                .txn_handoff_failed
+                .fetch_add(1, Ordering::Relaxed);
+            return self.run_in_place(h, pkt, c, exec, ended).await;
+        };
+        if !self.backends[to].handoff {
+            // Target backend does not support transaction handoff (e.g. an
+            // un-upgraded server during a rolling upgrade); keep it warm for
+            // normal autocommit routing and resume this transaction on `cur`
+            // without sending un-armed `BEGIN` + DML to `to`.
+            self.router
+                .counters
+                .txn_handoff_failed
+                .fetch_add(1, Ordering::Relaxed);
+            return self.run_in_place(h, pkt, c, exec, ended).await;
+        }
+        let from = self.cur;
+        self.cur = to;
+        let mut moved = pkt.to_vec();
+        if let Some((id, layout)) = exec {
+            self.map_stmt_id(&mut moved);
+            self.ensure_execute_types(id, layout, &mut moved);
+        }
+        let began = self.begin_at(h, &moved).await;
+        if !matches!(began, Ok(true)) {
+            // Whatever reached `to`, the statement did not run there in the
+            // transaction, and a broken connection rolls back what did.
+            self.cur = from;
+            match began {
+                Err(e) => {
+                    eprintln!("locality-router: transaction handoff to {addr} failed: {e}");
+                    self.retire_backend(to, false).await;
+                }
+                Ok(_) => {
+                    if let Some((id, _)) = exec {
+                        // The rejected execution may not have stored its types.
+                        self.backends[to].typed.remove(&id);
+                    }
+                }
+            }
+            self.back_off(&addr);
+            self.router
+                .counters
+                .txn_handoff_failed
+                .fetch_add(1, Ordering::Relaxed);
+            return self.run_in_place(h, pkt, c, exec, ended).await;
+        }
+        self.enter(to, kind, start);
+        self.backoff.remove(&addr);
+        self.router
+            .counters
+            .txn_handoff
+            .fetch_add(1, Ordering::Relaxed);
+        self.router
+            .counters
+            .txn_routed
+            .fetch_add(1, Ordering::Relaxed);
+        // Roll back the transaction left on `from` while the statement runs;
+        // read the reply after relaying the statement's result.
+        let rollback = if ended {
+            None
+        } else {
+            let b = &mut self.backends[from].conn;
+            b.reset_seq();
+            Some(b.send(&query_packet(b"ROLLBACK")).await)
+        };
+        self.relay_statement(false, c, exec.is_some()).await?;
+        if let Some((id, _)) = exec {
+            self.long_data.remove(&id);
+            self.open_cursors.remove(&id);
+        }
+        if let Some(sent) = rollback {
+            let result = match sent {
+                Ok(()) => self.finish_rollback(from).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = result {
+                eprintln!(
+                    "locality-router: retiring source {} after failed rollback: {e}",
+                    self.backends[from].addr
+                );
+                self.retire_backend(from, false).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rolls back the empty transaction on connection `i`.
+    async fn end_txn(&mut self, i: usize) -> io::Result<()> {
+        let b = &mut self.backends[i];
+        b.conn.reset_seq();
+        b.conn.send(&query_packet(b"ROLLBACK")).await?;
+        self.finish_rollback(i).await
+    }
+
+    /// Before reusing either handoff connection, confirm that `ROLLBACK`
+    /// left neither a transaction nor unread results on it.
+    async fn finish_rollback(&mut self, i: usize) -> io::Result<()> {
+        let b = &mut self.backends[i];
+        let p = b.conn.read().await?;
+        b.status = idle_ok_status(&p).ok_or_else(|| {
+            other(format!(
+                "invalid ROLLBACK reply on {}: {}",
+                b.addr,
+                err_text(&p)
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Starts a transaction at `h.start_ts` on `cur` and sends its first
+    /// statement `pkt` (already mapped for `cur`) in the same write, after
+    /// any catch-up. Returns true if the transaction started at that TS: the
+    /// statement's response is next. Otherwise the statement did not run in
+    /// the transaction; its response was dropped and `cur` has no transaction.
+    async fn begin_at(&mut self, h: Handoff, pkt: &[u8]) -> io::Result<bool> {
+        let items = self.take_catch_up();
+        let arm =
+            query_packet(format!("SET SESSION tidb_one_txn_start_ts = {}", h.start_ts).as_bytes());
+        let begin_pkt = query_packet(h.begin.as_bytes());
+        let cur = self.cur;
+        {
+            let b = &mut self.backends[cur].conn;
+            for item in items.iter().chain([&arm, &begin_pkt]) {
+                b.reset_seq();
+                b.write(item).await?;
+            }
+            b.reset_seq();
+            b.send(pkt).await?;
+        }
+        self.read_catch_up(cur, items.len()).await?;
+        let armed = self.backends[cur].conn.read().await?;
+        let began = self.backends[cur].conn.read().await?;
+        if !matches!(wire::kind(&armed), PacketKind::Ok | PacketKind::Err)
+            || !matches!(wire::kind(&began), PacketKind::Ok | PacketKind::Err)
+        {
+            return Err(other(format!(
+                "unexpected packet while arming transaction handoff on {}",
+                self.backends[cur].addr
+            )));
+        }
+        let mut started = wire::kind(&armed) == PacketKind::Ok && wire::ok_status(&armed).is_some();
+        if wire::kind(&began) == PacketKind::Ok {
+            let Some(s) = wire::ok_status(&began) else {
+                return Err(other(format!(
+                    "malformed BEGIN OK packet during transaction handoff on {}",
+                    self.backends[cur].addr
+                )));
+            };
+            self.backends[cur].status = s & !status::TIDB_ONE_MASK;
+            started &= s & status::TIDB_ONE_TXN_START_TS != 0
+                && s & status::IN_TRANS != 0
+                && s & status::MORE_RESULTS == 0
+                && wire::ok_last_insert_id(&began) == Some(h.start_ts);
+        } else {
+            started = false;
+        }
+        if started {
             return Ok(true);
         }
-        let mut unread = Vec::new();
-        let b = &mut self.backends[self.cur].conn;
-        for item in std::mem::take(&mut self.prelude) {
-            b.reset_seq();
-            b.write(&item.pkt).await?;
-            unread.push(item.expect);
+        eprintln!(
+            "locality-router: transaction handoff on {} failed: {} / {}",
+            self.backends[cur].addr,
+            if wire::kind(&armed) == PacketKind::Ok {
+                "armed".to_owned()
+            } else {
+                err_text(&armed)
+            },
+            if wire::kind(&began) == PacketKind::Ok {
+                "started at another TS".to_owned()
+            } else {
+                err_text(&began)
+            },
+        );
+        if wire::kind(&armed) != PacketKind::Ok {
+            // The connection cannot take a start TS; do not try it again.
+            self.backends[cur].handoff = false;
         }
-        b.flush().await?;
-        self.read_internal(&mut unread, false).await
+        // `TiDB` rejects the statement after a failed `BEGIN`; if `BEGIN`
+        // ran without the start TS, the statement ran in that transaction.
+        self.discard_result().await?;
+        if self.backends[cur].in_trans() {
+            self.end_txn(cur).await?;
+        } else if wire::kind(&armed) == PacketKind::Ok {
+            // Explicitly disarm `tidb_one_txn_start_ts` on `cur` in case the
+            // rejected third packet returned early on an older `TiDB` (for
+            // example a parse error or comment-only query) before clearing it.
+            // Any refusal, malformed packet, or residual transaction state
+            // retires this target connection so a stale start TS can never leak.
+            let b = &mut self.backends[cur];
+            b.conn.reset_seq();
+            b.conn
+                .send(&query_packet(b"SET SESSION tidb_one_txn_start_ts = 0"))
+                .await?;
+            let p = b.conn.read().await?;
+            if wire::kind(&p) != PacketKind::Ok {
+                return Err(other(format!(
+                    "failed to disarm tidb_one_txn_start_ts on {}: {}",
+                    b.addr,
+                    err_text(&p)
+                )));
+            }
+            let Some(s) = wire::ok_status(&p) else {
+                return Err(other(format!(
+                    "failed to disarm tidb_one_txn_start_ts on {}: malformed OK packet",
+                    b.addr
+                )));
+            };
+            let clean_status = s & !status::TIDB_ONE_MASK;
+            if clean_status & (status::IN_TRANS | status::MORE_RESULTS) != 0 {
+                return Err(other(format!(
+                    "failed to disarm tidb_one_txn_start_ts on {}: unexpected status 0x{clean_status:04x}",
+                    b.addr
+                )));
+            }
+            b.status = clean_status;
+        }
+        Ok(false)
     }
 
-    /// Reads the responses of internal commands. With `user_sent`, the
-    /// client's own command follows them on the wire: if the held `BEGIN`
-    /// failed, its error is the client's reply and the statement's response is
-    /// discarded.
-    async fn read_internal(
+    /// Runs the first statement `pkt` (as the client sent it) of a
+    /// transaction that did not move, on `cur`, where it began. If its empty
+    /// transaction there was already rolled back (`ended`), it starts again
+    /// at the same TS; if that fails the session ends, because the client
+    /// must not see its statement run outside the transaction it began.
+    async fn run_in_place(
         &mut self,
-        unread: &mut Vec<Expect>,
-        user_sent: bool,
-    ) -> io::Result<bool> {
+        h: Handoff,
+        pkt: &[u8],
+        c: &Arc<Classified>,
+        exec: Option<(u32, Option<(usize, usize)>)>,
+        ended: bool,
+    ) -> io::Result<()> {
+        let mut pkt = pkt.to_vec();
+        if let Some((id, layout)) = exec {
+            self.map_stmt_id(&mut pkt);
+            self.ensure_execute_types(id, layout, &mut pkt);
+        }
+        if ended {
+            // A successful cold migration leaves SHOW's one row on the
+            // source. If the target cannot start the transaction, restore
+            // that count before re-arming, even on a pre-variable server.
+            if let Some(want) = self.found_rows
+                && self.backends[self.cur].found_rows != Some(want)
+            {
+                self.sync_backend_found_rows(self.cur, want).await?;
+            }
+            if !self.begin_at(h, &pkt).await? {
+                return Err(other(
+                    "a transaction could not be moved or started again at its start TS",
+                ));
+            }
+        } else {
+            self.send_with_catch_up(&pkt).await?;
+        }
+        self.relay_statement(false, c, exec.is_some()).await?;
+        if let Some((id, _)) = exec {
+            self.long_data.remove(&id);
+            self.open_cursors.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Reads and drops a full statement response on `cur` (OK, ERR or result
+    /// sets), keeping its server status.
+    async fn discard_result(&mut self) -> io::Result<()> {
         let deprecate_eof = self.deprecate_eof();
-        for expect in std::mem::take(unread) {
-            let cur = self.cur;
-            match expect {
-                Expect::Ok | Expect::Begin => {
-                    let p = self.backends[cur].conn.read().await?;
-                    match wire::kind(&p) {
-                        PacketKind::Ok | PacketKind::Eof => {
-                            let ok_form = wire::kind(&p) == PacketKind::Ok || deprecate_eof;
-                            let s = if ok_form {
-                                wire::ok_status(&p)
-                            } else {
-                                wire::eof_status(&p, false)
-                            };
-                            if let Some(s) = s {
-                                self.backends[cur].status = s & !status::TIDB_ONE_MASK;
-                            }
-                        }
-                        _ if expect == Expect::Begin => {
-                            eprintln!(
-                                "locality-router: held BEGIN failed on {}: {}",
-                                self.backends[cur].addr,
-                                err_text(&p)
-                            );
-                            self.client.send(&p).await?;
-                            if user_sent {
-                                self.relay_result(false, true).await?;
-                            }
-                            return Ok(false);
-                        }
-                        _ => {
-                            eprintln!(
-                                "locality-router: catch-up command failed on {}: {}",
-                                self.backends[cur].addr,
-                                err_text(&p)
-                            );
-                            self.backends[cur].lii = None;
+        let cur = self.cur;
+        loop {
+            let p = self.backends[cur].conn.read().await?;
+            let s = match wire::kind(&p) {
+                PacketKind::Ok => wire::ok_status(&p),
+                PacketKind::Err => return Ok(()),
+                PacketKind::LocalInfile | PacketKind::Eof => {
+                    return Err(other("unexpected response to a moved statement"));
+                }
+                PacketKind::Data => {
+                    let mut pos = 0;
+                    let ncols = wire::lenenc_int(&p, &mut pos).unwrap_or(0);
+                    for _ in 0..ncols {
+                        self.backends[cur].conn.read().await?;
+                    }
+                    if !deprecate_eof {
+                        self.backends[cur].conn.read().await?;
+                    }
+                    loop {
+                        let r = self.backends[cur].conn.read().await?;
+                        match wire::kind(&r) {
+                            PacketKind::Eof => break wire::eof_status(&r, deprecate_eof),
+                            PacketKind::Err => return Ok(()),
+                            _ => {}
                         }
                     }
                 }
-                Expect::Prepare(id) => {
-                    if !self.read_prepare_response(id).await? {
-                        return Ok(false);
-                    }
-                }
+            };
+            let s = s.unwrap_or(status::AUTOCOMMIT);
+            self.backends[cur].status = s & !status::TIDB_ONE_MASK;
+            if s & status::MORE_RESULTS == 0 {
+                return Ok(());
             }
         }
-        Ok(true)
     }
 
     // ---- relaying ------------------------------------------------------
@@ -1396,7 +2103,7 @@ impl Session {
     /// Reads the server status of a status-bearing packet, records what
     /// tidb-one tracking reports (with `record`), and removes the tracking
     /// bits from the packet.
-    fn take_status(&mut self, p: &mut [u8], ok_form: bool, record: bool) -> Option<u16> {
+    fn take_status(&mut self, p: &mut Vec<u8>, ok_form: bool, record: bool) -> Option<u16> {
         let s = if ok_form {
             wire::ok_status(p)
         } else {
@@ -1406,19 +2113,33 @@ impl Session {
             if record && ok_form {
                 self.observed.header_lii = wire::ok_last_insert_id(p).unwrap_or(0);
             }
+            if record {
+                self.observed.more_results |= s & status::MORE_RESULTS != 0;
+            }
             return Some(s);
         }
         if record {
             let o = &mut self.observed;
             o.status_seen = true;
+            o.multiple_or_non_ok |= s & status::MORE_RESULTS != 0;
+            o.more_results |= s & status::MORE_RESULTS != 0;
             o.changed |= s & status::SESSION_STATE_CHANGED != 0;
             o.blocked = s & status::TIDB_ONE_UNMIGRATABLE != 0;
             if s & status::TIDB_ONE_LAST_INSERT_ID != 0 {
-                match wire::ok_last_insert_id(p).filter(|_| ok_form) {
-                    Some(v) => o.lii = Some(v),
-                    None => o.lii_unknown = true,
-                }
+                o.lii = wire::ok_last_insert_id(p).filter(|_| ok_form);
+                o.lii_unknown = o.lii.is_none();
+            } else if s & status::SESSION_STATE_CHANGED != 0 {
+                // A later LAST_INSERT_ID(0) only advertises a state change.
+                // Let the session snapshot win over any earlier nonzero ID.
+                o.lii = None;
             }
+            if s & status::TIDB_ONE_TXN_START_TS != 0 && ok_form {
+                o.start_ts = wire::ok_last_insert_id(p);
+            }
+        }
+        if s & status::TIDB_ONE_TXN_START_TS != 0 && ok_form {
+            // The start TS is for the router; the client sees no insert ID.
+            wire::clear_ok_last_insert_id(p);
         }
         let stripped = s & !status::TIDB_ONE_MASK;
         if stripped != s {
@@ -1431,6 +2152,51 @@ impl Session {
     fn after_statement(&mut self, c: &Classified, was_in_trans: bool, is_stmt_execute: bool) {
         let o = std::mem::take(&mut self.observed);
         let cur = self.cur;
+        // Conservative hint only. The session snapshot decides whether
+        // there are live named statements before a full restore.
+        self.maybe_named |= c.may_prepare;
+        if o.multiple_or_non_ok && o.start_ts.is_some() {
+            self.router
+                .counters
+                .handoff_multi_result
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        // A start TS only describes the BEGIN that emitted it. A later
+        // result in the same COM_QUERY may already have written data, even
+        // when the classifier saw only BEGIN. Never roll back that source.
+        self.pending_handoff = match (c.handoff_begin, o.start_ts) {
+            (Some(begin), Some(start_ts))
+                if !c.multi
+                    && !o.multiple_or_non_ok
+                    && !o.err
+                    && !o.blocked
+                    && start_ts != 0
+                    && self.backends[cur].handoff
+                    && self.backends[cur].in_trans() =>
+            {
+                Some(Handoff { start_ts, begin })
+            }
+            _ => None,
+        };
+        // Conservative `LastFoundRows` tracking: single non-cursor result sets
+        // count exact row packets; single OK statements leave `LastFoundRows`
+        // untouched; multi-statement/multi-result commands, cursors, errors,
+        // `LOCAL INFILE`, or direct `SESSION_STATES`/`PREPARE` commands mark it
+        // unknown until the next result set or `SHOW SESSION_STATES` snapshot.
+        // A client SET can also assign tidb_one_found_rows directly.
+        if o.found_rows_uncertain
+            || o.more_results
+            || o.err
+            || c.multi
+            || c.may_prepare
+            || (c.kind == Kind::Other && c.prev_dependent && o.found_rows.is_none())
+        {
+            self.found_rows = None;
+            self.backends[cur].found_rows = None;
+        } else if let Some(rows) = o.found_rows {
+            self.found_rows = Some(rows);
+            self.backends[cur].found_rows = Some(rows);
+        }
         if self.backends[cur].tracking {
             if o.changed {
                 self.router
@@ -1438,8 +2204,11 @@ impl Session {
                     .state_changed
                     .fetch_add(1, Ordering::Relaxed);
             }
-            // An error packet has no status; trust the classifier then.
-            if o.changed || (o.err && c.dirty) {
+            // ERR has no status. A SET/USE/DROP/ALTER/EXECUTE/uncertain statement
+            // can also disable tracking or mutate parser inputs without setting
+            // the flag, whereas pure SELECT/DML/txn batches never disable
+            // tracking or alter parser-affecting session variables.
+            if o.changed || (c.dirty && (o.err || c.may_change_parse_context)) {
                 self.bump_durable();
             }
             if let Some(v) = o.lii {
@@ -1478,14 +2247,6 @@ impl Session {
                     self.blocked = false;
                 }
             }
-        }
-    }
-
-    async fn emit(&mut self, p: &[u8], discard: bool) -> io::Result<()> {
-        if discard {
-            Ok(())
-        } else {
-            self.client.write(p).await
         }
     }
 
@@ -1537,26 +2298,28 @@ impl Session {
     ) -> io::Result<bool> {
         let was_in_trans = self.backends[self.cur].in_trans();
         self.observed = Observed::default();
-        let ok = self.relay_result(cursor, false).await?;
+        let ok = self.relay_result(cursor, true).await?;
         self.after_statement(c, was_in_trans, is_stmt_execute);
+        if ok {
+            if let Some(db) = &c.use_db {
+                self.db = Some(db.clone());
+            } else if let Some(dropped) = &c.drop_db
+                && self
+                    .db
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(dropped))
+            {
+                self.db = None;
+            }
+        }
         Ok(ok)
     }
 
-    /// Relays a full command response (OK, ERR, result sets, LOAD DATA), or
-    /// reads and drops it with `discard`. Returns whether it ended without an
-    /// error.
-    async fn relay_result(&mut self, cursor: bool, discard: bool) -> io::Result<bool> {
-        self.relay_result_opts(cursor, discard, !discard).await
-    }
-
-    async fn relay_result_opts(
-        &mut self,
-        cursor: bool,
-        discard: bool,
-        flush: bool,
-    ) -> io::Result<bool> {
+    /// Relays a full command response (OK, ERR, result sets, LOAD DATA).
+    /// Returns whether it ended without an error. A batch may defer the flush.
+    async fn relay_result(&mut self, cursor: bool, flush: bool) -> io::Result<bool> {
         let mut p = std::mem::take(&mut self.relay_buf);
-        let res = self.relay_result_into(cursor, discard, flush, &mut p).await;
+        let res = self.relay_result_into(cursor, flush, &mut p).await;
         if p.capacity() > 64 * 1024 {
             p = Vec::with_capacity(4096);
         }
@@ -1568,7 +2331,6 @@ impl Session {
     async fn relay_result_into(
         &mut self,
         cursor: bool,
-        discard: bool,
         flush: bool,
         p: &mut Vec<u8>,
     ) -> io::Result<bool> {
@@ -1576,14 +2338,17 @@ impl Session {
         let mut ok = true;
         'results: loop {
             self.backends[self.cur].conn.read_into(p).await?;
-            match wire::kind(p) {
+            let kind = wire::kind(p);
+            // A result set terminator may itself have OK format.
+            self.observed.multiple_or_non_ok |= kind != PacketKind::Ok;
+            match kind {
                 PacketKind::Ok | PacketKind::Eof => {
-                    let ok_form = wire::kind(p) == PacketKind::Ok || deprecate_eof;
+                    let ok_form = kind == PacketKind::Ok || deprecate_eof;
                     let s = self
                         .take_status(p, ok_form, true)
                         .unwrap_or(status::AUTOCOMMIT);
                     self.backends[self.cur].status = s;
-                    self.emit(p, discard).await?;
+                    self.client.write(p).await?;
                     if s & status::MORE_RESULTS != 0 {
                         continue;
                     }
@@ -1591,11 +2356,13 @@ impl Session {
                 }
                 PacketKind::Err => {
                     self.observed.err = true;
+                    self.observed.found_rows_uncertain = true;
                     ok = false;
-                    self.emit(p, discard).await?;
+                    self.client.write(p).await?;
                     break;
                 }
                 PacketKind::LocalInfile => {
+                    self.observed.found_rows_uncertain = true;
                     self.client.write(p).await?;
                     self.client.flush().await?;
                     loop {
@@ -1611,18 +2378,15 @@ impl Session {
                     self.client.seq = self.backends[self.cur].conn.seq;
                 }
                 PacketKind::Data => {
-                    self.emit(p, discard).await?;
+                    self.client.write(p).await?;
                     let mut pos = 0;
                     let ncols = wire::lenenc_int(p, &mut pos).unwrap_or(0);
-                    if discard {
-                        for _ in 0..ncols {
-                            self.backends[self.cur].conn.read_into(p).await?;
-                        }
-                    } else {
-                        self.backends[self.cur]
-                            .conn
-                            .relay_packets_raw(ncols, &mut self.client, p)
-                            .await?;
+                    self.backends[self.cur]
+                        .conn
+                        .relay_packets_raw(ncols, &mut self.client, p)
+                        .await?;
+                    if cursor {
+                        self.observed.found_rows_uncertain = true;
                     }
                     if !deprecate_eof || cursor {
                         self.backends[self.cur].conn.read_into(p).await?;
@@ -1632,7 +2396,7 @@ impl Session {
                         // whereas classic EOF is always 5 bytes.
                         let ok_form = deprecate_eof && p.len() >= 7;
                         let s = self.take_status(p, ok_form, true);
-                        self.emit(p, discard).await?;
+                        self.client.write(p).await?;
                         if let Some(s) = s {
                             self.backends[self.cur].status = s;
                             if cursor && s & status::CURSOR_EXISTS != 0 {
@@ -1640,13 +2404,12 @@ impl Session {
                             }
                         }
                     }
+                    let mut rows = 0u64;
                     loop {
-                        if !discard {
-                            self.backends[self.cur]
-                                .conn
-                                .relay_buffered_rows_raw(&mut self.client)
-                                .await?;
-                        }
+                        rows += self.backends[self.cur]
+                            .conn
+                            .relay_buffered_rows_raw(&mut self.client)
+                            .await?;
                         self.backends[self.cur].conn.read_into(p).await?;
                         match wire::kind(p) {
                             PacketKind::Eof => {
@@ -1654,7 +2417,10 @@ impl Session {
                                     .take_status(p, deprecate_eof, true)
                                     .unwrap_or(status::AUTOCOMMIT);
                                 self.backends[self.cur].status = s;
-                                self.emit(p, discard).await?;
+                                if !cursor {
+                                    self.observed.found_rows = Some(rows);
+                                }
+                                self.client.write(p).await?;
                                 if s & status::MORE_RESULTS != 0 {
                                     continue 'results;
                                 }
@@ -1662,17 +2428,21 @@ impl Session {
                             }
                             PacketKind::Err => {
                                 self.observed.err = true;
+                                self.observed.found_rows_uncertain = true;
                                 ok = false;
-                                self.emit(p, discard).await?;
+                                self.client.write(p).await?;
                                 break 'results;
                             }
-                            _ => self.emit(p, discard).await?,
+                            _ => {
+                                rows += 1;
+                                self.client.write(p).await?;
+                            }
                         }
                     }
                 }
             }
         }
-        if !discard && flush {
+        if flush {
             self.client.flush().await?;
         }
         Ok(ok)
@@ -1681,10 +2451,12 @@ impl Session {
     // ---- prepared statements ---------------------------------------------
 
     async fn on_prepare(&mut self, pkt: &[u8]) -> io::Result<()> {
-        if !self.flush_begin_or_reply().await? {
-            return Ok(());
-        }
         let entry = self.classify_cached(&pkt[1..]);
+        let context = match self.prepare_context(self.cur).await {
+            Ok(ctx) => ctx,
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
+            Err(e) => return Err(e),
+        };
         self.forward(pkt).await?;
         let mut first = self.backends[self.cur].conn.read().await?;
         if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
@@ -1693,11 +2465,10 @@ impl Session {
         let backend_id = stmt_id(&first).unwrap_or(0);
         let ncols = usize::from(u16::from_le_bytes([first[5], first[6]]));
         let nparams = usize::from(u16::from_le_bytes([first[7], first[8]]));
-        let client_id = self.next_stmt_id;
-        self.next_stmt_id = self.next_stmt_id.wrapping_add(1).max(1);
+        let client_id = self.alloc_client_stmt_id();
         set_stmt_id(&mut first, client_id);
         self.client.write(&first).await?;
-        self.relay_prepare_defs(nparams, ncols, false).await?;
+        self.relay_prepare_defs(nparams, ncols).await?;
         self.client.flush().await?;
         self.backends[self.cur]
             .stmt_ids
@@ -1705,79 +2476,41 @@ impl Session {
         self.stmts.insert(
             client_id,
             Stmt {
+                db: context
+                    .as_ref()
+                    .map(|ctx| ctx.db.to_lowercase())
+                    .or_else(|| self.db.clone()),
+                context,
                 sql: pkt[1..].to_vec(),
+                version: self.durable_version,
                 entry,
                 num_params: nparams,
+                num_columns: ncols,
                 types: None,
             },
         );
         Ok(())
     }
 
-    /// Reads (and relays unless `discard`) the parameter and column
-    /// definitions of a prepare response.
-    async fn relay_prepare_defs(
-        &mut self,
-        nparams: usize,
-        ncols: usize,
-        discard: bool,
-    ) -> io::Result<()> {
+    fn alloc_client_stmt_id(&mut self) -> u32 {
+        next_client_stmt_id(&mut self.next_stmt_id, &self.stmts)
+    }
+
+    /// Relays parameter and column definitions of a prepare response.
+    async fn relay_prepare_defs(&mut self, nparams: usize, ncols: usize) -> io::Result<()> {
         let deprecate_eof = self.deprecate_eof();
         for n in [nparams, ncols] {
             for _ in 0..n {
                 let p = self.backends[self.cur].conn.read().await?;
-                self.emit(&p, discard).await?;
+                self.client.write(&p).await?;
             }
             if n > 0 && !deprecate_eof {
                 let mut p = self.backends[self.cur].conn.read().await?;
                 self.take_status(&mut p, false, false);
-                self.emit(&p, discard).await?;
+                self.client.write(&p).await?;
             }
         }
         Ok(())
-    }
-
-    /// Reads the response of an on-demand `COM_STMT_PREPARE` for client
-    /// statement `id`. On error, the error is sent to the client.
-    async fn read_prepare_response(&mut self, id: u32) -> io::Result<bool> {
-        let first = self.backends[self.cur].conn.read().await?;
-        if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
-            self.client.send(&first).await?;
-            return Ok(false);
-        }
-        let backend_id = stmt_id(&first).unwrap_or(0);
-        let ncols = usize::from(u16::from_le_bytes([first[5], first[6]]));
-        let nparams = usize::from(u16::from_le_bytes([first[7], first[8]]));
-        self.relay_prepare_defs(nparams, ncols, true).await?;
-        let b = &mut self.backends[self.cur];
-        b.stmt_ids.insert(id, backend_id);
-        b.typed.remove(&id);
-        self.router
-            .counters
-            .lazy_prepare
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(true)
-    }
-
-    /// Makes sure client statement `id` is prepared on the current backend.
-    /// Returns false if preparing failed and the client got the error.
-    async fn ensure_prepared(&mut self, id: u32) -> io::Result<bool> {
-        let Some(st) = self.stmts.get(&id) else {
-            // Callers answer unknown statements themselves (`reply_unknown_stmt`).
-            return Ok(true);
-        };
-        if self.backends[self.cur].stmt_ids.contains_key(&id) {
-            return Ok(true);
-        }
-        let mut pkt = Vec::with_capacity(st.sql.len() + 1);
-        pkt.push(cmd::STMT_PREPARE);
-        pkt.extend_from_slice(&st.sql);
-        self.prelude.push(Internal {
-            pkt,
-            expect: Expect::Prepare(id),
-            barrier: true,
-        });
-        self.drain_prelude().await
     }
 
     /// Rewrites the client statement ID in `pkt` to the current backend's.
@@ -1814,11 +2547,10 @@ impl Session {
     }
 
     fn can_pipeline_execute(&self, cursor: bool, entry: Option<&Classified>) -> bool {
+        // All executes run on the same synchronized transaction backend.
         !cursor
             && !self.is_sticky()
             && self.backends[self.cur].in_trans()
-            && self.pending_begin.is_none()
-            && self.prelude.is_empty()
             && !self.catch_up_needed(self.cur)
             && self.verify_from.is_none()
             && matches!(
@@ -1831,13 +2563,33 @@ impl Session {
                 .is_some_and(|p| matches!(p.first(), Some(&cmd::STMT_EXECUTE | &cmd::QUERY)))
     }
 
+    /// The backend for executing client statement `id` (classified as `c`)
+    /// with the parameters in `pkt`.
+    fn route_execute(
+        &self,
+        id: u32,
+        pkt: &[u8],
+        layout: Option<(usize, usize)>,
+        c: &Classified,
+    ) -> Option<String> {
+        let stmt = &self.stmts[&id];
+        let types = stmt.types.as_deref();
+        let utf8_client = is_utf8_collation(self.hs.collation);
+        let values = layout
+            .and_then(|(at, n)| route_params_fast(pkt, at, n, types, c.max_param, utf8_client));
+        let (addr, _) = self.route(
+            c,
+            stmt.db.as_deref(),
+            values.as_ref().map(InlineBuf::as_slice),
+        );
+        addr
+    }
+
     async fn on_execute(&mut self, pkt: &mut Vec<u8>) -> io::Result<()> {
+        let pending = self.pending_handoff.take();
         if pkt.len() < 10 {
-            if !self.flush_begin_or_reply().await? {
-                return Ok(());
-            }
             self.forward(pkt).await?;
-            self.relay_result(false, false).await?;
+            self.relay_result(false, true).await?;
             return Ok(());
         }
         let id = stmt_id(pkt).unwrap_or(0);
@@ -1868,65 +2620,39 @@ impl Session {
             }
         }
         let entry = self.stmts.get(&id).map(|st| Arc::clone(&st.entry));
-        let held = self.pending_begin.is_some();
-        if (self.at_boundary() || held)
+        if let (Some(h), Some(c)) = (pending, &entry)
+            && !cursor
+            && self.may_hand_off(c)
+            && let Some(addr) = self.route_execute(id, pkt, layout, c)
+            && self.may_hand_off_to(&addr)
+        {
+            {
+                let c = Arc::clone(c);
+                return self.hand_off(addr, h, pkt, &c, Some((id, layout))).await;
+            }
+        }
+        if self.at_boundary()
             && let Some(c) = &entry
         {
-            // Prepared BEGIN / COMMIT / ROLLBACK (sysbench prepares them):
-            // same holding rules as for COM_QUERY.
-            match c.kind {
-                Kind::Begin if c.hold_begin && !self.blocked => {
-                    let autocommit = self.backends[self.cur].status & status::AUTOCOMMIT;
-                    let sql = self
-                        .stmts
-                        .get(&id)
-                        .map(|st| query_packet(&st.sql))
-                        .unwrap_or_default();
-                    self.pending_begin = Some((sql, c.simple_begin));
-                    return self
-                        .client
-                        .send(&wire::ok_packet(autocommit | status::IN_TRANS))
-                        .await;
-                }
-                Kind::Commit | Kind::Rollback if held => {
-                    self.pending_begin = None;
-                    let autocommit = self.backends[self.cur].status & status::AUTOCOMMIT;
-                    return self.client.send(&wire::ok_packet(autocommit)).await;
-                }
-                _ => {}
-            }
-            let addr = {
-                let types = self.stmts.get(&id).and_then(|st| st.types.as_deref());
-                let utf8_client = is_utf8_collation(self.hs.collation);
-                let values = layout.and_then(|(at, n)| {
-                    route_params_fast(pkt, at, n, types, c.max_param, utf8_client)
-                });
-                let (addr, _) = self.route(c, values.as_ref().map(InlineBuf::as_slice));
-                addr
-            };
+            let addr = self.route_execute(id, pkt, layout, c);
             if addr.is_some() {
                 self.router
                     .counters
                     .txn_routed
                     .fetch_add(1, Ordering::Relaxed);
             }
-            self.switch_to(addr, c.prev_dependent).await;
-        }
-        if !self.ensure_prepared(id).await? {
-            return Ok(());
+            self.switch_to(addr, c.prev_dependent).await?;
         }
         self.map_stmt_id(pkt);
         self.ensure_execute_types(id, layout, pkt);
         if self.can_pipeline_execute(cursor, entry.as_deref()) {
             return self.execute_pipelined_batch(pkt, entry).await;
         }
-        if !self.send_with_prelude(pkt).await? {
-            return Ok(());
-        }
+        self.send_with_catch_up(pkt).await?;
         self.long_data.remove(&id);
         let ok = match entry {
             Some(c) => self.relay_statement(cursor, &c, true).await?,
-            None => self.relay_result(cursor, false).await?,
+            None => self.relay_result(cursor, true).await?,
         };
         if cursor && ok && self.backends[self.cur].status & status::CURSOR_EXISTS != 0 {
             self.open_cursors.insert(id);
@@ -2072,7 +2798,7 @@ impl Session {
             self.client.seq = resp_seq;
             let was_in_trans = self.backends[self.cur].in_trans();
             self.observed = Observed::default();
-            self.relay_result_opts(false, false, false).await?;
+            self.relay_result(false, false).await?;
             if let Some(c) = classified {
                 self.after_statement(&c, was_in_trans, is_exec);
             }
@@ -2133,17 +2859,7 @@ impl Session {
         {
             return self.reply_unknown_stmt(id, "stmt_reset").await;
         }
-        if !self.flush_begin_or_reply().await? {
-            return Ok(());
-        }
         let id = stmt_id(pkt).unwrap_or(0);
-        if self.stmts.contains_key(&id) && !self.backends[self.cur].stmt_ids.contains_key(&id) {
-            // Not prepared here yet: nothing to reset.
-            self.long_data.remove(&id);
-            self.open_cursors.remove(&id);
-            let st = self.backends[self.cur].status;
-            return self.client.send(&wire::ok_packet(st)).await;
-        }
         self.map_stmt_id(pkt);
         self.forward(pkt).await?;
         if self.relay_one().await? {
@@ -2164,36 +2880,24 @@ impl Session {
         let Some(id) = stmt_id(pkt).filter(|id| self.stmts.contains_key(id)) else {
             return Ok(());
         };
-        if !self.flush_begin_or_reply().await? {
-            return Ok(());
-        }
         // Long data lives on one connection until the statement executes,
         // resets, or closes.
         self.long_data.insert(id);
-        if !self.ensure_prepared(id).await? {
-            return Ok(());
-        }
         self.map_stmt_id(pkt);
         self.forward(pkt).await
     }
 
     async fn on_fetch(&mut self, pkt: &mut [u8]) -> io::Result<()> {
-        if let Some(id) = stmt_id(pkt) {
-            if !self.stmts.contains_key(&id) {
-                return self.reply_unknown_stmt(id, "stmt_fetch").await;
-            }
-            // Known in the logical session, but not prepared on `cur`: a cursor
-            // exists only on the connection that executed it.
-            if !self.backends[self.cur].stmt_ids.contains_key(&id) {
-                return self.reply_cursor_not_open().await;
-            }
-        }
-        if !self.flush_begin_or_reply().await? {
-            return Ok(());
-        }
         let id = stmt_id(pkt);
+        if let Some(id) = id
+            && !self.stmts.contains_key(&id)
+        {
+            return self.reply_unknown_stmt(id, "stmt_fetch").await;
+        }
         self.map_stmt_id(pkt);
         self.forward(pkt).await?;
+        self.found_rows = None;
+        self.backends[self.cur].found_rows = None;
         let ok = self.relay_until_eof().await?;
         if let Some(id) = id
             && (!ok || self.backends[self.cur].status & status::CURSOR_EXISTS == 0)
@@ -2214,22 +2918,7 @@ impl Session {
             .await
     }
 
-    /// Answers `COM_STMT_FETCH` for a known session statement without an open
-    /// cursor on the current backend (`ER_SP_CURSOR_NOT_OPEN`).
-    async fn reply_cursor_not_open(&mut self) -> io::Result<()> {
-        self.client
-            .send(&wire::err_packet(
-                ER_SP_CURSOR_NOT_OPEN,
-                b"24000",
-                "Cursor is not open",
-            ))
-            .await
-    }
-
     async fn on_change_user(&mut self, pkt: &[u8]) -> io::Result<()> {
-        if !self.flush_begin_or_reply().await? {
-            return Ok(());
-        }
         let parsed = parse_change_user(pkt, self.caps & cap::SECURE_CONNECTION != 0);
         let cur = self.cur;
         self.forward(pkt).await?;
@@ -2279,19 +2968,53 @@ impl Session {
 
     // ---- verification ----------------------------------------------------
 
+    async fn probe_and_restore(&mut self, i: usize) -> io::Result<String> {
+        let (raw, _) = self.show_session_states(i).await?;
+        let mut states = serde_json::from_str(&raw)
+            .map_err(|e| other(format!("bad verification session states: {e}")))?;
+        self.restore_probe_results_on(i, &mut states).await?;
+        Ok(raw)
+    }
+
     /// Compares the session states of backend `from` and the current one
-    /// (`--verify-session-states`, for tests).
+    /// (`--verify-session-states`, for tests), restoring statement result
+    /// metadata (`FOUND_ROWS()`, `ROW_COUNT()`, warnings) on both connections
+    /// so verification probes never alter user-observable session semantics.
     async fn verify(&mut self, from: usize) -> io::Result<()> {
-        let a = self.show_session_states(from).await;
-        let b = self.show_session_states(self.cur).await;
-        let (a, b) = match (a, b) {
-            (Ok((a, _)), Ok((b, _))) => (normalize_states(&a), normalize_states(&b)),
-            (Err(e), _) | (_, Err(e)) => {
-                eprintln!("locality-router: verify: {e}");
+        let a = match self.probe_and_restore(from).await {
+            Ok(raw) => raw,
+            Err(e) => {
+                eprintln!("locality-router: discarding failed verification source: {e}");
+                self.retire_backend(from, false).await;
+                self.router
+                    .counters
+                    .verify_mismatch
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
         };
+        let b = self.probe_and_restore(self.cur).await?;
         let counters = &self.router.counters;
+        let compare = |states: &str, i: usize| {
+            let ids = &self.backends[i].stmt_ids;
+            live_states(states, ids)
+                .map(|v| by_client_id(v, ids))
+                .map(normalize_states)
+        };
+        let (a, b) = match (compare(&a, from), compare(&b, self.cur)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                counters.verify_mismatch.fetch_add(1, Ordering::Relaxed);
+                eprintln!("locality-router: invalid session states: {e}");
+                return Ok(());
+            }
+        };
+        // A cold switch has already probed the source, so compare the
+        // target with the logical count captured before that SHOW.
+        if self.backends[self.cur].found_rows != self.found_rows {
+            counters.verify_mismatch.fetch_add(1, Ordering::Relaxed);
+            return Err(other("FOUND_ROWS differs after switch"));
+        }
         if a == b {
             counters.verify_ok.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -2305,6 +3028,25 @@ impl Session {
         }
         Ok(())
     }
+}
+
+fn next_client_stmt_id<V>(next: &mut u32, live: &HashMap<u32, V>) -> u32 {
+    loop {
+        let id = *next;
+        *next = next.wrapping_add(1).max(1);
+        if !live.contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+/// A connection is reusable only after a complete, idle acknowledgement.
+fn idle_ok_status(p: &[u8]) -> Option<u16> {
+    if wire::kind(p) != PacketKind::Ok {
+        return None;
+    }
+    let s = wire::ok_status(p)? & !status::TIDB_ONE_MASK;
+    (s & (status::IN_TRANS | status::MORE_RESULTS) == 0).then_some(s)
 }
 
 fn err_text(p: &[u8]) -> String {
@@ -2342,6 +3084,17 @@ fn parse_change_user(pkt: &[u8], secure_conn: bool) -> Option<(Vec<u8>, Option<S
     Some((user, db))
 }
 
+fn decode_session_row(row: &[u8]) -> io::Result<(String, Option<Vec<u8>>)> {
+    let mut pos = 0;
+    let states = wire::lenenc_bytes(row, &mut pos)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "bad session state row"))?;
+    let token = wire::lenenc_bytes(row, &mut pos)
+        .filter(|t| !t.is_empty())
+        .map(<[u8]>::to_vec);
+    Ok((states.to_owned(), token))
+}
+
 /// `SET SESSION_STATES '<states>'` as a `COM_QUERY` packet.
 fn set_states_packet(states: &str) -> Vec<u8> {
     let mut sql = b"\x03SET SESSION_STATES '".to_vec();
@@ -2357,38 +3110,104 @@ fn set_states_packet(states: &str) -> Vec<u8> {
     sql
 }
 
-/// Prepares session states from `SHOW SESSION_STATES` for another
-/// connection: binary-protocol prepared statements are dropped (the router
-/// prepares them on demand), text-protocol ones (`PREPARE name FROM ...`)
-/// stay. Returns the states and the `LAST_INSERT_ID()` they carry.
-fn prepare_states(states: &str) -> io::Result<(String, u64)> {
-    let mut v: Json =
-        serde_json::from_str(states).map_err(|e| other(format!("bad session states: {e}")))?;
-    let lii = v.get("last-insert-id").and_then(Json::as_u64).unwrap_or(0);
-    retain_text_prepared(&mut v);
-    Ok((v.to_string(), lii))
+/// Writes `SET SESSION_STATES` and, pipelined in the same TCP flush, a
+/// `SET SESSION tidb_one_txn_handoff = ON` probe (when `want_handoff`) and the
+/// `tidb_one_found_rows` probe (when `probe_found_rows`).
+async fn write_states_and_handoff_probe(
+    conn: &mut PacketConn,
+    states: &str,
+    want_handoff: bool,
+    probe_found_rows: bool,
+) -> io::Result<()> {
+    conn.reset_seq();
+    conn.write(&set_states_packet(states)).await?;
+    if want_handoff {
+        conn.reset_seq();
+        conn.write(&query_packet(b"SET SESSION tidb_one_txn_handoff = ON"))
+            .await?;
+    }
+    if probe_found_rows {
+        conn.reset_seq();
+        conn.write(&query_packet(FOUND_ROWS_PROBE)).await?;
+    }
+    conn.flush().await
 }
 
-fn retain_text_prepared(v: &mut Json) {
-    let Some(obj) = v.as_object_mut() else { return };
-    if let Some(Json::Object(ps)) = obj.get_mut("prepared-stmts") {
-        ps.retain(|_, s| {
-            s.get("name")
-                .and_then(Json::as_str)
-                .is_some_and(|n| !n.is_empty())
+/// Reads the replies `write_states_and_handoff_probe` asked for, returning
+/// `(applied, handoff_ok, found_rows_ok)`.
+async fn read_states_and_handoff_probe(
+    conn: &mut PacketConn,
+    want_handoff: bool,
+    probe_found_rows: bool,
+) -> io::Result<(Vec<u8>, bool, bool)> {
+    let applied = conn.read().await?;
+    let handoff_ok = if want_handoff {
+        wire::kind(&conn.read().await?) == PacketKind::Ok
+    } else {
+        false
+    };
+    let found_rows_ok = if probe_found_rows {
+        wire::kind(&conn.read().await?) == PacketKind::Ok
+    } else {
+        false
+    };
+    Ok((applied, handoff_ok, found_rows_ok))
+}
+
+/// Keep named statements and every live binary statement with its original
+/// ID, database and parameter types. `TiDB` can retain closed statements for
+/// transaction retry. Migrating those would resurrect them on the target.
+/// If a live ID is missing, abort the switch and keep the source connection.
+fn live_states(states: &str, stmt_ids: &HashMap<u32, u32>) -> io::Result<Json> {
+    let mut v: Json =
+        serde_json::from_str(states).map_err(|e| other(format!("bad session states: {e}")))?;
+    let mut missing: HashSet<_> = stmt_ids.values().copied().collect();
+    if let Some(ps) = v.get_mut("prepared-stmts").and_then(Json::as_object_mut) {
+        ps.retain(|id, stmt| {
+            stmt["name"].as_str().is_some_and(|n| !n.is_empty())
+                || (stmt["text"].is_string()
+                    && id.parse::<u32>().is_ok_and(|id| missing.remove(&id)))
         });
-        if ps.is_empty() {
+        if ps.is_empty()
+            && let Some(obj) = v.as_object_mut()
+        {
             obj.remove("prepared-stmts");
         }
     }
+    if let Some(id) = missing.iter().next() {
+        return Err(other(format!(
+            "missing binary statement {id} in session states"
+        )));
+    }
+    Ok(v)
 }
 
-/// Session states without what legitimately differs between two connections
-/// of one session: statement-level results, binary prepared statements (they
-/// are router-owned), and the prepared statement ID counter.
-fn normalize_states(states: &str) -> Json {
-    let mut v: Json = serde_json::from_str(states).unwrap_or(Json::Null);
-    retain_text_prepared(&mut v);
+/// Keys binary statements by client statement ID: a statement a warm
+/// connection prepared by its SQL (`Session::prepare_on`) has another server
+/// ID there than on the connection it was first prepared on.
+fn by_client_id(mut v: Json, stmt_ids: &HashMap<u32, u32>) -> Json {
+    let client: HashMap<u32, u32> = stmt_ids.iter().map(|(c, s)| (*s, *c)).collect();
+    if let Some(ps) = v.get_mut("prepared-stmts").and_then(Json::as_object_mut) {
+        for (id, stmt) in std::mem::take(ps) {
+            let binary = stmt["name"].as_str().is_none_or(str::is_empty);
+            let key = match id.parse::<u32>().ok().and_then(|s| client.get(&s)) {
+                Some(c) if binary => format!("client {c}"),
+                _ => id,
+            };
+            ps.insert(key, stmt);
+        }
+    }
+    v
+}
+
+/// Parameter types are cached per connection and refreshed before execution.
+/// Verify the statement IDs, SQL and original database even on warm switches.
+fn normalize_states(mut v: Json) -> Json {
+    if let Some(ps) = v.get_mut("prepared-stmts").and_then(Json::as_object_mut) {
+        for stmt in ps.values_mut().filter_map(Json::as_object_mut) {
+            stmt.remove("types");
+        }
+    }
     if let Some(obj) = v.as_object_mut() {
         for k in [
             "prepared-stmt-id",
@@ -2796,6 +3615,171 @@ mod tests {
 
     type ExecTypeLog = Arc<std::sync::Mutex<Vec<(u8, Vec<u8>)>>>;
 
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct MockStmt {
+        text: String,
+        db: String,
+        #[serde(skip)]
+        types: Option<Vec<u8>>,
+    }
+
+    #[derive(Default, serde::Serialize, serde::Deserialize)]
+    #[serde(default, rename_all = "kebab-case")]
+    struct MockSessionStates {
+        current_db: String,
+        prepared_stmt_id: u32,
+        prepared_stmts: HashMap<u32, MockStmt>,
+        last_insert_id: u64,
+        found_rows: u64,
+        #[serde(skip)]
+        sql_mode: String,
+        track: Option<String>,
+        handoff: Option<String>,
+        tx_read_ts: Option<String>,
+    }
+
+    /// The mock `TiDB`'s TSO, shared by every mock backend.
+    static MOCK_TSO: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(460_000_000_000_000_000);
+    /// Mock connections with IDs in `[n, n + 100)` for each `n` listed fail a
+    /// `BEGIN` that has a start TS armed.
+    static MOCK_REFUSE_ARMED_BEGIN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    /// Mock connections with IDs in `[n, n + 100)` for each `n` listed refuse
+    /// `SET SESSION_STATES`.
+    static MOCK_REFUSE_STATES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    /// Mock connections with IDs in `[n, n + 100)` for each `n` listed
+    /// simulate an older `tidb-one` server without `tidb_one_txn_handoff`.
+    static MOCK_NO_TXN_HANDOFF: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    /// Mock connections with IDs in `[n, n + 100)` for each `n` listed
+    /// simulate a `tidb-one` server without `tidb_one_found_rows`.
+    static MOCK_NO_FOUND_ROWS_VAR: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    /// Exact mock connection ID -> failure mode (`"err"`, `"malformed"`,
+    /// `"bad_status"`) for `SET SESSION tidb_one_txn_start_ts = 0`.
+    static MOCK_DISARM_FAIL: std::sync::Mutex<Vec<(u32, &'static str)>> =
+        std::sync::Mutex::new(Vec::new());
+    /// Overrides for the reply to `ROLLBACK`, keyed by exact connection ID.
+    static MOCK_ROLLBACK_REPLIES: std::sync::Mutex<Vec<(u32, Vec<u8>)>> =
+        std::sync::Mutex::new(Vec::new());
+    /// `(connection ID, start TS)` of every transaction a mock `BEGIN` started.
+    static MOCK_STARTED: std::sync::Mutex<Vec<(u32, u64)>> = std::sync::Mutex::new(Vec::new());
+
+    fn mock_knob(knob: &std::sync::Mutex<Vec<u32>>, id: u32) -> bool {
+        knob.lock()
+            .is_ok_and(|k| k.iter().any(|n| (*n..*n + 100).contains(&id)))
+    }
+
+    fn set_mock_knob(knob: &std::sync::Mutex<Vec<u32>>, first_conn_id: u32) {
+        if let Ok(mut k) = knob.lock() {
+            k.push(first_conn_id);
+        }
+    }
+
+    /// Start TS of the transactions mock connection `id` started.
+    fn mock_started(id: u32) -> Vec<u64> {
+        MOCK_STARTED.lock().map_or_else(
+            |_| Vec::new(),
+            |v| {
+                v.iter()
+                    .filter(|(c, _)| *c == id)
+                    .map(|(_, ts)| *ts)
+                    .collect()
+            },
+        )
+    }
+
+    /// Start TS of the last transaction a mock connection with an ID in
+    /// `[first, first + 100)` started.
+    fn last_started(first: u32) -> u64 {
+        MOCK_STARTED.lock().map_or(0, |v| {
+            v.iter()
+                .rev()
+                .find(|(c, _)| (first..first + 100).contains(c))
+                .map_or(0, |(_, ts)| *ts)
+        })
+    }
+
+    /// Whether `log` has lines containing each of `wanted`, in that order.
+    fn logged_in_order(log: &CmdLog, wanted: &[&str]) -> bool {
+        let lines = logged(log);
+        let mut it = lines.iter();
+        wanted.iter().all(|w| it.any(|l| l.contains(w)))
+    }
+
+    /// An OK packet with `status` and last-insert-id `lii`.
+    fn ok_with(lii: u64, status: u16) -> Vec<u8> {
+        let mut p = vec![0x00, 0x00];
+        wire::put_lenenc_int(&mut p, lii);
+        p.extend_from_slice(&status.to_le_bytes());
+        p.extend_from_slice(&[0, 0]);
+        p
+    }
+
+    impl MockSessionStates {
+        fn snapshot(&self) -> String {
+            let mut states = serde_json::json!(self);
+            if self.found_rows == 0
+                && let Some(obj) = states.as_object_mut()
+            {
+                obj.remove("found-rows");
+            }
+            states["sys-vars"] = serde_json::json!({
+                "sql_mode": self.sql_mode, "character_set_client": "utf8mb4",
+                "character_set_connection": "utf8mb4", "collation_connection": "utf8mb4_bin",
+                "tidb_enable_window_function":"ON", "tidb_enable_strict_double_type_check":"OFF",
+                "character_set_database":"utf8mb4", "collation_database":"utf8mb4_bin"
+            });
+            states.to_string()
+        }
+
+        fn prepare(&mut self, text: String, db: &str) -> u32 {
+            self.prepared_stmt_id += 1;
+            let id = self.prepared_stmt_id;
+            let old = self.prepared_stmts.insert(
+                id,
+                MockStmt {
+                    text,
+                    db: db.to_owned(),
+                    types: None,
+                },
+            );
+            assert!(old.is_none(), "reused live backend statement {id}");
+            id
+        }
+
+        fn apply(&mut self, sql: &str) -> io::Result<()> {
+            let raw = sql
+                .strip_prefix("SET SESSION_STATES '")
+                .and_then(|s| s.strip_suffix('\''))
+                .ok_or_else(|| other("invalid SET SESSION_STATES"))?
+                .replace("\\'", "'")
+                .replace("\\\\", "\\");
+            let json: Json = serde_json::from_str(&raw).map_err(io::Error::other)?;
+            let mut parsed: Self =
+                serde_json::from_value(json.clone()).map_err(io::Error::other)?;
+            if let Some(mode) = json
+                .get("sys-vars")
+                .and_then(|v| v.get("sql_mode"))
+                .and_then(Json::as_str)
+            {
+                mode.clone_into(&mut parsed.sql_mode);
+            }
+            let metadata_only = json.get("prepared-stmt-id").is_some()
+                && json.get("sys-vars").is_none()
+                && json.get("track").is_none()
+                && json.get("handoff").is_none()
+                && json.get("prepared-stmts").is_none();
+            if metadata_only {
+                self.current_db = parsed.current_db;
+                self.prepared_stmt_id = parsed.prepared_stmt_id;
+                self.last_insert_id = parsed.last_insert_id;
+                self.found_rows = parsed.found_rows;
+            } else {
+                *self = parsed;
+            }
+            Ok(())
+        }
+    }
+
     /// Mock `MySQL` backend for end-to-end pipelined routing and type-rebind tests.
     #[allow(clippy::too_many_lines)]
     async fn spawn_mock_backend(
@@ -2827,8 +3811,7 @@ mod tests {
                         return;
                     }
                     let mut in_trans = false;
-                    let mut next_stmt = 1u32;
-                    let mut stmt_params: HashMap<u32, (usize, Option<Vec<u8>>)> = HashMap::new();
+                    let mut states = MockSessionStates::default();
                     loop {
                         conn.reset_seq();
                         let Ok(pkt) = conn.read().await else {
@@ -2838,43 +3821,37 @@ mod tests {
                         let st = status::AUTOCOMMIT | if in_trans { status::IN_TRANS } else { 0 };
                         match c {
                             cmd::QUIT => break,
+                            cmd::RESET_CONNECTION => {
+                                states = MockSessionStates::default();
+                                in_trans = false;
+                                let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                            }
+                            cmd::STMT_CLOSE => {
+                                states.prepared_stmts.remove(&stmt_id(&pkt).unwrap_or(0));
+                            }
                             cmd::QUERY => {
-                                let sql = String::from_utf8_lossy(&pkt[1..]).to_uppercase();
-                                if sql.starts_with("SET SESSION TIDB_ONE_SESSION_TRACK")
-                                    || sql.starts_with("SET SESSION_STATES")
-                                {
+                                let raw = String::from_utf8_lossy(&pkt[1..]);
+                                let sql = raw.to_uppercase();
+                                if sql.starts_with("SET SESSION TIDB_ONE_SESSION_TRACK") {
+                                    states.track = Some("on".to_owned());
+                                    let _ = conn.send(&wire::ok_packet(st)).await;
+                                } else if sql.starts_with("SET SESSION_STATES") {
+                                    if states.apply(&raw).is_err() {
+                                        return;
+                                    }
                                     let _ = conn.send(&wire::ok_packet(st)).await;
                                 } else if sql == "SHOW SESSION_STATES" {
-                                    // 2-column result set: (states, token).
-                                    let _ = conn.write(&[2]).await;
-                                    let _ = conn
-                                        .write(
-                                            b"\x03def\0\0\0\x01s\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0",
-                                        )
-                                        .await;
-                                    let _ = conn
-                                        .write(
-                                            b"\x03def\0\0\0\x01t\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0",
-                                        )
-                                        .await;
-                                    let mut row = Vec::new();
-                                    row.push(2);
-                                    row.extend_from_slice(b"{}");
-                                    row.push(3);
-                                    row.extend_from_slice(b"tok");
-                                    let _ = conn.write(&row).await;
-                                    let _ = conn
-                                        .write(&[
-                                            0xfe,
-                                            0,
-                                            0,
-                                            (st & 0xff) as u8,
-                                            (st >> 8) as u8,
-                                            0,
-                                            0,
-                                        ])
-                                        .await;
-                                    let _ = conn.flush().await;
+                                    "gasha".clone_into(&mut states.current_db);
+                                    let json = states.snapshot();
+                                    let _ = send_row(&mut conn, &[&json, "tok"]).await;
+                                } else if sql.starts_with("BEGIN; INSERT INTO USER_GASHA_ENTRY") {
+                                    if let Ok(mut guard) = log.lock() {
+                                        guard.push(b'M');
+                                    }
+                                    let more = st | status::IN_TRANS | status::MORE_RESULTS;
+                                    let _ = conn.write(&wire::ok_packet(more)).await;
+                                    let _ = conn.write(&wire::ok_packet(more)).await;
+                                    let _ = conn.send(&wire::ok_packet(st)).await;
                                 } else if sql == "BEGIN" {
                                     in_trans = true;
                                     if let Ok(mut guard) = log.lock() {
@@ -2903,9 +3880,8 @@ mod tests {
                                         nparams = nparams.saturating_add(1);
                                     }
                                 }
-                                let id = next_stmt;
-                                next_stmt += 1;
-                                stmt_params.insert(id, (usize::from(nparams), None));
+                                let id = states
+                                    .prepare(String::from_utf8_lossy(sql).into_owned(), "gasha");
                                 let mut ok = vec![0x00];
                                 ok.extend_from_slice(&id.to_le_bytes());
                                 ok.extend_from_slice(&0u16.to_le_bytes()); // ncols
@@ -2924,16 +3900,24 @@ mod tests {
                             }
                             cmd::STMT_EXECUTE => {
                                 let id = stmt_id(&pkt).unwrap_or(0);
+                                let Some(stmt) = states.prepared_stmts.get_mut(&id) else {
+                                    let _ = conn
+                                        .send(&wire::err_packet(
+                                            ER_UNKNOWN_STMT_HANDLER,
+                                            b"HY000",
+                                            "unknown statement",
+                                        ))
+                                        .await;
+                                    continue;
+                                };
                                 let mut err = false;
-                                if let Some((nparams, stored_types)) = stmt_params.get_mut(&id)
-                                    && *nparams > 0
-                                {
+                                let nparams = stmt.text.matches('?').count();
+                                if nparams > 0 {
                                     let at = 10 + nparams.div_ceil(8);
                                     match pkt.get(at).copied() {
                                         Some(1) => {
-                                            if let Some(t) = pkt.get(at + 1..at + 1 + 2 * *nparams)
-                                            {
-                                                *stored_types = Some(t.to_vec());
+                                            if let Some(t) = pkt.get(at + 1..at + 1 + 2 * nparams) {
+                                                stmt.types = Some(t.to_vec());
                                                 if let Some(tl) = &tlog
                                                     && let Ok(mut g) = tl.lock()
                                                 {
@@ -2944,7 +3928,7 @@ mod tests {
                                             }
                                         }
                                         Some(0) => {
-                                            if let Some(cur_t) = stored_types.clone() {
+                                            if let Some(cur_t) = stmt.types.clone() {
                                                 if let Some(tl) = &tlog
                                                     && let Ok(mut g) = tl.lock()
                                                 {
@@ -2979,7 +3963,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn pipelined_insert_odku_routes_to_partition_leader_and_batches() -> io::Result<()> {
+    async fn insert_odku_routes_at_boundaries_and_pins_pipelined_transactions() -> io::Result<()> {
         let log1 = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log2 = Arc::new(std::sync::Mutex::new(Vec::new()));
         let addr1 = spawn_mock_backend(101, Arc::clone(&log1), None).await?;
@@ -3039,7 +4023,8 @@ mod tests {
             | cap::SECURE_CONNECTION
             | cap::PLUGIN_AUTH
             | cap::CONNECT_WITH_DB
-            | cap::DEPRECATE_EOF;
+            | cap::DEPRECATE_EOF
+            | 0x0001_0000; // CLIENT_MULTI_STATEMENTS
         let mut hs = Vec::new();
         hs.extend_from_slice(&caps.to_le_bytes());
         hs.extend_from_slice(&(16u32 << 20).to_le_bytes());
@@ -3080,71 +4065,60 @@ mod tests {
         };
         let exec2 = vec![cmd::STMT_EXECUTE, 2, 0, 0, 0, 0, 1, 0, 0, 0];
 
-        // Send a full pipelined transaction for u_for_s2 (must switch from addr1 -> addr2!):
-        // BEGIN + exec1 + exec2 + exec1 + COMMIT in ONE TCP flush!
-        for pkt in [
-            query_packet(b"BEGIN"),
-            make_exec1(&u_for_s2),
-            exec2.clone(),
-            make_exec1(&u_for_s2),
-            query_packet(b"COMMIT"),
+        // Route an autocommit execute by partition, then send a full transaction
+        // in one TCP flush. Its first execute targets the opposite partition.
+        // Once BEGIN succeeds, the entire batch must stay on the current backend.
+        for (home, away) in [
+            (&u_for_s2, &u_for_s1),
+            (&u_for_s1, &u_for_s2),
+            (&u_for_s2, &u_for_s1),
         ] {
-            cli.reset_seq();
-            cli.write(&pkt).await?;
-        }
-        cli.flush().await?;
-        for _ in 0..5 {
-            let resp = cli.read().await?;
-            assert_eq!(wire::kind(&resp), PacketKind::Ok);
+            let resp = command(&mut cli, &make_exec1(home)).await?;
+            assert_eq!(wire::ok_status(&resp), Some(status::AUTOCOMMIT));
+            for pkt in [
+                query_packet(b"BEGIN"),
+                make_exec1(away),
+                exec2.clone(),
+                make_exec1(home),
+                query_packet(b"COMMIT"),
+            ] {
+                cli.reset_seq();
+                cli.write(&pkt).await?;
+            }
+            cli.flush().await?;
+            for i in 0..5 {
+                let resp = cli.read().await?;
+                let txn = if i < 4 { status::IN_TRANS } else { 0 };
+                assert_eq!(wire::ok_status(&resp), Some(status::AUTOCOMMIT | txn));
+            }
         }
 
-        // Send a second pipelined transaction for u_for_s1 (must switch warm back to addr1!).
-        for pkt in [
-            query_packet(b"BEGIN"),
-            make_exec1(&u_for_s1),
-            exec2.clone(),
-            query_packet(b"COMMIT"),
-        ] {
-            cli.reset_seq();
-            cli.write(&pkt).await?;
-        }
-        cli.flush().await?;
-        for _ in 0..4 {
-            let resp = cli.read().await?;
-            assert_eq!(wire::kind(&resp), PacketKind::Ok);
-        }
-
-        // Run one more pipelined tx on addr2 (now all statements are warm & prepared on addr2).
-        for pkt in [
-            query_packet(b"BEGIN"),
-            make_exec1(&u_for_s2),
-            exec2,
-            make_exec1(&u_for_s2),
-            query_packet(b"COMMIT"),
-        ] {
-            cli.reset_seq();
-            cli.write(&pkt).await?;
-        }
-        cli.flush().await?;
-        for _ in 0..5 {
-            let resp = cli.read().await?;
-            assert_eq!(wire::kind(&resp), PacketKind::Ok);
-        }
-
+        // A single COM_QUERY already supplies the partition key before BEGIN.
+        // Route it as one command to store 1 and relay all three results.
+        let sql = format!(
+            "BEGIN; INSERT INTO user_gasha_entry (user_id, v) VALUES ('{u_for_s1}', 1) ON DUPLICATE KEY UPDATE v=v+1; COMMIT"
+        );
+        let first = command(&mut cli, &query_packet(sql.as_bytes())).await?;
+        let more = status::AUTOCOMMIT | status::IN_TRANS | status::MORE_RESULTS;
+        assert_eq!(wire::ok_status(&first), Some(more));
+        assert_eq!(wire::ok_status(&cli.read().await?), Some(more));
+        assert_eq!(
+            wire::ok_status(&cli.read().await?),
+            Some(status::AUTOCOMMIT)
+        );
         cli.reset_seq();
         cli.send(&[cmd::QUIT]).await?;
         let _ = proxy_task.await;
 
-        assert_eq!(r.counters.route_partition.load(Ordering::Relaxed), 3);
-        assert_eq!(r.counters.txn_routed.load(Ordering::Relaxed), 3);
-        // Backend 2 ran the 2 transactions for u_for_s2: B, E, E, E, C twice.
+        assert_eq!(r.counters.route_partition.load(Ordering::Relaxed), 4);
+        assert_eq!(r.counters.txn_routed.load(Ordering::Relaxed), 4);
         let l2 = log2.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(l2, b"BEEECBEEEC".to_vec());
-        // Backend 1 ran the 1 transaction for u_for_s1: B, E, E, C.
+        assert_eq!(l2, b"EBEEECEBEEEC");
         let l1 = log1.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(l1, b"BEEC".to_vec());
-        // Check that warm switch happened on tx 2 & 3 (only 1 dial + 2 warm switches).
+        assert_eq!(l1, b"EBEEECM");
         assert_eq!(r.counters.switch_dial.load(Ordering::Relaxed), 1);
+        // The first return restores the zero count replaced by SHOW on dial.
+        assert_eq!(r.counters.switch_delta.load(Ordering::Relaxed), 1);
         assert_eq!(r.counters.switch_warm.load(Ordering::Relaxed), 2);
         Ok(())
     }
@@ -3319,29 +4293,51 @@ mod tests {
     }
 
     #[test]
-    fn prepared_states_keep_text_statements() {
-        let states = r#"{"sys-vars":{"autocommit":"ON"},"prepared-stmts":{"1":{"text":"select ?"},"2":{"name":"s","text":"select 1"}},"prepared-stmt-id":2,"last-insert-id":42}"#;
-        let (out, lii) = prepare_states(states).unwrap_or_default();
-        assert_eq!(lii, 42);
-        let v: Json = serde_json::from_str(&out).unwrap_or(Json::Null);
-        assert!(v["prepared-stmts"].get("1").is_none());
-        assert_eq!(v["prepared-stmts"]["2"]["name"], "s");
-        assert_eq!(v["prepared-stmt-id"], 2);
-        let (out, lii) =
-            prepare_states(r#"{"prepared-stmts":{"1":{"text":"select ?"}}}"#).unwrap_or_default();
-        assert_eq!(lii, 0);
-        assert_eq!(out, "{}");
-        assert!(prepare_states("not json").is_err());
+    fn nullable_session_token_allows_context_capture() -> io::Result<()> {
+        assert_eq!(decode_session_row(b"\x02{}\xfb")?, ("{}".into(), None));
+        assert_eq!(
+            decode_session_row(b"\x02{}\x01x")?,
+            ("{}".into(), Some(vec![b'x']))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_requires_binary_statement_ids_and_preserves_database() -> io::Result<()> {
+        let states = r#"{"current-db":"b","prepared-stmts":{"7":{"text":"select ?","db":"a","types":"CAI="},"8":{"name":"s","text":"select 1"}},"last-insert-id":42}"#;
+        let live = live_states(states, &HashMap::from([(1, 7)]))?;
+        assert_eq!(live["last-insert-id"], 42);
+        assert_eq!(live["prepared-stmts"]["7"]["types"], "CAI=");
+        let closed = live_states(states, &HashMap::new())?;
+        assert!(closed["prepared-stmts"].get("7").is_none());
+        assert_eq!(closed["prepared-stmts"]["8"]["name"], "s");
+        assert_eq!(
+            live_states(
+                r#"{"prepared-stmts":{"1":{"text":"select ?"}}}"#,
+                &HashMap::new()
+            )?,
+            serde_json::json!({})
+        );
+        for id in [1, 8] {
+            assert!(live_states(states, &HashMap::from([(1, id)])).is_err());
+        }
+        assert!(live_states("not json", &HashMap::new()).is_err());
+        let v = normalize_states(live);
+        assert_eq!(v["prepared-stmts"]["7"]["db"], "a");
+        assert_eq!(v["prepared-stmts"]["8"]["name"], "s");
+        assert_eq!(v["current-db"], "b");
+        assert!(v["prepared-stmts"]["7"].get("types").is_none());
+        Ok(())
     }
 
     #[test]
     fn normalized_states_ignore_statement_results() {
-        let a = normalize_states(
-            r#"{"sys-vars":{"x":"1"},"found-rows":3,"query-info":{"a":1},"status":3,"prepared-stmt-id":9}"#,
-        );
-        let b = normalize_states(r#"{"sys-vars":{"x":"1"},"status":16387}"#);
+        let a = normalize_states(serde_json::json!({
+            "sys-vars":{"x":"1"}, "found-rows":3, "query-info":{"a":1}, "status":3, "prepared-stmt-id":9
+        }));
+        let b = normalize_states(serde_json::json!({"sys-vars":{"x":"1"},"status":16387}));
         assert_eq!(a, b);
-        let c = normalize_states(r#"{"sys-vars":{"x":"2"},"last-insert-id":5}"#);
+        let c = normalize_states(serde_json::json!({"sys-vars":{"x":"2"},"last-insert-id":5}));
         assert_ne!(a, c);
         let d = states_diff(&a, &c);
         assert!(d.contains("sys-vars[\"x\"]"), "{d}");
@@ -3424,6 +4420,27 @@ mod tests {
         }
         conn.write(&row).await?;
         let st = status::AUTOCOMMIT.to_le_bytes();
+        conn.write(&[0xfe, 0, 0, st[0], st[1], 0, 0]).await?;
+        conn.flush().await
+    }
+
+    /// A text result set (`DEPRECATE_EOF`) with `n` single-column rows.
+    async fn send_n_rows(conn: &mut PacketConn, n: u64, in_trans: bool) -> io::Result<()> {
+        conn.write(&[1]).await?;
+        conn.write(b"\x03def\0\0\0\x01v\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0")
+            .await?;
+        for idx in 0..n {
+            let s = idx.to_string();
+            let mut row = Vec::new();
+            wire::put_lenenc_int(&mut row, s.len() as u64);
+            row.extend_from_slice(s.as_bytes());
+            conn.write(&row).await?;
+        }
+        let mut flags = status::AUTOCOMMIT;
+        if in_trans {
+            flags |= status::IN_TRANS;
+        }
+        let st = flags.to_le_bytes();
         conn.write(&[0xfe, 0, 0, st[0], st[1], 0, 0]).await?;
         conn.flush().await
     }
@@ -3562,6 +4579,7 @@ mod tests {
             request
         };
         let mut cur_user = b"root".to_vec();
+        let mut db = String::new();
         if let Some(hs) = parse_mock_handshake(&hs_pkt) {
             if hs.plugin == b"tidb_session_token"
                 && let Some(tok_user) = hs.auth.strip_prefix(b"tok:")
@@ -3585,15 +4603,21 @@ mod tests {
                 return Ok(());
             }
             cur_user = hs.user.to_vec();
+            db = String::from_utf8_lossy(hs.db.unwrap_or_default()).into_owned();
         }
         conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await?;
         let ok = wire::ok_packet(status::AUTOCOMMIT);
         let mut lii = 0u64;
+        let mut found_rows = 0u64;
+        let mut sql_mode = String::new();
         let mut tracking = false;
         let mut in_trans = false;
         let mut one_shot_ts: Option<String> = None;
-        let mut next_stmt = 1u32;
-        let mut stmts: HashMap<u32, String> = HashMap::new();
+        // Transaction handoff, like `TiDB` with `tidb_one_txn_handoff`.
+        let mut handoff = false;
+        let mut armed: Option<u64> = None;
+        let mut start_ts = 0u64;
+        let mut states = MockSessionStates::default();
         let mut cursors: HashSet<u32> = HashSet::new();
         let status_ok = |in_trans: bool, tracking: bool, changed: bool, blocked: bool| {
             let mut st = status::AUTOCOMMIT;
@@ -3636,9 +4660,9 @@ mod tests {
             match command {
                 cmd::QUIT => return Ok(()),
                 cmd::INIT_DB => {
-                    let db = String::from_utf8_lossy(&pkt[1..]).into_owned();
-                    log_push(&log, format!("{id} init_db {db}"));
-                    if db.eq_ignore_ascii_case("bad_db") {
+                    let new_db = String::from_utf8_lossy(&pkt[1..]).into_owned();
+                    log_push(&log, format!("{id} init_db {new_db}"));
+                    if new_db.eq_ignore_ascii_case("bad_db") {
                         conn.send(&wire::err_packet(
                             1049,
                             b"42000",
@@ -3646,6 +4670,7 @@ mod tests {
                         ))
                         .await?;
                     } else {
+                        db = new_db;
                         conn.send(&ok).await?;
                     }
                 }
@@ -3653,43 +4678,176 @@ mod tests {
                     let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
                     let up = sql.to_uppercase();
                     log_push(&log, format!("{id} {sql}"));
+                    let plain_begin = matches!(
+                        up.as_str(),
+                        "BEGIN" | "BEGIN PESSIMISTIC" | "BEGIN OPTIMISTIC" | "START TRANSACTION"
+                    );
+                    if up.ends_with("WHERE (") {
+                        // Simulate an older `TiDB` parse error before `handleStmt`,
+                        // which returned `ERR 1064` without clearing `armed`.
+                        conn.send(&wire::err_packet(
+                            1064,
+                            b"42000",
+                            "You have an error in your SQL syntax",
+                        ))
+                        .await?;
+                        continue;
+                    }
+                    if let Some(ts) = armed
+                        && !plain_begin
+                    {
+                        armed = None;
+                        conn.send(&wire::err_packet(
+                            1105,
+                            b"HY000",
+                            &format!("the statement after `SET tidb_one_txn_start_ts = {ts}` must be BEGIN"),
+                        ))
+                        .await?;
+                        continue;
+                    }
                     if up.starts_with("SET SESSION TIDB_ONE_SESSION_TRACK = ON") {
-                        tracking = true;
-                        conn.send(&ok).await?;
+                        if up.contains("TIDB_ONE_TXN_HANDOFF = ON")
+                            && mock_knob(&MOCK_NO_TXN_HANDOFF, id)
+                        {
+                            conn.send(&wire::err_packet(
+                                1193,
+                                b"HY000",
+                                "Unknown system variable 'tidb_one_txn_handoff'",
+                            ))
+                            .await?;
+                        } else {
+                            tracking = true;
+                            handoff = up.contains("TIDB_ONE_TXN_HANDOFF = ON");
+                            conn.send(&ok).await?;
+                        }
+                    } else if up == "SET SESSION TIDB_ONE_TXN_HANDOFF = ON" {
+                        if mock_knob(&MOCK_NO_TXN_HANDOFF, id) {
+                            conn.send(&wire::err_packet(
+                                1193,
+                                b"HY000",
+                                "Unknown system variable 'tidb_one_txn_handoff'",
+                            ))
+                            .await?;
+                        } else {
+                            handoff = true;
+                            conn.send(&status_ok(in_trans, tracking, true, one_shot_ts.is_some()))
+                                .await?;
+                        }
+                    } else if let Some(v) = up.strip_prefix("SET SESSION TIDB_ONE_TXN_START_TS = ")
+                    {
+                        let ts: u64 = v.trim().parse().unwrap_or(0);
+                        let disarm_fail = (ts == 0)
+                            .then(|| {
+                                MOCK_DISARM_FAIL.lock().ok().and_then(|v| {
+                                    v.iter().find(|(cid, _)| *cid == id).map(|(_, m)| *m)
+                                })
+                            })
+                            .flatten();
+                        if let Some(mode) = disarm_fail {
+                            match mode {
+                                "err" => {
+                                    conn.send(&wire::err_packet(1105, b"HY000", "disarm refused"))
+                                        .await?;
+                                }
+                                "malformed" => {
+                                    conn.send(&[0x00, 0x00]).await?;
+                                }
+                                _ => {
+                                    conn.send(&ok_with(0, status::AUTOCOMMIT | status::IN_TRANS))
+                                        .await?;
+                                }
+                            }
+                        } else if !(tracking && handoff) || in_trans {
+                            conn.send(&wire::err_packet(1105, b"HY000", "cannot arm a start TS"))
+                                .await?;
+                        } else {
+                            armed = (ts != 0).then_some(ts);
+                            conn.send(&status_ok(in_trans, tracking, true, false))
+                                .await?;
+                        }
+                    } else if let Some(v) = up.strip_prefix("SET SESSION TIDB_ONE_FOUND_ROWS = ") {
+                        if mock_knob(&MOCK_NO_FOUND_ROWS_VAR, id) {
+                            conn.send(&wire::err_packet(
+                                1193,
+                                b"HY000",
+                                "Unknown system variable 'tidb_one_found_rows'",
+                            ))
+                            .await?;
+                        } else {
+                            // `@@tidb_one_found_rows` keeps the value.
+                            if let Ok(n) = v.trim().parse::<u64>() {
+                                found_rows = n;
+                                log_push(&log, format!("{id} set_found_rows={n}"));
+                            }
+                            conn.send(&status_ok(in_trans, tracking, true, one_shot_ts.is_some()))
+                                .await?;
+                        }
+                    } else if up == "SELECT @@TIDB_CURRENT_TS" {
+                        send_row(&mut conn, &[&start_ts.to_string()]).await?;
+                        found_rows = 1;
                     } else if up.starts_with("SELECT TRANSPORT FROM ") {
                         let transport = if conn.is_tls() { "TLS" } else { "plain" };
                         send_row(&mut conn, &[transport]).await?;
+                        found_rows = 1;
+                    } else if up == "SHOW SESSION_STATES" && in_trans {
+                        conn.send(&wire::err_packet(
+                            8147,
+                            b"HY000",
+                            "cannot migrate the current session: session has an active transaction",
+                        ))
+                        .await?;
                     } else if up == "SHOW SESSION_STATES" {
-                        let states = match (tracking, &one_shot_ts) {
-                            (true, Some(ts)) => format!(
-                                "{{\"last-insert-id\":{lii},\"track\":\"on\",\"tx-read-ts\":\"{ts}\"}}"
-                            ),
-                            (true, None) => {
-                                format!("{{\"last-insert-id\":{lii},\"track\":\"on\"}}")
-                            }
-                            (false, Some(ts)) => {
-                                format!("{{\"last-insert-id\":{lii},\"tx-read-ts\":\"{ts}\"}}")
-                            }
-                            (false, None) => format!("{{\"last-insert-id\":{lii}}}"),
-                        };
+                        states.current_db.clone_from(&db);
+                        states.handoff = handoff.then(|| "on".to_owned());
+                        states.last_insert_id = lii;
+                        states.found_rows = found_rows;
+                        states.sql_mode.clone_from(&sql_mode);
+                        states.track = tracking.then(|| "on".to_owned());
+                        states.tx_read_ts.clone_from(&one_shot_ts);
+                        let json = states.snapshot();
                         let tok = format!("tok:{}", String::from_utf8_lossy(&cur_user));
-                        send_row(&mut conn, &[&states, &tok]).await?;
+                        send_row(&mut conn, &[&json, &tok]).await?;
+                        found_rows = 1;
+                    } else if up.starts_with("SET SESSION_STATES")
+                        && mock_knob(&MOCK_REFUSE_STATES, id)
+                    {
+                        conn.send(&wire::err_packet(
+                            1146,
+                            b"42S02",
+                            "Table 'd.dropped' doesn't exist",
+                        ))
+                        .await?;
                     } else if up.starts_with("SET SESSION_STATES") {
-                        lii = sql
-                            .split("\"last-insert-id\":")
-                            .nth(1)
-                            .and_then(|s| {
-                                s.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
-                            })
-                            .unwrap_or(0);
-                        tracking = sql.contains("\"track\":\"on\"");
-                        one_shot_ts = sql
-                            .split("\"tx-read-ts\":\"")
-                            .nth(1)
-                            .and_then(|s| s.split('"').next())
-                            .map(str::to_owned);
+                        states.apply(&sql)?;
+                        handoff = !mock_knob(&MOCK_NO_TXN_HANDOFF, id)
+                            && states.handoff.as_deref() == Some("on");
+                        db.clone_from(&states.current_db);
+                        lii = states.last_insert_id;
+                        found_rows = states.found_rows;
+                        sql_mode.clone_from(&states.sql_mode);
+                        tracking = states.track.as_deref() == Some("on");
+                        one_shot_ts = states.tx_read_ts.clone();
                         conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
                             .await?;
+                    } else if let Some(rest) = up
+                        .strip_prefix("DROP DATABASE ")
+                        .or_else(|| up.strip_prefix("DROP SCHEMA "))
+                    {
+                        let dropped = rest
+                            .trim()
+                            .strip_prefix("IF EXISTS ")
+                            .unwrap_or(rest.trim())
+                            .trim_matches('`')
+                            .trim();
+                        if in_trans {
+                            in_trans = false;
+                            one_shot_ts = None;
+                            start_ts = 0;
+                        }
+                        if db.eq_ignore_ascii_case(dropped) {
+                            db.clear();
+                        }
+                        conn.send(&status_ok(false, tracking, true, false)).await?;
                     } else if up == "USE BAD_DB" {
                         conn.send(&wire::err_packet(
                             1049,
@@ -3697,6 +4855,9 @@ mod tests {
                             "Unknown database 'bad_db'",
                         ))
                         .await?;
+                    } else if up.starts_with("USE ") {
+                        sql[4..].trim().clone_into(&mut db);
+                        conn.send(&ok).await?;
                     } else if up.starts_with("SET TRANSACTION READ ONLY AS OF")
                         || up.starts_with("SET @@TX_READ_TS")
                     {
@@ -3720,10 +4881,43 @@ mod tests {
                             conn.send(&status_ok(in_trans, tracking, true, true))
                                 .await?;
                         }
+                    } else if up == "BEGIN WORK" {
+                        conn.send(&wire::err_packet(1064, b"42000", "invalid BEGIN WORK"))
+                            .await?;
                     } else if up == "BEGIN; COMMIT;" {
                         one_shot_ts = None;
                         conn.send(&status_ok(false, tracking, false, false)).await?;
-                    } else if up == "BEGIN" || up.starts_with("START TRANSACTION") {
+                    } else if up.starts_with("BEGIN; /*!") || up.starts_with("BEGIN /* MOCK ") {
+                        // Include responses to an apparently standalone BEGIN to
+                        // test the wire guard independently of the tokenizer.
+                        in_trans = true;
+                        let st = status::AUTOCOMMIT | status::IN_TRANS;
+                        let ts = status::TIDB_ONE_TXN_START_TS;
+                        if up == "BEGIN /* MOCK ROWS */" {
+                            conn.write(&[1]).await?;
+                            conn.write(b"column").await?;
+                            conn.write(b"\x011").await?;
+                            let mut end = ok_with(999_999, st | ts);
+                            end[0] = 0xfe;
+                            conn.send(&end).await?;
+                        } else {
+                            let more = st | status::MORE_RESULTS;
+                            if up == "BEGIN /* MOCK LAST TS */" {
+                                conn.write(&ok_with(0, more)).await?;
+                                conn.send(&ok_with(999_999, st | ts)).await?;
+                            } else {
+                                conn.write(&ok_with(999_999, more | ts)).await?;
+                                if up == "BEGIN /* MOCK ERR */" {
+                                    conn.send(&wire::err_packet(1062, b"23000", "duplicate"))
+                                        .await?;
+                                } else {
+                                    let mut update = ok_with(0, st);
+                                    update[1] = 1; // affected rows
+                                    conn.send(&update).await?;
+                                }
+                            }
+                        }
+                    } else if plain_begin || up.starts_with("START TRANSACTION") {
                         if up.contains("AS OF") && (up.contains("2099") || one_shot_ts.is_some()) {
                             conn.send(&wire::err_packet(
                                 1105,
@@ -3731,12 +4925,46 @@ mod tests {
                                 "invalid or conflicting as of timestamp",
                             ))
                             .await?;
+                        } else if armed.is_some() && mock_knob(&MOCK_REFUSE_ARMED_BEGIN, id) {
+                            // A failed BEGIN keeps the start TS armed.
+                            conn.send(&wire::err_packet(
+                                1105,
+                                b"HY000",
+                                "cannot start at the armed TS",
+                            ))
+                            .await?;
                         } else {
                             in_trans = true;
-                            conn.send(&status_ok(true, tracking, false, one_shot_ts.is_some()))
-                                .await?;
+                            start_ts = armed
+                                .take()
+                                .unwrap_or_else(|| MOCK_TSO.fetch_add(1, Ordering::Relaxed));
+                            if let Ok(mut v) = MOCK_STARTED.lock() {
+                                v.push((id, start_ts));
+                            }
+                            let mut st = status::AUTOCOMMIT | status::IN_TRANS;
+                            if tracking && one_shot_ts.is_some() {
+                                st |= status::TIDB_ONE_UNMIGRATABLE;
+                            }
+                            if tracking && handoff {
+                                conn.send(&ok_with(start_ts, st | status::TIDB_ONE_TXN_START_TS))
+                                    .await?;
+                            } else {
+                                conn.send(&ok_with(0, st)).await?;
+                            }
                         }
                     } else if up == "COMMIT" || up == "ROLLBACK" {
+                        if up == "ROLLBACK" {
+                            let reply = MOCK_ROLLBACK_REPLIES
+                                .lock()
+                                .map_err(|_| other("mock rollback replies poisoned"))?
+                                .iter()
+                                .find(|(cid, _)| *cid == id)
+                                .map(|(_, p)| p.clone());
+                            if let Some(p) = reply {
+                                conn.send(&p).await?;
+                                continue;
+                            }
+                        }
                         // Like TiDB `CleanupTxnReadTSIfUsed()`: ending an explicit
                         // transaction consumes `tx_read_ts`, whereas a bare
                         // `COMMIT` / `ROLLBACK` outside a transaction leaves an
@@ -3745,6 +4973,7 @@ mod tests {
                             in_trans = false;
                             one_shot_ts = None;
                         }
+                        start_ts = 0;
                         conn.send(&status_ok(false, tracking, false, one_shot_ts.is_some()))
                             .await?;
                     } else if up.starts_with("UPDATE ") && one_shot_ts.is_some() {
@@ -3756,11 +4985,53 @@ mod tests {
                             "only support read-only statement during read-only staleness transactions",
                         ))
                         .await?;
+                    } else if up == "DO LAST_INSERT_ID(42); DO LAST_INSERT_ID(0)" {
+                        let flags = status::AUTOCOMMIT
+                            | status::TIDB_ONE_LAST_INSERT_ID
+                            | status::SESSION_STATE_CHANGED
+                            | status::MORE_RESULTS;
+                        conn.write(&ok_with(42, flags)).await?;
+                        lii = 0;
+                        conn.send(&ok_with_lii(lii)).await?;
                     } else if up.starts_with("INSERT") || up.starts_with("DO LAST_INSERT_ID(") {
                         lii = last_number(&sql);
                         conn.send(&ok_with_lii(lii)).await?;
                     } else if up == "SELECT LAST_INSERT_ID()" {
                         send_row(&mut conn, &[&lii.to_string()]).await?;
+                        found_rows = 1;
+                    } else if up == "SELECT FOUND_ROWS()" {
+                        let cur_fr = found_rows;
+                        send_row(&mut conn, &[&cur_fr.to_string()]).await?;
+                        found_rows = 1;
+                    } else if let Some(rest) = up.strip_prefix("SELECT MOCK_ROWS ") {
+                        let n = rest
+                            .split_whitespace()
+                            .next()
+                            .and_then(|w| w.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        if !in_trans && (up.contains(" FROM T1") || up.contains(" FROM T2")) {
+                            one_shot_ts = None;
+                        }
+                        send_n_rows(&mut conn, n, in_trans).await?;
+                        found_rows = n;
+                    } else if up == "UPDATE T2 SET REF = FOUND_ROWS()" {
+                        log_push(&log, format!("{id} wrote_found_rows={found_rows}"));
+                        conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
+                            .await?;
+                    } else if up.starts_with("SET ")
+                        && let Some(pos) = up.find("SQL_MODE")
+                    {
+                        let after = up[pos + "SQL_MODE".len()..].trim_start();
+                        if let Some(rhs) = after.strip_prefix('=') {
+                            let rhs = rhs.trim_start();
+                            if let Some(inner) = rhs.strip_prefix('\'')
+                                && let Some(end) = inner.find('\'')
+                            {
+                                inner[..end].clone_into(&mut sql_mode);
+                            }
+                        }
+                        conn.send(&status_ok(in_trans, tracking, true, one_shot_ts.is_some()))
+                            .await?;
                     } else {
                         // Only a statement that reads a real table (or `EXECUTE`)
                         // consumes `tx_read_ts`; `SELECT 1`, `SELECT EXTRACT(... FROM ...)`,
@@ -3777,10 +5048,15 @@ mod tests {
                 cmd::RESET_CONNECTION => {
                     log_push(&log, format!("{id} reset"));
                     lii = 0;
+                    found_rows = 0;
+                    sql_mode.clear();
                     tracking = false;
+                    handoff = false;
+                    armed = None;
+                    start_ts = 0;
                     in_trans = false;
                     one_shot_ts = None;
-                    stmts.clear();
+                    states = MockSessionStates::default();
                     cursors.clear();
                     conn.send(&ok).await?;
                 }
@@ -3800,13 +5076,19 @@ mod tests {
                         conn.send(&wire::err_packet(1045, b"28000", "access denied"))
                             .await?;
                     } else {
-                        if let Some((u, _)) = parse_change_user(&pkt, true) {
+                        if let Some((u, new_db)) = parse_change_user(&pkt, true) {
                             cur_user = u;
+                            db = new_db.unwrap_or_default();
                         }
-                        stmts.clear();
+                        states = MockSessionStates::default();
                         cursors.clear();
                         lii = 0;
+                        found_rows = 0;
+                        sql_mode.clear();
                         tracking = false;
+                        handoff = false;
+                        armed = None;
+                        start_ts = 0;
                         in_trans = false;
                         one_shot_ts = None;
                         conn.send(&ok).await?;
@@ -3814,10 +5096,9 @@ mod tests {
                 }
                 cmd::STMT_PREPARE => {
                     let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
-                    let sid = next_stmt;
-                    next_stmt += 1;
-                    log_push(&log, format!("{id} prepare #{sid} {sql}"));
-                    stmts.insert(sid, sql);
+                    let sid = states.prepare(sql, &db);
+                    let text = &states.prepared_stmts[&sid].text;
+                    log_push(&log, format!("{id} prepare #{sid} {text}"));
                     let mut p = vec![0x00];
                     p.extend_from_slice(&sid.to_le_bytes());
                     p.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
@@ -3826,8 +5107,14 @@ mod tests {
                 cmd::STMT_EXECUTE => {
                     let sid = stmt_id(&pkt).unwrap_or(0);
                     let use_cursor = pkt.get(5).copied().unwrap_or(0) != 0;
-                    if let Some(sql) = stmts.get(&sid) {
+                    if let Some(stmt) = states.prepared_stmts.get(&sid) {
+                        let sql = &stmt.text;
                         log_push(&log, format!("{id} execute #{sid} {sql}"));
+                        if armed.take().is_some() {
+                            conn.send(&wire::err_packet(1105, b"HY000", "must be BEGIN"))
+                                .await?;
+                            continue;
+                        }
                         if use_cursor {
                             cursors.insert(sid);
                             conn.write(&[1]).await?;
@@ -3858,18 +5145,48 @@ mod tests {
                                 .await?;
                                 continue;
                             }
+                            if up_stmt == "BEGIN PESSIMISTIC" {
+                                conn.send(&wire::err_packet(
+                                    1105,
+                                    b"HY000",
+                                    "cannot open transaction",
+                                ))
+                                .await?;
+                                continue;
+                            }
+                            let mut reported = 0;
                             if up_stmt == "BEGIN" || up_stmt.starts_with("START TRANSACTION") {
                                 in_trans = true;
+                                start_ts = MOCK_TSO.fetch_add(1, Ordering::Relaxed);
+                                if tracking && handoff {
+                                    reported = start_ts;
+                                }
                             } else if up_stmt == "COMMIT" || up_stmt == "ROLLBACK" {
                                 if in_trans {
                                     in_trans = false;
                                     one_shot_ts = None;
                                 }
+                                start_ts = 0;
                             } else if !in_trans {
                                 one_shot_ts = None;
                             }
-                            conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
+                            if up_stmt == "UPDATE T2 SET REF = FOUND_ROWS()" {
+                                log_push(&log, format!("{id} wrote_found_rows={found_rows}"));
+                            }
+                            if reported != 0 {
+                                let st = status::AUTOCOMMIT
+                                    | status::IN_TRANS
+                                    | status::TIDB_ONE_TXN_START_TS;
+                                conn.send(&ok_with(reported, st)).await?;
+                            } else {
+                                conn.send(&status_ok(
+                                    in_trans,
+                                    tracking,
+                                    false,
+                                    one_shot_ts.is_some(),
+                                ))
                                 .await?;
+                            }
                         }
                     } else {
                         log_push(&log, format!("{id} execute #{sid} unknown"));
@@ -3879,13 +5196,13 @@ mod tests {
                 cmd::STMT_CLOSE => {
                     let sid = stmt_id(&pkt).unwrap_or(0);
                     log_push(&log, format!("{id} close #{sid}"));
-                    stmts.remove(&sid);
+                    states.prepared_stmts.remove(&sid);
                     cursors.remove(&sid);
                 }
                 cmd::STMT_SEND_LONG_DATA => {
                     let sid = stmt_id(&pkt).unwrap_or(0);
                     log_push(&log, format!("{id} long_data #{sid}"));
-                    if !stmts.contains_key(&sid) {
+                    if !states.prepared_stmts.contains_key(&sid) {
                         // Like TiDB: an error packet nobody asked for.
                         conn.send(&unknown(sid, "stmt_send_longdata")).await?;
                     }
@@ -3893,7 +5210,7 @@ mod tests {
                 cmd::STMT_RESET => {
                     let sid = stmt_id(&pkt).unwrap_or(0);
                     log_push(&log, format!("{id} reset #{sid}"));
-                    if stmts.contains_key(&sid) {
+                    if states.prepared_stmts.contains_key(&sid) {
                         cursors.remove(&sid);
                         conn.send(&ok).await?;
                     } else {
@@ -3914,7 +5231,7 @@ mod tests {
                         eof.extend_from_slice(&[0, 0]);
                         conn.write(&eof).await?;
                         conn.flush().await?;
-                    } else if stmts.contains_key(&sid) {
+                    } else if states.prepared_stmts.contains_key(&sid) {
                         conn.send(&wire::err_packet(
                             ER_SP_CURSOR_NOT_OPEN,
                             b"24000",
@@ -4371,6 +5688,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_prepare_context_never_rolls_back_the_source() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let a = spawn_state_backend(13200, Arc::clone(&log_a), None).await?;
+        let b = spawn_state_backend(13300, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&a, 1), (&b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), a).await?;
+        let mut cli = connect_client(proxy).await?;
+        // No migration has taken a snapshot. SHOW is forbidden in this txn.
+        expect_ok(&mut cli, "BEGIN").await?;
+        let prep = command(&mut cli, b"\x16SELECT * FROM t2").await?;
+        let id = stmt_id(&prep).ok_or_else(|| other("prepare failed"))?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        expect_ok(&mut cli, "BEGIN").await?;
+        let exec = command(&mut cli, &execute_packet(id)).await?;
+        assert_eq!(wire::kind(&exec), PacketKind::Ok);
+        expect_ok(&mut cli, "COMMIT").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert!(logged(&log_b).is_empty());
+        assert!(!logged(&log_a).iter().any(|l| l.ends_with("ROLLBACK")));
+        assert_eq!(r.counters.switch_prepare_unknown.load(Ordering::Relaxed), 2);
+        cli.reset_seq();
+        cli.send(&stmt_packet_for(cmd::STMT_CLOSE, id)).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        quit(cli, task).await;
+        assert!(
+            logged(&log_b)
+                .iter()
+                .any(|s| s.ends_with("SELECT * FROM t2"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_restore_remaps_every_live_statement_after_the_reset() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let a = spawn_state_backend(2300, Arc::clone(&log_a), None).await?;
+        let b = spawn_state_backend(2400, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&a, 1), (&b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // Both connections are warm before either PREPARE, but a session
+        // state change before each PREPARE leaves the other one behind, so it
+        // needs the base session restored before preparing either statement.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        for (sql, id) in [
+            (b"\x16SELECT 'first' FROM t2".as_slice(), 1),
+            (b"\x16SELECT 'second' FROM t1", 2),
+        ] {
+            expect_ok(&mut cli, "SET @@tx_read_ts = ''").await?;
+            let prep = command(&mut cli, sql).await?;
+            assert_eq!(stmt_id(&prep), Some(id));
+            let reply = command(&mut cli, &execute_packet(id)).await?;
+            assert_eq!(wire::kind(&reply), PacketKind::Ok);
+        }
+        quit(cli, task).await;
+
+        // A prepares client #1. B re-prepares it as #2 and assigns #3 to
+        // client #2. Back on A these become #4 and #5 respectively.
+        let log_a = logged(&log_a);
+        let log_b = logged(&log_b);
+        assert!(
+            log_a
+                .iter()
+                .any(|s| s == "2300 execute #5 SELECT 'second' FROM t1"),
+            "{log_a:?}"
+        );
+        assert!(
+            log_b
+                .iter()
+                .any(|s| s == "2400 execute #2 SELECT 'first' FROM t2"),
+            "{log_b:?}"
+        );
+        assert!(
+            log_a
+                .iter()
+                .any(|l| l.contains("prepare #4 SELECT 'first' FROM t2"))
+        );
+        assert!(
+            log_a
+                .iter()
+                .any(|l| l.contains("prepare #5 SELECT 'second' FROM t1"))
+        );
+        assert!(log_b.iter().all(|l| !l.contains("prepared-stmts")));
+        assert_eq!(r.counters.switch_migrate.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unknown_statement_ids_are_not_forwarded() -> io::Result<()> {
         let (log_a, log_b) = (new_log(), new_log());
         let addr_a = spawn_state_backend(2100, Arc::clone(&log_a), None).await?;
@@ -4380,24 +5789,30 @@ mod tests {
         let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a.clone()).await?;
         let mut cli = connect_client(proxy).await?;
 
-        // S1 and S2 are client statements 1 and 2, prepared on a.
+        // Reserve backend ID 1, as a previous text PREPARE could have done.
+        // Client IDs 1 and 2 map to 2 and 3 on A, then 4 and 5 on B.
+        expect_ok(
+            &mut cli,
+            r#"SET SESSION_STATES '{"current-db":"d","prepared-stmt-id":1,"track":"on"}'"#,
+        )
+        .await?;
         for sql in ["SELECT * FROM t1", "SELECT * FROM t2"] {
             let mut p = vec![cmd::STMT_PREPARE];
             p.extend_from_slice(sql.as_bytes());
             assert_eq!(wire::kind(&command(&mut cli, &p).await?), PacketKind::Ok);
         }
-        // S2 runs on b, where it is prepared as b's statement 1.
+        // S2 runs on B under its new backend ID.
         assert_eq!(
             wire::kind(&command(&mut cli, &execute_packet(2)).await?),
             PacketKind::Ok
         );
-        // Close S1. Its ID, and IDs never handed out, name nothing; on b
-        // statement 1 is S2, which used to run in their place.
+        // Close S1. Client ID 5 must also be rejected even though it names
+        // a live statement on b.
         cli.reset_seq();
         cli.send(&stmt_packet(cmd::STMT_CLOSE, 1)).await?;
         for (pkt, what) in [
             (execute_packet(1), "stmt_execute"),
-            (execute_packet(3), "stmt_execute"),
+            (execute_packet(5), "stmt_execute"),
             (stmt_packet(cmd::STMT_RESET, 1), "stmt_reset"),
             (fetch_packet(1, 1), "stmt_fetch"),
         ] {
@@ -4424,7 +5839,8 @@ mod tests {
 
         let lb = logged(&log_b);
         let executed: Vec<_> = lb.iter().filter(|l| l.contains("execute")).collect();
-        assert_eq!(executed, ["2200 execute #1 SELECT * FROM t2"], "{lb:?}");
+        assert_eq!(executed, ["2200 execute #5 SELECT * FROM t2"], "{lb:?}");
+        assert!(lb.iter().any(|s| s.contains(" close #4")), "{lb:?}");
         assert!(
             !lb.iter().any(|l| l.contains("long_data")
                 || l.contains(" reset #")
@@ -4845,6 +6261,19 @@ mod tests {
         expect_ok(&mut cli, "INSERT INTO t1 VALUES (42)").await?;
         expect_ok(&mut cli, "DO LAST_INSERT_ID(0)").await?;
         expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(query_value(&mut cli, "SELECT LAST_INSERT_ID()").await?, "0");
+
+        // An earlier result in the same command must not overwrite the
+        // reset delivered in the last OK when the session switches again.
+        let batch = query_packet(b"DO LAST_INSERT_ID(42); DO LAST_INSERT_ID(0)");
+        let first = command(&mut cli, &batch).await?;
+        assert_eq!(wire::ok_last_insert_id(&first), Some(42));
+        assert_eq!(
+            wire::ok_status(&first),
+            Some(status::AUTOCOMMIT | status::MORE_RESULTS)
+        );
+        assert_eq!(wire::ok_last_insert_id(&cli.read().await?), Some(0));
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
         let got = query_value(&mut cli, "SELECT LAST_INSERT_ID()").await?;
         quit(cli, task).await;
 
@@ -5031,6 +6460,444 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_begin_returns_backend_error_on_the_original_command() -> io::Result<()> {
+        let log = new_log();
+        let addr = spawn_state_backend(8450, Arc::clone(&log), None).await?;
+        let (proxy, task) = spawn_proxy(Router::new(vec![], vec![]), addr).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // A caller that writes only after a successful BEGIN must see the
+        // backend's rejection here, before it decides whether to send DML.
+        let reply = command(&mut cli, &query_packet(b"BEGIN WORK")).await?;
+        assert_eq!(
+            reply,
+            wire::err_packet(1064, b"42000", "invalid BEGIN WORK")
+        );
+        expect_ok(&mut cli, "SELECT 1").await?;
+
+        // A successful PREPARE does not guarantee successful EXECUTE.
+        let prep = command(&mut cli, b"\x16BEGIN PESSIMISTIC").await?;
+        let sid = stmt_id(&prep).ok_or_else(|| other("prepare failed"))?;
+        let reply = command(&mut cli, &execute_packet(sid)).await?;
+        assert_eq!(
+            reply,
+            wire::err_packet(1105, b"HY000", "cannot open transaction")
+        );
+        expect_ok(&mut cli, "SELECT 2").await?;
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_transaction_moves_to_its_first_statement_with_its_start_ts() -> io::Result<()>
+    {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(9100, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(9200, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // 1. BEGIN runs on A. The client sees neither the start TS nor its flag.
+        let begin = command(&mut cli, &query_packet(b"BEGIN")).await?;
+        assert_eq!(wire::kind(&begin), PacketKind::Ok);
+        assert_eq!(wire::ok_last_insert_id(&begin), Some(0));
+        let st = wire::ok_status(&begin).unwrap_or(0);
+        assert_ne!(st & status::IN_TRANS, 0);
+        assert_eq!(st & status::TIDB_ONE_MASK, 0);
+        let ts = mock_started(9100)[0];
+
+        // 2. The first statement belongs on B, which has no connection yet: the
+        // empty transaction on A is rolled back, the session moves, and B
+        // starts the transaction at A's start TS before the statement.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(
+            query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+            ts.to_string()
+        );
+        assert!(logged_in_order(
+            &log_a,
+            &["BEGIN", "ROLLBACK", "SHOW SESSION_STATES"]
+        ));
+        assert!(logged_in_order(
+            &log_b,
+            &[
+                "SET SESSION_STATES",
+                &format!("SET SESSION tidb_one_txn_start_ts = {ts}"),
+                "BEGIN",
+                "SELECT * FROM t2",
+                "SELECT @@tidb_current_ts",
+            ]
+        ));
+        expect_ok(&mut cli, "COMMIT").await?;
+
+        // 3. A transaction whose first statement is local stays.
+        let b_before = logged(&log_b).len();
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        let b_new = logged(&log_b)[b_before..].to_vec();
+        assert_eq!(b_new.len(), 3, "{b_new:?}");
+
+        // 4. A warm target takes the transaction in the same write as the
+        // statement; the empty transaction left on B is rolled back after.
+        let a_before = logged(&log_a).len();
+        expect_ok(&mut cli, "BEGIN").await?;
+        let ts = last_started(9200);
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        let a_new = logged(&log_a)[a_before..].to_vec();
+        assert_eq!(
+            a_new,
+            [
+                format!("9100 SET SESSION tidb_one_txn_start_ts = {ts}"),
+                "9100 BEGIN".to_owned(),
+                "9100 SELECT * FROM t1".to_owned(),
+                "9100 COMMIT".to_owned(),
+            ]
+        );
+        assert!(
+            logged(&log_b)
+                .last()
+                .is_some_and(|l| l.ends_with("ROLLBACK"))
+        );
+
+        // 5. A statement prepared inside the transaction is prepared on the
+        // warm target by its SQL instead of migrating the session.
+        let prep = command(&mut cli, b"\x16SELECT * FROM t2").await?;
+        let sid = stmt_id(&prep).ok_or_else(|| other("prepare failed"))?;
+        expect_ok(&mut cli, "BEGIN").await?;
+        let ts = last_started(9100);
+        let reply = command(&mut cli, &execute_packet(sid)).await?;
+        assert_eq!(wire::kind(&reply), PacketKind::Ok);
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert!(logged_in_order(
+            &log_b,
+            &[
+                "prepare #",
+                &format!("SET SESSION tidb_one_txn_start_ts = {ts}"),
+                "BEGIN",
+                "execute #",
+                "COMMIT",
+            ]
+        ));
+        let c = &r.counters;
+        assert_eq!(c.txn_handoff.load(Ordering::Relaxed), 3);
+        assert_eq!(c.txn_handoff_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(c.lazy_prepare.load(Ordering::Relaxed), 1);
+        assert_eq!(c.switch_migrate.load(Ordering::Relaxed), 0);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_rollback_retires_source_after_warm_handoff() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(15900, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(16000, Arc::clone(&log_b), None).await?;
+        MOCK_ROLLBACK_REPLIES
+            .lock()
+            .map_err(|_| other("mock rollback replies poisoned"))?
+            .extend([
+                // OK header and length, but a truncated length-encoded integer.
+                (16000, vec![0x00, 0xfe, 0, 0, 0, 0, 0]),
+                (
+                    16001,
+                    wire::ok_packet(status::AUTOCOMMIT | status::MORE_RESULTS),
+                ),
+                (
+                    16002,
+                    wire::ok_packet(status::AUTOCOMMIT | status::IN_TRANS),
+                ),
+                (16003, wire::err_packet(1105, b"HY000", "rollback refused")),
+            ]);
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+
+        // A successful move to warm A must survive a bad reply from B. The
+        // next trip to B must redial unless its rollback was confirmed.
+        for id in 16000..=16004 {
+            let write = format!("UPDATE t1 SET v = {id} WHERE id = 1");
+            expect_ok(&mut cli, "BEGIN").await?;
+            expect_ok(&mut cli, &write).await?;
+            expect_ok(&mut cli, "COMMIT").await?;
+            assert!(logged(&log_a).contains(&format!("15900 {write}")));
+            assert_eq!(logged(&log_b).last(), Some(&format!("{id} ROLLBACK")));
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            let next = (id + 1).min(16004);
+            assert_eq!(
+                logged(&log_b).last(),
+                Some(&format!("{next} SELECT * FROM t2"))
+            );
+        }
+        assert_eq!(r.counters.txn_handoff.load(Ordering::Relaxed), 5);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_runs_the_statement_where_the_transaction_began() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(9300, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(9400, Arc::clone(&log_b), None).await?;
+        set_mock_knob(&MOCK_REFUSE_ARMED_BEGIN, 9400);
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        // Warm B up, then return to A.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+
+        // B fails the armed BEGIN, so it rejects the statement too; the
+        // statement then runs in the transaction still open on A.
+        expect_ok(&mut cli, "BEGIN").await?;
+        let ts = mock_started(9300)[0];
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(
+            query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+            ts.to_string()
+        );
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert!(logged_in_order(
+            &log_b,
+            &[
+                &format!("SET SESSION tidb_one_txn_start_ts = {ts}"),
+                "BEGIN",
+                "SELECT * FROM t2"
+            ]
+        ));
+        let a = logged(&log_a);
+        let from_begin: Vec<_> = a.iter().skip_while(|l| !l.ends_with("BEGIN")).collect();
+        assert_eq!(
+            from_begin,
+            [
+                "9300 BEGIN",
+                "9300 SELECT * FROM t2",
+                "9300 SELECT @@tidb_current_ts",
+                "9300 COMMIT"
+            ]
+        );
+        assert_eq!(r.counters.txn_handoff_failed.load(Ordering::Relaxed), 1);
+
+        // While the session backs off, neither transactions nor autocommit
+        // statements try B again.
+        let b_before = logged(&log_b).len();
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(logged(&log_b).len(), b_before);
+        assert!(r.counters.switch_backoff.load(Ordering::Relaxed) >= 1);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_starts_the_transaction_again_when_the_target_refuses_the_session()
+    -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(9500, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(9600, Arc::clone(&log_b), None).await?;
+        set_mock_knob(&MOCK_REFUSE_STATES, 9600);
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // The empty transaction on A was rolled back to move the session, and
+        // B refused the session: A starts the transaction again at its start
+        // TS and runs the statement in it.
+        expect_ok(&mut cli, "BEGIN").await?;
+        let ts = mock_started(9500)[0];
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(
+            query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+            ts.to_string()
+        );
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert!(logged_in_order(
+            &log_a,
+            &[
+                "BEGIN",
+                "ROLLBACK",
+                "SHOW SESSION_STATES",
+                &format!("SET SESSION tidb_one_txn_start_ts = {ts}"),
+                "BEGIN",
+                "SELECT * FROM t2",
+                "COMMIT",
+            ]
+        ));
+        assert_eq!(mock_started(9500), [ts, ts]);
+        let c = &r.counters;
+        assert_eq!(c.txn_handoff_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(c.switch_failed.load(Ordering::Relaxed), 1);
+        // No retry while the session backs off.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(
+            logged(&log_b)
+                .iter()
+                .filter(|l| l.contains("SET SESSION_STATES"))
+                .count(),
+            1
+        );
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_session_states_do_not_redial_and_back_off() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(9700, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(9800, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        // The session state changes, and B refuses the new states (as TiDB
+        // does when a prepared statement's table was dropped).
+        set_mock_knob(&MOCK_REFUSE_STATES, 9800);
+        let reply = command(&mut cli, b"\x02d").await?;
+        assert_eq!(wire::kind(&reply), PacketKind::Ok);
+        for _ in 0..3 {
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        }
+        let b = logged(&log_b);
+        assert_eq!(
+            b.iter().filter(|l| l.ends_with(" reset")).count(),
+            1,
+            "{b:?}"
+        );
+        assert_eq!(
+            b.iter()
+                .filter(|l| l.contains("SET SESSION_STATES"))
+                .count(),
+            2,
+            "{b:?}"
+        );
+        let c = &r.counters;
+        assert_eq!(c.switch_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(c.switch_backoff.load(Ordering::Relaxed), 2);
+        // After the backoff the switch is tried again on the same connection.
+        // The statement must not run there in the fresh session the reset left.
+        tokio::time::sleep(SWITCH_BACKOFF_MIN + Duration::from_millis(100)).await;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        let b = logged(&log_b);
+        assert_eq!(
+            b.iter().filter(|l| l.ends_with(" reset")).count(),
+            2,
+            "{b:?}"
+        );
+        assert!(b.iter().all(|l| l.starts_with("9800 ")), "{b:?}");
+        // Only the first statement, before the knob, ran on B.
+        assert_eq!(
+            b.iter().filter(|l| l.ends_with("SELECT * FROM t2")).count(),
+            1,
+            "{b:?}"
+        );
+        assert!(
+            logged(&log_a)
+                .last()
+                .is_some_and(|l| l.ends_with("SELECT * FROM t2")),
+            "{:?}",
+            logged(&log_a)
+        );
+        assert_eq!(c.switch_failed.load(Ordering::Relaxed), 2);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_compares_lazily_prepared_statements_by_client_id() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(12100, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(12200, Arc::clone(&log_b), None).await?;
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                verify_session_states: true,
+                ..SessionOptions::default()
+            },
+        );
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        // A prepares the statements as #1 and #2. After the first closes, B
+        // prepares the second by its SQL as its #1.
+        let first = command(&mut cli, b"\x16SELECT * FROM t1").await?;
+        let first = stmt_id(&first).ok_or_else(|| other("prepare failed"))?;
+        let second = command(&mut cli, b"\x16SELECT * FROM t2").await?;
+        let second = stmt_id(&second).ok_or_else(|| other("prepare failed"))?;
+        cli.reset_seq();
+        cli.send(&stmt_packet_for(cmd::STMT_CLOSE, first)).await?;
+        let reply = command(&mut cli, &execute_packet(second)).await?;
+        assert_eq!(wire::kind(&reply), PacketKind::Ok);
+        quit(cli, task).await;
+        let b = logged(&log_b);
+        assert!(
+            b.iter().any(|l| l.ends_with("prepare #1 SELECT * FROM t2")),
+            "{b:?}"
+        );
+        assert!(
+            logged(&log_a)
+                .iter()
+                .any(|l| l.ends_with("prepare #2 SELECT * FROM t2"))
+        );
+        let c = &r.counters;
+        assert_eq!(c.lazy_prepare.load(Ordering::Relaxed), 1);
+        assert_eq!(c.verify_mismatch.load(Ordering::Relaxed), 0);
+        assert!(c.verify_ok.load(Ordering::Relaxed) >= 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_transactions_reach_backend_in_the_original_protocol() -> io::Result<()> {
+        let log = new_log();
+        let addr = spawn_state_backend(8451, Arc::clone(&log), None).await?;
+        let (proxy, task) = spawn_proxy(Router::new(vec![], vec![]), addr).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        for prepared in [false, true] {
+            for sql in [
+                "BEGIN",
+                "ROLLBACK",
+                "START TRANSACTION READ WRITE",
+                "COMMIT",
+            ] {
+                let (pkt, expected) = if prepared {
+                    let prep = command(
+                        &mut cli,
+                        &[&[cmd::STMT_PREPARE][..], sql.as_bytes()].concat(),
+                    )
+                    .await?;
+                    let sid = stmt_id(&prep).ok_or_else(|| other("prepare failed"))?;
+                    (execute_packet(sid), format!("8451 execute #{sid} {sql}"))
+                } else {
+                    (query_packet(sql.as_bytes()), format!("8451 {sql}"))
+                };
+                let reply = command(&mut cli, &pkt).await?;
+                assert_eq!(logged(&log).last(), Some(&expected));
+                let in_trans = matches!(sql, "BEGIN" | "START TRANSACTION READ WRITE");
+                assert_eq!(
+                    wire::ok_status(&reply).unwrap_or(0) & status::IN_TRANS != 0,
+                    in_trans
+                );
+            }
+        }
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn start_transaction_as_of_and_consistent_snapshot_execute_immediately() -> io::Result<()>
     {
         let (log_a, log_b) = (new_log(), new_log());
@@ -5041,16 +6908,24 @@ mod tests {
         let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
         let mut cli = connect_client(proxy).await?;
 
-        // 1. Plain BEGIN is still held until the first query names t2, so A never sees BEGIN.
+        // 1. A standalone BEGIN opens the snapshot on A before the client sees
+        // OK. Its first statement moves it to B with the same start TS.
         expect_ok(&mut cli, "BEGIN").await?;
-        assert!(
-            !logged(&log_a).iter().any(|s| s.ends_with("BEGIN")),
-            "plain BEGIN should be held: {:?}",
-            logged(&log_a)
-        );
+        assert!(logged(&log_a).iter().any(|s| s.ends_with("BEGIN")));
         expect_ok(&mut cli, "SELECT * FROM t2").await?;
         expect_ok(&mut cli, "COMMIT").await?;
-        assert!(logged(&log_b).iter().any(|s| s.ends_with("BEGIN")));
+        let ts = mock_started(8500)[0];
+        assert!(logged_in_order(
+            &log_b,
+            &[
+                &format!("SET SESSION tidb_one_txn_start_ts = {ts}"),
+                "BEGIN",
+                "SELECT * FROM t2",
+                "COMMIT"
+            ]
+        ));
+        // Back to A for the rest.
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
 
         // 2. Invalid/future `START TRANSACTION READ ONLY AS OF TIMESTAMP ...` fails
         // immediately on START TRANSACTION instead of faking OK and poisoning the next query.
@@ -5195,7 +7070,7 @@ mod tests {
             expect_ok(&mut cli, "UPDATE t1 SET v = 2 WHERE id = 1").await?;
 
             // 2. Empty transaction `SET @@tx_read_ts = ...; BEGIN; COMMIT;` must reach A
-            // (not be swallowed locally as a held BEGIN + COMMIT) so A consumes tx_read_ts.
+            // so A consumes tx_read_ts.
             expect_ok(&mut cli, "SET @@tx_read_ts = '2026-01-01 00:00:00'").await?;
             expect_ok(&mut cli, "BEGIN").await?;
             expect_ok(&mut cli, "COMMIT").await?;
@@ -5421,6 +7296,839 @@ mod tests {
 
         quit(t2_cli, t2_task).await;
         quit(killer_cli, killer_task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_disarms_target_after_early_parse_error() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(10100, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(10200, Arc::clone(&log_b), None).await?;
+        set_mock_knob(&MOCK_REFUSE_ARMED_BEGIN, 10200);
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // Warm B up, then switch back to A.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+
+        // B refuses the armed BEGIN and returns ERR 1064 on the malformed
+        // SELECT before clearing `armed`; `begin_at` must disarm B explicitly.
+        expect_ok(&mut cli, "BEGIN").await?;
+        let bad = command(&mut cli, &query_packet(b"SELECT * FROM t2 WHERE (")).await?;
+        assert_eq!(wire::kind(&bad), PacketKind::Err);
+        expect_ok(&mut cli, "ROLLBACK").await?;
+        assert!(
+            logged(&log_b)
+                .iter()
+                .any(|l| l.ends_with("SET SESSION tidb_one_txn_start_ts = 0")),
+            "{:?}",
+            logged(&log_b)
+        );
+
+        // After the switch backoff expires, warm B must serve autocommit
+        // queries cleanly instead of failing with "must be BEGIN".
+        tokio::time::sleep(SWITCH_BACKOFF_MIN + Duration::from_millis(100)).await;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drop_current_database_clears_router_db_hint_and_verifies_states() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(10300, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(10400, Arc::clone(&log_b), None).await?;
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                verify_session_states: true,
+                ..SessionOptions::default()
+            },
+        );
+        r.set_backends_for_test(&[&addr_a, &addr_b]);
+        let meta = serde_json::json!({
+            "id": 1,
+            "cols": [{"name":{"L":"id"},"offset":0,"type":{"Tp":8,"Flag":2}}],
+            "pk_is_handle": true
+        });
+        r.seed_table_for_test(&[(&addr_a, 1), (&addr_b, 2)], "d1", "t1", &meta, &[1])?;
+        r.seed_table_for_test(&[(&addr_a, 1), (&addr_b, 2)], "d1", "t2", &meta, &[2])?;
+        r.seed_table_for_test(&[(&addr_a, 1), (&addr_b, 2)], "d2", "t2", &meta, &[2])?;
+
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        expect_ok(&mut cli, "USE d1").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?; // warms B with current_db = d1
+        expect_ok(&mut cli, "SELECT * FROM t1").await?; // back to A
+        expect_ok(&mut cli, "DROP DATABASE d1").await?;
+
+        // `self.db` must now be `None`: an unqualified `SELECT * FROM t2`
+        // stays on A rather than routing by stale `d1.t2` to B.
+        let b_before = logged(&log_b).len();
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(logged(&log_b).len(), b_before);
+
+        // Switching to B via fully-qualified `d2.t2` re-synchronizes B's
+        // cleared `current_db` with zero verify mismatches.
+        expect_ok(&mut cli, "SELECT * FROM d2.t2").await?;
+        assert_eq!(r.counters.verify_mismatch.load(Ordering::Relaxed), 0);
+        assert!(r.counters.verify_ok.load(Ordering::Relaxed) >= 1);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipelined_and_serial_executes_preserve_found_rows_after_handoff() -> io::Result<()> {
+        for (a, b, pipelined) in [(29100, 29200, false), (29300, 29400, true)] {
+            let (log_a, log_b) = (new_log(), new_log());
+            let addr_a = spawn_state_backend(a, Arc::clone(&log_a), None).await?;
+            let addr_b = spawn_state_backend(b, Arc::clone(&log_b), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+            let mut cli = connect_client(proxy).await?;
+            let mut ids = vec![];
+            for sql in [
+                "UPDATE t2 SET v = 4 WHERE id = 1",
+                "UPDATE t2 SET ref = FOUND_ROWS()",
+            ] {
+                let mut prep = vec![cmd::STMT_PREPARE];
+                prep.extend_from_slice(sql.as_bytes());
+                ids.push(stmt_id(&command(&mut cli, &prep).await?).ok_or_else(|| other("prep"))?);
+            }
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            expect_ok(&mut cli, "BEGIN").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET v = 2 WHERE id = 1").await?;
+            for id in ids {
+                cli.reset_seq();
+                cli.write(&execute_packet(id)).await?;
+                if !pipelined {
+                    cli.flush().await?;
+                    assert_eq!(wire::kind(&cli.read().await?), PacketKind::Ok);
+                }
+            }
+            if pipelined {
+                cli.flush().await?;
+                for _ in 0..2 {
+                    assert_eq!(wire::kind(&cli.read().await?), PacketKind::Ok);
+                }
+            }
+            expect_ok(&mut cli, "COMMIT").await?;
+            let lb = logged(&log_b);
+            let writes: Vec<_> = lb
+                .iter()
+                .filter(|l| l.contains("wrote_found_rows="))
+                .collect();
+            let expected = format!("{b} wrote_found_rows=3");
+            assert_eq!(writes, [&expected], "pipelined={pipelined}");
+            quit(cli, task).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_fallback_preserves_found_rows_and_start_ts() -> io::Result<()> {
+        for (a, b, mode) in [
+            (27100, 27200, "normal"),
+            (27300, 27400, "unsupported"),
+            (27500, 27600, "refused"),
+            (27700, 27800, "warm-refused"),
+            (27900, 28000, "old-refused"),
+            (28100, 28200, "old-unsupported"),
+        ] {
+            let (log_a, log_b) = (new_log(), new_log());
+            let addr_a = spawn_state_backend(a, Arc::clone(&log_a), None).await?;
+            let addr_b = spawn_state_backend(b, Arc::clone(&log_b), None).await?;
+            if mode.starts_with("old-") {
+                set_mock_knob(&MOCK_NO_FOUND_ROWS_VAR, a);
+                set_mock_knob(&MOCK_NO_FOUND_ROWS_VAR, b);
+            }
+            if mode.ends_with("unsupported") {
+                set_mock_knob(&MOCK_NO_TXN_HANDOFF, b);
+            }
+            if mode.ends_with("refused") {
+                set_mock_knob(&MOCK_REFUSE_ARMED_BEGIN, b);
+            }
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+            let mut cli = connect_client(proxy).await?;
+            if mode == "warm-refused" {
+                query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+            }
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            expect_ok(&mut cli, "BEGIN").await?;
+            let ts = mock_started(a)[0];
+            expect_ok(&mut cli, "UPDATE t2 SET v = 2 WHERE id = 1").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+            assert_eq!(
+                query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+                ts.to_string()
+            );
+            expect_ok(&mut cli, "COMMIT").await?;
+            let (la, lb) = (logged(&log_a), logged(&log_b));
+            let writes: Vec<_> = la
+                .iter()
+                .chain(lb.iter())
+                .filter(|l| l.contains("wrote_found_rows="))
+                .collect();
+            let expected = format!(
+                "{} wrote_found_rows=3",
+                if mode == "normal" { b } else { a }
+            );
+            assert_eq!(writes, [&expected], "mode={mode}");
+            quit(cli, task).await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rolling_upgrade_target_without_handoff_never_runs_unarmed_dml() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(10500, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(10600, Arc::clone(&log_b), None).await?;
+        set_mock_knob(&MOCK_NO_TXN_HANDOFF, 10600);
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // B is not yet dialed when the first explicit transaction tries to
+        // hand off to it. `dial_and_apply` discovers B lacks `tidb_one_txn_handoff`,
+        // so neither `BEGIN` nor `INSERT` may be sent to B; A restarts at `ts`.
+        expect_ok(&mut cli, "BEGIN").await?;
+        let ts = mock_started(10500)[0];
+        expect_ok(&mut cli, "INSERT INTO t2 VALUES (77)").await?;
+        assert_eq!(
+            query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+            ts.to_string()
+        );
+        expect_ok(&mut cli, "COMMIT").await?;
+        let b_lines = logged(&log_b);
+        assert!(
+            !b_lines
+                .iter()
+                .any(|l| l.ends_with("BEGIN") || l.contains("INSERT INTO t2")),
+            "un-upgraded target must never receive un-armed BEGIN + DML: {b_lines:?}"
+        );
+        assert_eq!(r.counters.txn_handoff_failed.load(Ordering::Relaxed), 1);
+
+        // Normal autocommit routing still uses warm B, and subsequent
+        // transactions skip handoff to B without failing.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert!(
+            logged(&log_b)
+                .iter()
+                .any(|l| l.ends_with("SELECT * FROM t2"))
+        );
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "INSERT INTO t2 VALUES (88)").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert_eq!(r.counters.txn_handoff_failed.load(Ordering::Relaxed), 1);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_single_top_level_begin_ok_can_move_a_transaction() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(10900, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(11000, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        let st = status::AUTOCOMMIT | status::IN_TRANS;
+        for warm in [false, true] {
+            if warm {
+                expect_ok(&mut cli, "SELECT * FROM t2").await?;
+                expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            }
+            let before = logged(&log_b);
+            for sql in [
+                "BEGIN; /*!40101 UPDATE t1 SET v=v+7 WHERE id=9 */",
+                "BEGIN /* MOCK FIRST TS */",
+                "BEGIN /* MOCK LAST TS */",
+                "BEGIN /* MOCK ERR */",
+                "BEGIN /* MOCK ROWS */",
+            ] {
+                let first = command(&mut cli, &query_packet(sql.as_bytes())).await?;
+                if sql == "BEGIN /* MOCK ROWS */" {
+                    assert_eq!(first, [1]);
+                    assert_eq!(cli.read().await?, b"column");
+                    assert_eq!(cli.read().await?, b"\x011");
+                    let mut end = ok_with(0, st);
+                    end[0] = 0xfe;
+                    assert_eq!(cli.read().await?, end);
+                } else {
+                    assert_eq!(first, ok_with(0, st | status::MORE_RESULTS));
+                    let last = cli.read().await?;
+                    if sql == "BEGIN /* MOCK ERR */" {
+                        assert_eq!(last, wire::err_packet(1062, b"23000", "duplicate"));
+                    } else {
+                        let mut expected = ok_with(0, st);
+                        expected[1] = u8::from(sql != "BEGIN /* MOCK LAST TS */");
+                        assert_eq!(last, expected);
+                    }
+                }
+                expect_ok(&mut cli, "SELECT * FROM t2").await?;
+                expect_ok(&mut cli, "COMMIT").await?;
+                assert_eq!(logged(&log_b), before, "{sql}");
+            }
+        }
+        assert!(!logged(&log_a).iter().any(|s| s.ends_with("ROLLBACK")));
+        assert_eq!(r.counters.txn_handoff.load(Ordering::Relaxed), 0);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_statement_query_after_begin_stays_in_place() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(10700, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(10800, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2; SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2; /*!40101 COMMIT */").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert!(logged(&log_b).is_empty(), "{:?}", logged(&log_b));
+        assert_eq!(r.counters.txn_handoff.load(Ordering::Relaxed), 0);
+        assert_eq!(r.counters.txn_handoff_failed.load(Ordering::Relaxed), 0);
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[test]
+    fn alloc_client_stmt_id_skips_live_handles_on_wraparound() {
+        let mut next = u32::MAX;
+        let live = HashMap::from([(1u32, 10u8), (3u32, 30u8)]);
+        assert_eq!(next_client_stmt_id(&mut next, &live), u32::MAX);
+        assert_eq!(next_client_stmt_id(&mut next, &live), 2);
+        assert_eq!(next_client_stmt_id(&mut next, &live), 4);
+    }
+
+    #[tokio::test]
+    async fn full_restore_handles_empty_database_and_many_statements() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(14100, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(14200, Arc::clone(&log_b), None).await?;
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                verify_session_states: true,
+                ..SessionOptions::default()
+            },
+        );
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // 1. Drop active database `d` so current-db becomes "", prepare 70
+        // qualified statements (> PREPARE_BATCH_LIMIT = 64), then USE d and
+        // prepare 5 more statements, and migrate to B.
+        expect_ok(&mut cli, "DROP DATABASE d").await?;
+        let mut empty_db_ids = Vec::with_capacity(70);
+        for n in 0..70 {
+            let mut p = vec![cmd::STMT_PREPARE];
+            p.extend_from_slice(format!("SELECT {n} FROM d.t2").as_bytes());
+            let reply = command(&mut cli, &p).await?;
+            empty_db_ids.push(stmt_id(&reply).ok_or_else(|| other("prepare failed"))?);
+        }
+        expect_ok(&mut cli, "USE d").await?;
+        let mut d_ids = Vec::with_capacity(5);
+        for n in 0..5 {
+            let mut p = vec![cmd::STMT_PREPARE];
+            p.extend_from_slice(format!("SELECT {n} FROM t2").as_bytes());
+            let reply = command(&mut cli, &p).await?;
+            d_ids.push(stmt_id(&reply).ok_or_else(|| other("prepare failed"))?);
+        }
+        // Switch to B and execute both an empty-db statement and a `d`-db statement.
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(empty_db_ids[69])).await?),
+            PacketKind::Ok
+        );
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(d_ids[4])).await?),
+            PacketKind::Ok
+        );
+
+        // 2. Now drop `d` on B (current-db becomes "") while keeping `d_ids`
+        // (prepared in `d`) and `empty_db_ids` (prepared in "") alive, then
+        // switch back to A and verify session states match with 0 mismatches.
+        expect_ok(&mut cli, "DROP DATABASE d").await?;
+        expect_ok(&mut cli, "SELECT * FROM d.t1").await?;
+        expect_ok(&mut cli, "SELECT 1").await?;
+        quit(cli, task).await;
+
+        assert_eq!(r.counters.prepare_restore_failed.load(Ordering::Relaxed), 0);
+        assert_eq!(r.counters.prepare_restore_ok.load(Ordering::Relaxed), 2);
+        assert_eq!(r.counters.verify_mismatch.load(Ordering::Relaxed), 0);
+        assert!(r.counters.verify_ok.load(Ordering::Relaxed) >= 2);
+        Ok(())
+    }
+
+    async fn query_n_rows(cli: &mut PacketConn, sql: &str, want: usize) -> io::Result<()> {
+        let first = command(cli, &query_packet(sql.as_bytes())).await?;
+        if wire::kind(&first) != PacketKind::Data {
+            return Err(other(format!("{sql}: {}", err_text(&first))));
+        }
+        cli.read().await?; // column definition
+        for _ in 0..want {
+            let row = cli.read().await?;
+            assert_ne!(row.first(), Some(&0xfe), "premature EOF for {sql}");
+        }
+        let term = cli.read().await?;
+        assert_eq!(term.first(), Some(&0xfe), "expected EOF after {want} rows");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn found_rows_refusal_keeps_the_source_before_sending_dml() -> io::Result<()> {
+        for (a, b, txn) in [(31000, 31100, false), (31200, 31300, true)] {
+            let (log_a, log_b) = (new_log(), new_log());
+            let addr_a = spawn_state_backend(a, Arc::clone(&log_a), None).await?;
+            let addr_b = spawn_state_backend(b, Arc::clone(&log_b), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+            let mut cli = connect_client(proxy).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            // The setup probe succeeded, but the real SET is rejected.
+            set_mock_knob(&MOCK_NO_FOUND_ROWS_VAR, b);
+            if txn {
+                expect_ok(&mut cli, "BEGIN").await?;
+            }
+            expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+            if txn {
+                expect_ok(&mut cli, "COMMIT").await?;
+            }
+            quit(cli, task).await;
+            assert!(logged_in_order(
+                &log_b,
+                &["SET SESSION tidb_one_found_rows = 3"]
+            ));
+            assert!(!logged(&log_b).iter().any(|s| s.contains("UPDATE t2")));
+            assert!(!logged(&log_a).iter().any(|s| s.contains("ROLLBACK")));
+            assert!(logged_in_order(
+                &log_a,
+                &["UPDATE t2 SET v = 1", "wrote_found_rows=3"]
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn found_rows_source_restore_failure_stops_the_session() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(31400, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(31500, Arc::clone(&log_b), None).await?;
+        set_mock_knob(&MOCK_REFUSE_STATES, 31400);
+        set_mock_knob(&MOCK_REFUSE_STATES, 31500);
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(r, addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+        assert!(
+            command(&mut cli, &query_packet(b"UPDATE t2 SET v = 1 WHERE id = 1"))
+                .await
+                .is_err()
+        );
+        let Err(error) = task.await.map_err(io::Error::other)? else {
+            return Err(other("session continued after a failed source restore"));
+        };
+        assert!(error.to_string().contains("restore"), "{error}");
+        for log in [log_a, log_b] {
+            assert!(logged_in_order(&log, &["SET SESSION_STATES"]));
+            assert!(!logged(&log).iter().any(|s| s.contains("UPDATE t2")));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn found_rows_are_synced_before_the_first_statement() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(17500, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(17600, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+        let set_on_b = || {
+            logged(&log_b)
+                .iter()
+                .filter(|l| l.contains("set_found_rows="))
+                .count()
+        };
+
+        // A SET between the UPDATE and the reader would clobber ROW_COUNT()
+        // and warnings. Even a non-reader must see a synchronized target.
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+        expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+        expect_ok(&mut cli, "UPDATE t2 SET v = 2 WHERE id = 1").await?;
+        assert_eq!(set_on_b(), 1);
+        assert!(logged_in_order(
+            &log_b,
+            &["set_found_rows=3", "UPDATE t2 SET v = 1"]
+        ));
+        expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+        assert_eq!(set_on_b(), 1);
+
+        // The next switch must also be safe if the SELECT fails.
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 4 FROM t1", 4).await?;
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 1 FROM t2", 1).await?;
+        expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+        quit(cli, task).await;
+
+        assert_eq!(set_on_b(), 2);
+        let writes: Vec<String> = logged(&log_b)
+            .into_iter()
+            .filter(|l| l.contains("wrote_found_rows="))
+            .collect();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes[0].ends_with("wrote_found_rows=3"), "{writes:?}");
+        assert!(writes[1].ends_with("wrote_found_rows=1"), "{writes:?}");
+        // A already has 3 on the second return. Equal counts cost no SET.
+        assert_eq!(
+            logged(&log_a)
+                .iter()
+                .filter(|l| l.contains("set_found_rows="))
+                .count(),
+            1
+        );
+        assert_eq!(r.counters.switch_delta.load(Ordering::Relaxed), 3);
+        assert_eq!(r.counters.switch_warm.load(Ordering::Relaxed), 1);
+        assert_eq!(r.counters.switch_round_trips.load(Ordering::Relaxed), 4 + 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn found_rows_preserved_across_warm_migrate_handoff_and_verify() -> io::Result<()> {
+        // Servers with `tidb_one_found_rows` get the value in one round trip;
+        // older ones through `SHOW SESSION_STATES` + `SET SESSION_STATES`.
+        for (verify_states, found_rows_var) in
+            [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let (log_a, log_b) = (new_log(), new_log());
+            let base = match (verify_states, found_rows_var) {
+                (false, true) => 15100,
+                (true, true) => 15300,
+                (false, false) => 17100,
+                (true, false) => 17300,
+            };
+            if !found_rows_var {
+                set_mock_knob(&MOCK_NO_FOUND_ROWS_VAR, base);
+                set_mock_knob(&MOCK_NO_FOUND_ROWS_VAR, base + 100);
+            }
+            let addr_a = spawn_state_backend(base, Arc::clone(&log_a), None).await?;
+            let addr_b = spawn_state_backend(base + 100, Arc::clone(&log_b), None).await?;
+            let r = Router::with_options(
+                vec![],
+                vec![],
+                SessionOptions {
+                    verify_session_states: verify_states,
+                    ..SessionOptions::default()
+                },
+            );
+            seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+            let mut cli = connect_client(proxy).await?;
+
+            // 1. Autocommit warm switch: seed stale 2 rows on B, then 3 rows on A,
+            // switch to B on a non-prev_dependent UPDATE, then write FOUND_ROWS().
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+
+            // 2. Explicit BEGIN transaction handoff to warm B: seed stale 4 rows
+            // on B, then 3 rows on A, BEGIN on A, hand off UPDATE to B, then
+            // write FOUND_ROWS() on B inside the transaction.
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 4 FROM t2", 4).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            expect_ok(&mut cli, "BEGIN").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET v = 2 WHERE id = 1").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+            expect_ok(&mut cli, "COMMIT").await?;
+
+            // 3. Cold migrate_to after durable session state change on A.
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 5 FROM t2", 5).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            expect_ok(&mut cli, "SET SESSION sql_mode = 'STRICT_TRANS_TABLES'").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET v = 3 WHERE id = 1").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+
+            // 4. Binary prepared DML execution across backends + 0-row result set.
+            let mut p1 = vec![cmd::STMT_PREPARE];
+            p1.extend_from_slice(b"UPDATE t2 SET v = 4 WHERE id = 1");
+            let id1 = stmt_id(&command(&mut cli, &p1).await?).ok_or_else(|| other("prep 1"))?;
+            let mut p2 = vec![cmd::STMT_PREPARE];
+            p2.extend_from_slice(b"UPDATE t2 SET ref = FOUND_ROWS()");
+            let id2 = stmt_id(&command(&mut cli, &p2).await?).ok_or_else(|| other("prep 2"))?;
+
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &execute_packet(id1)).await?),
+                PacketKind::Ok
+            );
+            assert_eq!(
+                wire::kind(&command(&mut cli, &execute_packet(id2)).await?),
+                PacketKind::Ok
+            );
+
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 0 FROM t1", 0).await?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &execute_packet(id1)).await?),
+                PacketKind::Ok
+            );
+            assert_eq!(
+                wire::kind(&command(&mut cli, &execute_packet(id2)).await?),
+                PacketKind::Ok
+            );
+
+            quit(cli, task).await;
+
+            let writes: Vec<String> = logged(&log_b)
+                .into_iter()
+                .filter(|l| l.contains("wrote_found_rows="))
+                .collect();
+            assert_eq!(
+                writes.len(),
+                5,
+                "all 5 FOUND_ROWS() writes must execute on target B (verify={verify_states}): {writes:?}"
+            );
+            assert!(
+                writes[..4]
+                    .iter()
+                    .all(|l| l.ends_with("wrote_found_rows=3")),
+                "first 4 writes must record 3 (verify={verify_states}): {writes:?}"
+            );
+            assert!(
+                writes[4].ends_with("wrote_found_rows=0"),
+                "0-row query must record 0 (verify={verify_states}): {writes:?}"
+            );
+            assert!(
+                !logged(&log_a)
+                    .iter()
+                    .any(|l| l.contains("wrote_found_rows=")),
+                "t2 writes must not stay pinned on A"
+            );
+            let catch_ups = logged(&log_b)
+                .iter()
+                .filter(|l| l.contains("set_found_rows="))
+                .count();
+            if found_rows_var {
+                assert!(
+                    catch_ups >= 3,
+                    "B must receive FOUND_ROWS() before switching (verify={verify_states}): {catch_ups}"
+                );
+            } else {
+                assert_eq!(catch_ups, 0, "an older server has no tidb_one_found_rows");
+            }
+            assert_eq!(r.counters.verify_mismatch.load(Ordering::Relaxed), 0);
+            if verify_states {
+                assert!(r.counters.verify_ok.load(Ordering::Relaxed) >= 5);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_transaction_prepare_after_multi_dml_migrates_and_unknown_context_recovers_on_close()
+    -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(15500, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(15600, Arc::clone(&log_b), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // 1. Prepare outside txn (caches parse_context on A), then enter a
+        // transaction, run a multi-statement SELECT/DML batch (`dirty = true`
+        // without changing parser context), and prepare a second statement
+        // inside the open transaction that remains cached open (`cachePrepStmts=true`).
+        let mut p1 = vec![cmd::STMT_PREPARE];
+        p1.extend_from_slice(b"UPDATE t1 SET v = 1 WHERE id = 1");
+        let s1 = stmt_id(&command(&mut cli, &p1).await?).ok_or_else(|| other("prep s1"))?;
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(
+            &mut cli,
+            "SELECT * FROM t1; UPDATE t1 SET v = 2 WHERE id = 1; SELECT * FROM t1",
+        )
+        .await?;
+        let mut p2 = vec![cmd::STMT_PREPARE];
+        p2.extend_from_slice(b"SELECT * FROM t1");
+        let s2 = stmt_id(&command(&mut cli, &p2).await?).ok_or_else(|| other("prep s2"))?;
+        expect_ok(&mut cli, "COMMIT").await?;
+
+        // Both s1 and s2 remain open; autocommit routing to t2 must migrate to B
+        // with zero prepare_context_unknown skips!
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert!(
+            logged(&log_b)
+                .iter()
+                .any(|l| l.ends_with("SELECT * FROM t2")),
+            "{:?}",
+            logged(&log_b)
+        );
+        assert_eq!(r.counters.switch_prepare_unknown.load(Ordering::Relaxed), 0);
+        // Reusing s1 and s2 after migration works.
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(s1)).await?),
+            PacketKind::Ok
+        );
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(s2)).await?),
+            PacketKind::Ok
+        );
+
+        // 2. A genuine parser-context change inside an open transaction clears
+        // `parse_context`, so a handle prepared mid-txn pins routing with
+        // `prepare_context_unknown` until closed or reset.
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SET SESSION sql_mode = 'ANSI_QUOTES'").await?;
+        let mut p3 = vec![cmd::STMT_PREPARE];
+        p3.extend_from_slice(b"SELECT * FROM t1");
+        let s3 = stmt_id(&command(&mut cli, &p3).await?).ok_or_else(|| other("prep s3"))?;
+        expect_ok(&mut cli, "COMMIT").await?;
+
+        let b_before = logged(&log_b).len();
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(
+            logged(&log_b).len(),
+            b_before,
+            "unknown-context stmt must pin"
+        );
+        assert_eq!(r.counters.switch_prepare_unknown.load(Ordering::Relaxed), 1);
+
+        // Closing s3 immediately restores cross-node migration!
+        cli.reset_seq();
+        cli.send(&stmt_packet(cmd::STMT_CLOSE, s3)).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert!(logged(&log_b).len() > b_before, "close must unpin routing");
+
+        // 3. Same recovery via COM_RESET_CONNECTION on B.
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SET SESSION sql_mode = ''").await?;
+        let mut p4 = vec![cmd::STMT_PREPARE];
+        p4.extend_from_slice(b"SELECT * FROM t2");
+        assert_eq!(wire::kind(&command(&mut cli, &p4).await?), PacketKind::Ok);
+        expect_ok(&mut cli, "COMMIT").await?;
+
+        let a_before = logged(&log_a).len();
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        assert_eq!(
+            logged(&log_a).len(),
+            a_before,
+            "unknown-context stmt on B must pin"
+        );
+        assert_eq!(r.counters.switch_prepare_unknown.load(Ordering::Relaxed), 2);
+
+        assert_eq!(
+            wire::kind(&command(&mut cli, &[cmd::RESET_CONNECTION]).await?),
+            PacketKind::Ok
+        );
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        assert!(logged(&log_a).len() > a_before, "reset must unpin routing");
+
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_disarm_retires_target_without_duplicating_write() -> io::Result<()> {
+        let (log_a, log_b) = (new_log(), new_log());
+        let addr_a = spawn_state_backend(15700, Arc::clone(&log_a), None).await?;
+        let addr_b = spawn_state_backend(15800, Arc::clone(&log_b), None).await?;
+        set_mock_knob(&MOCK_REFUSE_ARMED_BEGIN, 15800);
+        if let Ok(mut k) = MOCK_DISARM_FAIL.lock() {
+            k.push((15800, "err"));
+            k.push((15801, "malformed"));
+            k.push((15802, "bad_status"));
+        }
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&addr_a, 1), (&addr_b, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), addr_a).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        for (idx, val) in [(0u32, 77u32), (1, 88), (2, 99)] {
+            // Warm B on connection `15800 + idx`, then switch back to A.
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            let dead_id = 15800 + idx;
+            assert!(
+                logged(&log_b)
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{dead_id} "))),
+                "expected B conn {dead_id}: {:?}",
+                logged(&log_b)
+            );
+
+            // Attempt transaction handoff to B; BEGIN is refused and disarming
+            // `tidb_one_txn_start_ts = 0` fails (`err`, `malformed`, `bad_status`).
+            // Target connection `dead_id` must be retired and the write must
+            // execute once on A without running on B.
+            let write_sql = format!("INSERT INTO t2 VALUES ({val})");
+            expect_ok(&mut cli, "BEGIN").await?;
+            expect_ok(&mut cli, &write_sql).await?;
+            expect_ok(&mut cli, "COMMIT").await?;
+
+            let a_writes = logged(&log_a)
+                .into_iter()
+                .filter(|l| l.ends_with(&write_sql))
+                .count();
+            assert_eq!(a_writes, 1, "write {val} must execute once on A");
+            let dead_after_disarm: Vec<String> = logged(&log_b)
+                .into_iter()
+                .filter(|l| l.starts_with(&format!("{dead_id} ")))
+                .collect();
+            let disarm_pos = dead_after_disarm
+                .iter()
+                .position(|l| l.ends_with("SET SESSION tidb_one_txn_start_ts = 0"))
+                .ok_or_else(|| other("target must attempt explicit disarm"))?;
+            assert_eq!(
+                disarm_pos + 1,
+                dead_after_disarm.len(),
+                "retired target {dead_id} must receive no further commands after failed disarm: {dead_after_disarm:?}"
+            );
+
+            // Wait for switch backoff so the next iteration proves B dials a
+            // fresh connection (`dead_id + 1`) rather than reusing `dead_id`.
+            tokio::time::sleep(SWITCH_BACKOFF_MIN + Duration::from_millis(100)).await;
+        }
+
+        // Finally verify the fresh connection `15803` is dialed on B and none of
+        // `15800..=15802` were ever reused.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert!(
+            logged(&log_b)
+                .iter()
+                .any(|l| l.starts_with("15803 ") && l.ends_with("SELECT * FROM t2")),
+            "{:?}",
+            logged(&log_b)
+        );
+        quit(cli, task).await;
         Ok(())
     }
 }

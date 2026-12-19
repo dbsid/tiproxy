@@ -57,6 +57,8 @@ pub mod status {
     pub const AUTOCOMMIT: u16 = 0x0002;
     /// `SERVER_MORE_RESULTS_EXISTS`.
     pub const MORE_RESULTS: u16 = 0x0008;
+    /// `SERVER_STATUS_NO_BACKSLASH_ESCAPES`.
+    pub const NO_BACKSLASH_ESCAPES: u16 = 0x0200;
     /// `SERVER_STATUS_CURSOR_EXISTS`.
     pub const CURSOR_EXISTS: u16 = 0x0040;
     /// tidb-one session tracking (`tidb_one_session_track = ON`): the session
@@ -69,9 +71,16 @@ pub mod status {
     /// tidb-one session tracking: the statement set `LAST_INSERT_ID()`; an OK
     /// packet carries the value in its last-insert-id field.
     pub const TIDB_ONE_LAST_INSERT_ID: u16 = 0x8000;
+    /// tidb-one transaction handoff (`tidb_one_txn_handoff = ON`; the bit is
+    /// `SERVER_QUERY_NO_INDEX_USED`, which `TiDB` never sets): the OK packet of
+    /// `BEGIN` carries the start TS of the transaction in its last-insert-id
+    /// field.
+    pub const TIDB_ONE_TXN_START_TS: u16 = 0x0020;
     /// All tidb-one tracking bits, removed before packets reach the client.
-    pub const TIDB_ONE_MASK: u16 =
-        TIDB_ONE_UNMIGRATABLE | SESSION_STATE_CHANGED | TIDB_ONE_LAST_INSERT_ID;
+    pub const TIDB_ONE_MASK: u16 = TIDB_ONE_UNMIGRATABLE
+        | TIDB_ONE_TXN_START_TS
+        | SESSION_STATE_CHANGED
+        | TIDB_ONE_LAST_INSERT_ID;
 }
 
 /// Command bytes used by the router.
@@ -285,14 +294,17 @@ impl PacketConn {
 
     /// Relays any buffered single-frame row packets (neither EOF `0xfe` nor
     /// ERR `0xff`) directly from `self.io` to `dst.io` when sequence
-    /// numbers match, stopping before the next EOF/ERR or unbuffered frame.
+    /// numbers match, stopping before the next EOF/ERR or unbuffered frame,
+    /// and returns the number of row packets relayed.
     ///
     /// # Errors
     ///
     /// Read or write errors.
-    pub async fn relay_buffered_rows_raw(&mut self, dst: &mut PacketConn) -> io::Result<()> {
+    pub async fn relay_buffered_rows_raw(&mut self, dst: &mut PacketConn) -> io::Result<u64> {
+        let mut total_rows = 0u64;
         loop {
             let mut span = 0usize;
+            let mut batch_rows = 0u64;
             let mut next_src_seq = self.seq;
             let mut next_dst_seq = dst.seq;
             {
@@ -314,17 +326,19 @@ impl PacketConn {
                     next_src_seq = hdr[3].wrapping_add(1);
                     next_dst_seq = next_dst_seq.wrapping_add(1);
                     span += 4 + len;
+                    batch_rows += 1;
                 }
                 if span > 0 {
                     dst.io.write_all(&buf[..span]).await?;
                 }
             }
             if span == 0 {
-                return Ok(());
+                return Ok(total_rows);
             }
             self.io.consume(span);
             self.seq = next_src_seq;
             dst.seq = next_dst_seq;
+            total_rows += batch_rows;
         }
     }
 
@@ -576,6 +590,18 @@ pub fn ok_last_insert_id(p: &[u8]) -> Option<u64> {
     lenenc_int(p, &mut pos)
 }
 
+/// Sets the last-insert-id field of an OK packet to 0, shortening the packet.
+pub fn clear_ok_last_insert_id(p: &mut Vec<u8>) {
+    let mut pos = 1;
+    if lenenc_int(p, &mut pos).is_none() {
+        return;
+    }
+    let start = pos;
+    if lenenc_int(p, &mut pos).is_some() {
+        p.splice(start..pos, [0]);
+    }
+}
+
 /// Rewrites the status flags of an OK packet, or of an EOF packet when
 /// `ok_form` is false, in place.
 pub fn set_terminator_status(p: &mut [u8], ok_form: bool, status: u16) {
@@ -790,6 +816,21 @@ mod tests {
             assert_eq!(lenenc_int(&b, &mut pos), Some(v));
             assert_eq!(pos, b.len());
         }
+    }
+
+    #[test]
+    fn clears_ok_last_insert_id() {
+        let ts = 466_000_000_000_000_000u64;
+        let mut p = vec![0x00, 0x01];
+        put_lenenc_int(&mut p, ts);
+        let st = status::IN_TRANS | status::AUTOCOMMIT | status::TIDB_ONE_TXN_START_TS;
+        p.extend_from_slice(&st.to_le_bytes());
+        p.extend_from_slice(&[0, 0, b'x']);
+        assert_eq!(ok_last_insert_id(&p), Some(ts));
+        clear_ok_last_insert_id(&mut p);
+        assert_eq!(ok_last_insert_id(&p), Some(0));
+        assert_eq!(ok_status(&p), Some(st));
+        assert_eq!(p, [0x00, 0x01, 0x00, 0x23, 0x00, 0, 0, b'x']);
     }
 
     #[test]
