@@ -87,9 +87,8 @@ impl Session {
             return Ok(None);
         }
         let (raw, _) = self.show_session_states(i).await?;
-        let Ok(mut states) = serde_json::from_str::<Json>(&raw) else {
-            return Ok(None);
-        };
+        let mut states = serde_json::from_str::<Json>(&raw)
+            .map_err(|e| other(format!("bad session states after prepare probe: {e}")))?;
         let ctx = PrepareContext::read(&states).map(Arc::new);
         if i == self.cur {
             self.maybe_named = has_named(&states);
@@ -117,9 +116,9 @@ impl Session {
         i: usize,
         states: &mut Json,
     ) -> io::Result<()> {
-        let Some(obj) = states.as_object() else {
-            return Ok(());
-        };
+        let obj = states
+            .as_object()
+            .ok_or_else(|| other("invalid session state object"))?;
         let pre_fr = obj.get("found-rows").and_then(Json::as_u64).unwrap_or(0);
         let has_warnings = obj
             .get("warnings")
@@ -133,77 +132,55 @@ impl Session {
             self.backends[i].found_rows = Some(1);
             return Ok(());
         }
-        let Some(packet) = metadata_only_states_packet(states, false) else {
-            return Ok(());
-        };
-        let b = &mut self.backends[i].conn;
-        b.reset_seq();
-        b.send(&packet).await?;
-        let reply = b.read().await?;
-        if wire::kind(&reply) != PacketKind::Ok {
-            return Err(other(
-                "unable to restore results after SESSION_STATES probe",
-            ));
-        }
-        self.backends[i].found_rows = Some(pre_fr);
+        let packet = metadata_only_states_packet(states, false)
+            .ok_or_else(|| other("missing session metadata"))?;
+        self.apply_found_rows(i, &packet, pre_fr).await
+    }
+
+    /// Update the cached count only once the complete, out-of-transaction
+    /// response has arrived. A failed source restore must stop client traffic.
+    async fn apply_found_rows(&mut self, i: usize, packet: &[u8], want: u64) -> io::Result<()> {
+        let b = &mut self.backends[i];
+        b.conn.reset_seq();
+        b.conn.send(packet).await?;
+        let reply = b.conn.read().await?;
+        b.status = super::idle_ok_status(&reply)
+            .ok_or_else(|| other(format!("unable to restore result metadata on {}", b.addr)))?;
+        b.found_rows = Some(want);
         Ok(())
     }
 
-    /// Synchronizes `LastFoundRows` (`FOUND_ROWS()`) on idle non-transactional
-    /// backend `i` to `want` using a metadata-only `SET SESSION_STATES` update,
-    /// preserving any live binary prepared statements already mapped on `i`.
-    pub(super) async fn sync_backend_found_rows(
-        &mut self,
-        i: usize,
-        want: u64,
-    ) -> io::Result<bool> {
-        let raw = match self.show_session_states(i).await {
-            Ok((raw, _)) => raw,
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(false),
-            Err(e) => return Err(e),
-        };
+    /// Synchronize an idle backend before it can receive client traffic.
+    /// A legacy server needs its own metadata so the SET preserves handles.
+    pub(super) async fn sync_backend_found_rows(&mut self, i: usize, want: u64) -> io::Result<()> {
         self.router
             .counters
             .switch_round_trips
             .fetch_add(1, Ordering::Relaxed);
-        let Ok(mut states) = serde_json::from_str::<Json>(&raw) else {
-            return Ok(false);
-        };
-        let Some(obj) = states.as_object_mut() else {
-            return Ok(false);
-        };
-        let has_warnings = obj
-            .get("warnings")
-            .and_then(Json::as_array)
-            .is_some_and(|w| !w.is_empty());
-        if want == 1
-            && obj.get("affected-rows").and_then(Json::as_i64).unwrap_or(0) == 0
-            && !has_warnings
-        {
-            self.backends[i].found_rows = Some(1);
-            return Ok(true);
+        if self.backends[i].found_rows_var {
+            let sql = format!("SET SESSION tidb_one_found_rows = {want}");
+            return self
+                .apply_found_rows(i, &query_packet(sql.as_bytes()), want)
+                .await;
         }
+        let (raw, _) = self.show_session_states(i).await?;
+        let mut states: Json =
+            serde_json::from_str(&raw).map_err(|e| other(format!("bad result metadata: {e}")))?;
+        let obj = states
+            .as_object_mut()
+            .ok_or_else(|| other("invalid result metadata"))?;
         if want == 0 {
             obj.remove("found-rows");
         } else {
             obj.insert("found-rows".to_owned(), Json::from(want));
         }
-        let Some(packet) = metadata_only_states_packet(&mut states, false) else {
-            return Ok(false);
-        };
-        let b = &mut self.backends[i].conn;
-        b.reset_seq();
-        b.send(&packet).await?;
-        let reply = b.read().await?;
+        let packet = metadata_only_states_packet(&mut states, false)
+            .ok_or_else(|| other("missing result metadata"))?;
         self.router
             .counters
             .switch_round_trips
             .fetch_add(1, Ordering::Relaxed);
-        if wire::kind(&reply) != PacketKind::Ok {
-            return Ok(false);
-        }
-        self.backends[i].found_rows = Some(want);
-        Ok(true)
+        self.apply_found_rows(i, &packet, want).await
     }
 
     async fn deselect_db_packet(&mut self, i: usize) -> io::Result<(Vec<u8>, u64)> {

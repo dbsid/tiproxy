@@ -1156,7 +1156,8 @@ pub fn classify(sql: &[u8]) -> Classified {
     // depends on the prior command.
     // Unparsed SQL may hide a previous-result reader or a second statement.
     // Keep the whole command on this connection in either case.
-    let prev_dependent = scan.uncertain || mentions(&["found_rows"])
+    let prev_dependent = scan.uncertain || mentions(&["found_rows", "tidb_one_found_rows"])
+        || toks.iter().any(|t| matches!(t, Tok::Var(v) if v.ends_with("tidb_one_found_rows")))
         || first_stmt
             .iter()
             .any(|t| matches!(t, Tok::Word(w) if w == "row_count"))
@@ -1919,6 +1920,10 @@ mod tests {
 
     #[test]
     fn found_rows_and_compound_expr_edge_cases() {
+        assert!(classify(b"UPDATE t2 SET ref=@@tidb_one_found_rows").prev_dependent);
+        assert!(
+            classify(b"UPDATE t2 SET v=1; SELECT @@SESSION.tidb_one_found_rows").prev_dependent
+        );
         // FOUND_ROWS() is not overwritten by DML in TiDB, so a multi-statement
         // batch mentioning FOUND_ROWS() anywhere must stay prev_dependent.
         let fr_tx = b"BEGIN; INSERT INTO t2 (id) VALUES (2); SELECT FOUND_ROWS(); COMMIT;";
