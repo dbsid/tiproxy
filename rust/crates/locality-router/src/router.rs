@@ -1770,6 +1770,7 @@ impl Router {
     }
 
     /// Renders the counters in Prometheus text format.
+    #[allow(clippy::too_many_lines)]
     pub fn render_metrics(&self) -> String {
         let c = &self.counters;
         let mut s = String::new();
@@ -2486,6 +2487,7 @@ async fn http_get(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_lines, clippy::if_not_else)]
 mod tests {
     use super::*;
 
