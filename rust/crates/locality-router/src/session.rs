@@ -92,7 +92,7 @@ use tokio::time::{Instant as TokioInstant, timeout_at};
 
 use crate::classify::{self, Classified, Kill, Kind, Value};
 use crate::kill::{self, SessionHandle};
-use crate::router::{Reason, RouteVal, Router};
+use crate::router::{Reason, RouteTarget, RouteVal, Router, SwitchSkipReason};
 use crate::wire::{self, HandshakeResponse, PacketConn, PacketKind, cap, cmd, status};
 
 /// Timeout of one backend dial. Linux sends a SYN at 0, 1 and 3 s
@@ -348,6 +348,20 @@ impl CatchUp {
             Self::SetOption(_) => "COM_SET_OPTION",
         }
     }
+}
+
+/// Actual node placement of a boundary or first-in-transaction statement,
+/// recorded into `Counters` only after execution on that backend completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundaryRouteOutcome {
+    /// Confirmed switch or handoff placed execution on the routed target.
+    Switched,
+    /// `cur` was already the routed target; no switch was needed.
+    AlreadyLocal,
+    /// A remote target was selected, but switch/handoff was skipped or failed.
+    Fallback,
+    /// Statement had no locality target (`None`).
+    Unrouted,
 }
 
 /// Only a target failure permits falling back to the current connection.
@@ -1086,12 +1100,12 @@ impl Session {
         c: &Classified,
         db: Option<&str>,
         exec: Option<&[Option<RouteVal<'_>>]>,
-    ) -> (Option<String>, Reason) {
+    ) -> (RouteTarget, Reason) {
         let Some((tdb, table)) = &c.table else {
-            return (None, Reason::Default);
+            return (RouteTarget::None, Reason::Default);
         };
         if tdb.is_none() && db.is_none() && c.join_tables.iter().all(|(d, _)| d.is_none()) {
-            return (None, Reason::Default);
+            return (RouteTarget::None, Reason::Default);
         }
         let utf8_client = is_utf8_collation(self.hs.collation);
         let mut named =
@@ -1114,7 +1128,7 @@ impl Session {
         for (jdb, jt) in &c.join_tables {
             joins.push((jdb.as_deref(), jt.as_str()));
         }
-        self.router.route_statement(
+        self.router.route_statement_target(
             db,
             (tdb.as_deref(), table.as_str()),
             joins.as_slice(),
@@ -1142,8 +1156,7 @@ impl Session {
         if self.blocked || self.is_sticky() {
             self.router
                 .counters
-                .switch_pinned
-                .fetch_add(1, Ordering::Relaxed);
+                .record_switch_skip(SwitchSkipReason::Unmigratable);
             return Ok(());
         }
         if self.drain_unsupported_at_version == Some(self.durable_version) {
@@ -1171,8 +1184,7 @@ impl Session {
                 if attempt == 0 && first_is_other {
                     self.router
                         .counters
-                        .switch_backoff
-                        .fetch_add(1, Ordering::Relaxed);
+                        .record_switch_skip(SwitchSkipReason::Backoff);
                 }
                 return Ok(());
             };
@@ -1535,15 +1547,128 @@ impl Session {
 
     /// Moves the session to `addr` if it is not already there and may move,
     /// confirming any catch-up required for the upcoming command before
-    /// committing the switch.
+    /// committing the switch and returning the confirmed placement outcome.
+    /// Evaluates a resolved target for the first statement of an explicit
+    /// transaction: returns `Ok(addr)` to hand off, or `Err(outcome)` when
+    /// staying on `cur` (recording `txn_candidate` and any skip reason).
+    fn plan_handoff(
+        &self,
+        target: RouteTarget,
+        c: &Classified,
+        cursor: bool,
+    ) -> Result<String, BoundaryRouteOutcome> {
+        match target {
+            RouteTarget::Open(addr) => {
+                self.router
+                    .counters
+                    .txn_candidate
+                    .fetch_add(1, Ordering::Relaxed);
+                if addr == self.backends[self.cur].addr {
+                    Err(BoundaryRouteOutcome::AlreadyLocal)
+                } else if !cursor && self.may_hand_off(c) && self.may_hand_off_to(&addr) {
+                    Ok(addr)
+                } else {
+                    let reason = self.classify_handoff_skip(&addr, c);
+                    self.router.counters.record_switch_skip(reason);
+                    Err(BoundaryRouteOutcome::Fallback)
+                }
+            }
+            RouteTarget::Draining(addr) => {
+                self.router
+                    .counters
+                    .txn_candidate
+                    .fetch_add(1, Ordering::Relaxed);
+                if addr == self.backends[self.cur].addr {
+                    Err(BoundaryRouteOutcome::AlreadyLocal)
+                } else {
+                    self.router
+                        .counters
+                        .record_switch_skip(SwitchSkipReason::Draining);
+                    Err(BoundaryRouteOutcome::Fallback)
+                }
+            }
+            RouteTarget::None => Err(BoundaryRouteOutcome::Unrouted),
+        }
+    }
+
+    async fn route_boundary_target(
+        &mut self,
+        target: RouteTarget,
+        prev_dependent: bool,
+        reads_fr: bool,
+    ) -> io::Result<BoundaryRouteOutcome> {
+        match target {
+            RouteTarget::Open(addr) => {
+                self.router
+                    .counters
+                    .txn_candidate
+                    .fetch_add(1, Ordering::Relaxed);
+                self.switch_to(Some(addr), prev_dependent, reads_fr).await
+            }
+            RouteTarget::Draining(addr) => {
+                self.router
+                    .counters
+                    .txn_candidate
+                    .fetch_add(1, Ordering::Relaxed);
+                if addr == self.backends[self.cur].addr {
+                    Ok(BoundaryRouteOutcome::AlreadyLocal)
+                } else {
+                    self.router
+                        .counters
+                        .record_switch_skip(SwitchSkipReason::Draining);
+                    Ok(BoundaryRouteOutcome::Fallback)
+                }
+            }
+            RouteTarget::None => Ok(BoundaryRouteOutcome::Unrouted),
+        }
+    }
+
     async fn switch_to(
         &mut self,
         addr: Option<String>,
         prev_dependent: bool,
         reads_found_rows: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<BoundaryRouteOutcome> {
         self.switch_to_inner(addr, prev_dependent, false, Some(reads_found_rows))
             .await
+    }
+
+    fn record_boundary_execution(&self, outcome: Option<BoundaryRouteOutcome>) {
+        let Some(outcome) = outcome else { return };
+        let c = &self.router.counters;
+        match outcome {
+            BoundaryRouteOutcome::Switched => {
+                c.txn_routed.fetch_add(1, Ordering::Relaxed);
+                c.txn_exec_switched.fetch_add(1, Ordering::Relaxed);
+            }
+            BoundaryRouteOutcome::AlreadyLocal => {
+                c.txn_routed.fetch_add(1, Ordering::Relaxed);
+                c.txn_exec_local.fetch_add(1, Ordering::Relaxed);
+            }
+            BoundaryRouteOutcome::Fallback => {
+                c.txn_exec_fallback.fetch_add(1, Ordering::Relaxed);
+            }
+            BoundaryRouteOutcome::Unrouted => {
+                c.txn_exec_unrouted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Why an explicit transaction's first statement stayed on `cur` although
+    /// it had a remote candidate. Cursors, multi-statement and non-DML first
+    /// statements and targets without handoff support are `HandoffIneligible`.
+    fn classify_handoff_skip(&self, addr: &str, c: &Classified) -> SwitchSkipReason {
+        if self.blocked || self.is_sticky() {
+            SwitchSkipReason::Unmigratable
+        } else if c.prev_dependent {
+            SwitchSkipReason::PrevDependent
+        } else if self.backing_off(addr) {
+            SwitchSkipReason::Backoff
+        } else if self.router.is_draining(addr) {
+            SwitchSkipReason::Draining
+        } else {
+            SwitchSkipReason::HandoffIneligible
+        }
     }
 
     async fn switch_to_inner(
@@ -1552,29 +1677,36 @@ impl Session {
         prev_dependent: bool,
         refresh_warm: bool,
         confirm_reads_found_rows: Option<bool>,
-    ) -> io::Result<()> {
-        let Some(addr) = addr else { return Ok(()) };
+    ) -> io::Result<BoundaryRouteOutcome> {
+        let Some(addr) = addr else {
+            return Ok(BoundaryRouteOutcome::Unrouted);
+        };
         if self.backends[self.cur].addr == addr {
-            return Ok(());
+            return Ok(BoundaryRouteOutcome::AlreadyLocal);
         }
         let counters = &self.router.counters;
         if self.blocked || self.is_sticky() {
-            counters.switch_pinned.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            counters.record_switch_skip(SwitchSkipReason::Unmigratable);
+            return Ok(BoundaryRouteOutcome::Fallback);
         }
         if prev_dependent {
-            counters
-                .switch_prev_dependent
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            counters.record_switch_skip(SwitchSkipReason::PrevDependent);
+            return Ok(BoundaryRouteOutcome::Fallback);
         }
         if self.backing_off(&addr) {
-            counters.switch_backoff.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            counters.record_switch_skip(SwitchSkipReason::Backoff);
+            return Ok(BoundaryRouteOutcome::Fallback);
+        }
+        if self.router.is_draining(&addr) {
+            counters.record_switch_skip(SwitchSkipReason::Draining);
+            return Ok(BoundaryRouteOutcome::Fallback);
         }
         let start = Instant::now();
         match self.sync_to(&addr, refresh_warm).await {
-            Ok(None) => self.skip_prepare_move(),
+            Ok(None) => {
+                self.skip_prepare_move();
+                Ok(BoundaryRouteOutcome::Fallback)
+            }
             Ok(Some((i, kind, source_probe))) => {
                 if let Some(reads_fr) = confirm_reads_found_rows {
                     let items = self.pending_catch_up(i, reads_fr);
@@ -1595,7 +1727,7 @@ impl Session {
                             .switch_failed
                             .fetch_add(1, Ordering::Relaxed);
                         self.back_off(&addr);
-                        return Ok(());
+                        return Ok(BoundaryRouteOutcome::Fallback);
                     }
                 }
                 self.backoff.remove(&addr);
@@ -1610,8 +1742,9 @@ impl Session {
                 if self.router.options.verify_session_states && !from_behind {
                     self.verify_from = Some(from);
                 }
+                Ok(BoundaryRouteOutcome::Switched)
             }
-            Err(SwitchError::Source(e)) => return Err(e),
+            Err(SwitchError::Source(e)) => Err(e),
             Err(SwitchError::Target(e)) => {
                 eprintln!(
                     "locality-router: switch to {addr} failed, staying on {}: {e}",
@@ -1622,9 +1755,9 @@ impl Session {
                     .switch_failed
                     .fetch_add(1, Ordering::Relaxed);
                 self.back_off(&addr);
+                Ok(BoundaryRouteOutcome::Fallback)
             }
         }
-        Ok(())
     }
 
     /// Makes connection `i` current after a switch of `kind` that began at
@@ -2334,26 +2467,29 @@ impl Session {
         if let Some(k) = c.kill {
             return self.on_kill(k).await;
         }
-        if let Some(h) = pending
-            && self.may_hand_off(&c)
-            && let (Some(addr), _) = self.route(&c, self.db.as_deref(), None)
-            && self.may_hand_off_to(&addr)
+        let mut boundary_outcome = None;
+        if let Some(h) = pending {
+            if !matches!(c.kind, Kind::Begin | Kind::Commit | Kind::Rollback) {
+                let target = self.route(&c, self.db.as_deref(), None).0;
+                match self.plan_handoff(target, &c, false) {
+                    Ok(addr) => return self.hand_off(addr, h, pkt, &c, None).await,
+                    Err(outcome) => boundary_outcome = Some(outcome),
+                }
+            }
+        } else if self.at_boundary()
+            && !matches!(c.kind, Kind::Begin | Kind::Commit | Kind::Rollback)
         {
-            return self.hand_off(addr, h, pkt, &c, None).await;
+            let reads_fr = may_read_found_rows(Some(&c));
+            let target = self.route(&c, self.db.as_deref(), None).0;
+            boundary_outcome = Some(
+                self.route_boundary_target(target, c.prev_dependent, reads_fr)
+                    .await?,
+            );
         }
         let reads_fr = may_read_found_rows(Some(&c));
-        if self.at_boundary() {
-            let (addr, _) = self.route(&c, self.db.as_deref(), None);
-            if addr.is_some() {
-                self.router
-                    .counters
-                    .txn_routed
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            self.switch_to(addr, c.prev_dependent, reads_fr).await?;
-        }
         self.send_with_catch_up(pkt, reads_fr).await?;
         self.relay_statement(false, &c, false).await?;
+        self.record_boundary_execution(boundary_outcome);
         Ok(())
     }
 
@@ -2592,8 +2728,7 @@ impl Session {
         if self.found_rows.is_none() {
             self.router
                 .counters
-                .switch_prev_dependent
-                .fetch_add(1, Ordering::Relaxed);
+                .record_switch_skip(SwitchSkipReason::PrevDependent);
             return Ok(Err(()));
         }
         self.end_txn(self.cur).await?;
@@ -2666,6 +2801,9 @@ impl Session {
             // without sending un-armed `BEGIN` + DML to `to`.
             self.router
                 .counters
+                .record_switch_skip(SwitchSkipReason::HandoffIneligible);
+            self.router
+                .counters
                 .txn_handoff_failed
                 .fetch_add(1, Ordering::Relaxed);
             return self.run_in_place(h, pkt, c, exec, ended).await;
@@ -2694,14 +2832,6 @@ impl Session {
         }
         self.enter(to, kind, start);
         self.backoff.remove(&addr);
-        self.router
-            .counters
-            .txn_handoff
-            .fetch_add(1, Ordering::Relaxed);
-        self.router
-            .counters
-            .txn_routed
-            .fetch_add(1, Ordering::Relaxed);
         // Roll back the empty transaction left on `from` while the statement
         // runs on `to`; read the reply after relaying the statement's result.
         let rollback = if ended {
@@ -2733,6 +2863,11 @@ impl Session {
             }
             return Err(e);
         }
+        self.router
+            .counters
+            .txn_handoff
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_boundary_execution(Some(BoundaryRouteOutcome::Switched));
         if let Some((id, _)) = exec {
             self.long_data.remove(&id);
             self.open_cursors.remove(&id);
@@ -2998,6 +3133,7 @@ impl Session {
             self.send_with_catch_up(&pkt, reads_fr).await?;
         }
         self.relay_statement(false, c, exec.is_some()).await?;
+        self.record_boundary_execution(Some(BoundaryRouteOutcome::Fallback));
         if let Some((id, _)) = exec {
             self.long_data.remove(&id);
             self.open_cursors.remove(&id);
@@ -3489,18 +3625,18 @@ impl Session {
         pkt: &[u8],
         layout: Option<(usize, usize)>,
         c: &Classified,
-    ) -> Option<String> {
+    ) -> RouteTarget {
         let stmt = &self.stmts[&id];
         let types = stmt.types.as_deref();
         let utf8_client = is_utf8_collation(self.hs.collation);
         let values = layout
             .and_then(|(at, n)| route_params_fast(pkt, at, n, types, c.max_param, utf8_client));
-        let (addr, _) = self.route(
+        let (target, _) = self.route(
             c,
             stmt.db.as_deref(),
             values.as_ref().map(InlineBuf::as_slice),
         );
-        addr
+        target
     }
 
     async fn on_execute(&mut self, pkt: &mut Vec<u8>) -> io::Result<()> {
@@ -3538,29 +3674,28 @@ impl Session {
             }
         }
         let entry = self.stmts.get(&id).map(|st| Arc::clone(&st.entry));
-        if let (Some(h), Some(c)) = (pending, &entry)
-            && !cursor
-            && self.may_hand_off(c)
-            && let Some(addr) = self.route_execute(id, pkt, layout, c)
-            && self.may_hand_off_to(&addr)
-        {
-            {
-                let c = Arc::clone(c);
-                return self.hand_off(addr, h, pkt, &c, Some((id, layout))).await;
-            }
-        }
         let reads_fr = cursor || may_read_found_rows(entry.as_deref());
-        if self.at_boundary()
-            && let Some(c) = &entry
-        {
-            let addr = self.route_execute(id, pkt, layout, c);
-            if addr.is_some() {
-                self.router
-                    .counters
-                    .txn_routed
-                    .fetch_add(1, Ordering::Relaxed);
+        let mut boundary_outcome = None;
+        if let (Some(h), Some(c)) = (pending, &entry) {
+            if !matches!(c.kind, Kind::Begin | Kind::Commit | Kind::Rollback) {
+                let target = self.route_execute(id, pkt, layout, c);
+                match self.plan_handoff(target, c, cursor) {
+                    Ok(addr) => {
+                        let c = Arc::clone(c);
+                        return self.hand_off(addr, h, pkt, &c, Some((id, layout))).await;
+                    }
+                    Err(outcome) => boundary_outcome = Some(outcome),
+                }
             }
-            self.switch_to(addr, c.prev_dependent, reads_fr).await?;
+        } else if self.at_boundary()
+            && let Some(c) = &entry
+            && !matches!(c.kind, Kind::Begin | Kind::Commit | Kind::Rollback)
+        {
+            let target = self.route_execute(id, pkt, layout, c);
+            boundary_outcome = Some(
+                self.route_boundary_target(target, c.prev_dependent, reads_fr)
+                    .await?,
+            );
         }
         self.map_stmt_id(pkt);
         self.ensure_execute_types(id, layout, pkt);
@@ -3569,7 +3704,9 @@ impl Session {
             self.confirm_catch_up(self.cur, &items).await?;
         }
         if self.can_pipeline_execute(cursor, entry.as_deref()) {
-            return self.execute_pipelined_batch(pkt, entry).await;
+            return self
+                .execute_pipelined_batch(pkt, entry, boundary_outcome)
+                .await;
         }
         if let Some(from) = self.verify_from.take() {
             self.verify(from).await?;
@@ -3580,6 +3717,7 @@ impl Session {
             Some(c) => self.relay_statement(cursor, &c, true).await?,
             None => self.relay_result(cursor, true).await?,
         };
+        self.record_boundary_execution(boundary_outcome);
         if cursor && ok && self.backends[self.cur].status & status::CURSOR_EXISTS != 0 {
             self.open_cursors.insert(id);
         } else {
@@ -3696,6 +3834,7 @@ impl Session {
         &mut self,
         pkt: &mut Vec<u8>,
         first_entry: Option<Arc<Classified>>,
+        boundary_outcome: Option<BoundaryRouteOutcome>,
     ) -> io::Result<()> {
         let mut items: Vec<(u8, Option<Arc<Classified>>, bool)> = Vec::with_capacity(16);
         let mut total_bytes = pkt.len() + 4;
@@ -3724,7 +3863,15 @@ impl Session {
             self.client.seq = resp_seq;
             let was_in_trans = self.backends[self.cur].in_trans();
             self.observed = Observed::default();
-            self.relay_result(false, false).await?;
+            if let Err(e) = self.relay_result(false, false).await {
+                if idx > 0 {
+                    let _ = self.client.flush().await;
+                }
+                return Err(e);
+            }
+            if idx == 0 {
+                self.record_boundary_execution(boundary_outcome);
+            }
             if let Some(c) = classified {
                 self.after_statement(&c, was_in_trans, is_exec);
             }
@@ -12010,7 +12157,6 @@ mod tests {
         }
         Ok(())
     }
-
     #[tokio::test]
     async fn idle_drain_syncs_set_option_before_result_metadata_with_zero_next_query_catchup()
     -> io::Result<()> {
@@ -12729,6 +12875,450 @@ mod tests {
         assert_eq!(sess2.drain_retry_delay(), None);
         sess2.leave_draining().await?;
         assert_eq!(show_calls.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn routing_metrics_separate_candidate_switch_skip_fallback_and_confirmed_routed()
+    -> io::Result<()> {
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(140_000, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(140_100, Arc::clone(&lb), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa.clone()).await?;
+        let mut cli = connect_client(proxy).await?;
+        let c = &r.counters;
+
+        // 1. Already-local autocommit hit on A (`t1`).
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_local.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_switched.load(Ordering::Relaxed), 0);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 0);
+
+        // 2. Routed switched hit `A -> B` (`t2`).
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 2);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 2);
+        assert_eq!(c.txn_exec_switched.load(Ordering::Relaxed), 1);
+        assert_eq!(c.switch_dial.load(Ordering::Relaxed), 1);
+
+        // 3. Skipped switch (`prev_dependent` on `t1` while on B): `txn_routed` stays 2!
+        expect_ok(&mut cli, "UPDATE t1 SET ref = ROW_COUNT()").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 3);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 2);
+        assert_eq!(c.switch_prev_dependent.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 1);
+
+        // 4. Unrouted statement (`SELECT 1`).
+        expect_ok(&mut cli, "SELECT 1").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 3);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 2);
+        assert_eq!(c.txn_exec_unrouted.load(Ordering::Relaxed), 1);
+
+        // 5. Binary prepared local hit on B, then skipped switch due to
+        //    `unmigratable` (`SET TRANSACTION READ ONLY AS OF ...` sets `blocked=true`).
+        let mut prep_t2 = vec![cmd::STMT_PREPARE];
+        prep_t2.extend_from_slice(b"SELECT * FROM t2");
+        let sid_t2 = stmt_id(&command(&mut cli, &prep_t2).await?).ok_or_else(|| other("prep"))?;
+        let mut prep_t1 = vec![cmd::STMT_PREPARE];
+        prep_t1.extend_from_slice(b"SELECT * FROM t1");
+        let sid_t1 = stmt_id(&command(&mut cli, &prep_t1).await?).ok_or_else(|| other("prep"))?;
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(sid_t2)).await?),
+            PacketKind::Ok
+        );
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 4);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 3);
+        assert_eq!(c.txn_exec_local.load(Ordering::Relaxed), 2);
+
+        expect_ok(
+            &mut cli,
+            "SET TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'",
+        )
+        .await?;
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(sid_t1)).await?),
+            PacketKind::Ok
+        );
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 5);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 3);
+        assert_eq!(c.switch_pinned.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 2);
+
+        // 6. Re-sync A at current durable version, return to B with LII=42, then
+        //    fail warm catch-up on A (`switch_failed=1`) + subsequent `backoff` skip.
+        expect_ok(&mut cli, "SELECT * FROM t1").await?; // switched=2, txn_routed=4, candidate=6
+        expect_ok(&mut cli, "INSERT INTO t2 VALUES (42)").await?; // switched=3, txn_routed=5, candidate=7
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 7);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 5);
+        set_catch_up_fault(140_000, "lii_err");
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 8);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 5);
+        assert_eq!(c.switch_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 3);
+
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 9);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 5);
+        assert_eq!(c.switch_backoff.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 4);
+
+        tokio::time::sleep(SWITCH_BACKOFF_MIN + Duration::from_millis(100)).await;
+
+        // 7. Explicit BEGIN / COMMIT / ROLLBACK must NOT inflate `txn_exec_unrouted`
+        //    (neither in `COM_QUERY` nor in `COM_STMT_EXECUTE`).
+        let unrouted_before_explicit = c.txn_exec_unrouted.load(Ordering::Relaxed);
+        //    (a) Already-local first statement on B.
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 10);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 6);
+        assert_eq!(c.txn_exec_local.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            c.txn_exec_unrouted.load(Ordering::Relaxed),
+            unrouted_before_explicit,
+            "explicit BEGIN/COMMIT must not increment txn_exec_unrouted"
+        );
+        // Standalone ROLLBACK at boundary and prepared BEGIN/COMMIT via COM_STMT_EXECUTE.
+        expect_ok(&mut cli, "ROLLBACK").await?;
+        let mut prep_begin = vec![cmd::STMT_PREPARE];
+        prep_begin.extend_from_slice(b"BEGIN");
+        let sid_begin =
+            stmt_id(&command(&mut cli, &prep_begin).await?).ok_or_else(|| other("prep begin"))?;
+        let mut prep_commit = vec![cmd::STMT_PREPARE];
+        prep_commit.extend_from_slice(b"COMMIT");
+        let sid_commit =
+            stmt_id(&command(&mut cli, &prep_commit).await?).ok_or_else(|| other("prep commit"))?;
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(sid_begin)).await?),
+            PacketKind::Ok
+        );
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(sid_commit)).await?),
+            PacketKind::Ok
+        );
+        cli.reset_seq();
+        cli.send(&stmt_packet_for(cmd::STMT_CLOSE, sid_begin))
+            .await?;
+        cli.reset_seq();
+        cli.send(&stmt_packet_for(cmd::STMT_CLOSE, sid_commit))
+            .await?;
+        assert_eq!(
+            c.txn_exec_unrouted.load(Ordering::Relaxed),
+            unrouted_before_explicit,
+            "prepared BEGIN/COMMIT and boundary ROLLBACK must not increment txn_exec_unrouted"
+        );
+
+        //    (b) Ineligible handoff (`BEGIN` on B + multi-statement batch on `t1`).
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1; SELECT * FROM t1").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 11);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 6);
+        assert_eq!(c.switch_handoff_ineligible.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 5);
+
+        //    (c) Re-establish known `FOUND_ROWS()` on B, then successful cold handoff `B -> A`.
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?; // candidate=12, local=4, txn_routed=7
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 13);
+        assert_eq!(c.txn_handoff.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_switched.load(Ordering::Relaxed), 4);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 8);
+
+        //    (d) Failed handoff `A -> B` (`begin_wrong_ts` on B).
+        set_handoff_fault(140_100, "begin_wrong_ts");
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 14);
+        assert_eq!(c.txn_handoff_failed.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 6);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 8);
+        assert_eq!(
+            c.txn_exec_unrouted.load(Ordering::Relaxed),
+            unrouted_before_explicit,
+            "explicit BEGIN/COMMIT/ROLLBACK transactions must keep txn_exec_unrouted unchanged"
+        );
+
+        assert_eq!(
+            c.txn_routed.load(Ordering::Relaxed),
+            c.txn_exec_switched.load(Ordering::Relaxed) + c.txn_exec_local.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            c.txn_candidate.load(Ordering::Relaxed),
+            c.txn_routed.load(Ordering::Relaxed) + c.txn_exec_fallback.load(Ordering::Relaxed)
+        );
+        assert_eq!(SwitchSkipReason::Draining.as_str(), "draining");
+        let metrics = r.render_metrics();
+        for expected_line in [
+            "tiproxy_locality_txn_candidate_total 14",
+            "tiproxy_locality_txn_routed_total 8",
+            "tiproxy_locality_txn_executed_total{outcome=\"switched\"} 4",
+            "tiproxy_locality_txn_executed_total{outcome=\"already_local\"} 4",
+            "tiproxy_locality_txn_executed_total{outcome=\"fallback\"} 6",
+            "tiproxy_locality_switch_total{kind=\"failed\"} 1",
+            "tiproxy_locality_switch_skipped_total{reason=\"unmigratable\"} 1",
+            "tiproxy_locality_switch_skipped_total{reason=\"prev_dependent\"} 1",
+            "tiproxy_locality_switch_skipped_total{reason=\"backoff\"} 1",
+            "tiproxy_locality_switch_skipped_total{reason=\"draining\"} 0",
+            "tiproxy_locality_switch_skipped_total{reason=\"handoff_ineligible\"} 1",
+        ] {
+            assert!(
+                metrics.lines().any(|l| l == expected_line),
+                "missing metric line `{expected_line}` in:\n{metrics}"
+            );
+        }
+
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_metrics_do_not_count_txn_routed_when_post_handoff_execution_disconnects()
+    -> io::Result<()> {
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(140_400, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(140_500, Arc::clone(&lb), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        let routed_before = r.counters.txn_routed.load(Ordering::Relaxed);
+        assert_eq!(routed_before, 2);
+
+        set_handoff_fault(140_500, "drop_after_biz_read");
+        expect_ok(&mut cli, "BEGIN").await?;
+        assert!(
+            query_value(&mut cli, "SELECT SETVAL(seq,100) FROM t2 WHERE id=1")
+                .await
+                .is_err()
+        );
+        drop(cli);
+        let _ = task.await;
+        assert_eq!(r.counters.txn_candidate.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            r.counters.txn_routed.load(Ordering::Relaxed),
+            routed_before,
+            "unconfirmed/disconnected execution must NOT increment txn_routed"
+        );
+        assert_eq!(
+            r.counters.txn_handoff.load(Ordering::Relaxed),
+            0,
+            "disconnected post-handoff execution must NOT increment txn_handoff_total{{result=\"ok\"}}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn routing_metrics_record_draining_skip_and_fallback_for_draining_target()
+    -> io::Result<()> {
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(140_800, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(140_900, Arc::clone(&lb), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        // Drain B (leader of t2) while the session is on open backend A.
+        r.drain(&ab);
+        let c = &r.counters;
+
+        // 1. Autocommit text query targeting draining table leader B.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        assert_eq!(c.route_default.load(Ordering::Relaxed), 1);
+        assert_eq!(c.route_table.load(Ordering::Relaxed), 0);
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 1);
+        assert_eq!(c.switch_draining.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 1);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 0);
+
+        // 2. Explicit transaction first statement targeting draining table leader B.
+        expect_ok(&mut cli, "BEGIN").await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "COMMIT").await?;
+        assert_eq!(c.route_default.load(Ordering::Relaxed), 2);
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 2);
+        assert_eq!(c.switch_draining.load(Ordering::Relaxed), 2);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 2);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 0);
+
+        // 3. Prepared COM_STMT_EXECUTE targeting draining table leader B.
+        let mut prep_t2 = vec![cmd::STMT_PREPARE];
+        prep_t2.extend_from_slice(b"SELECT * FROM t2");
+        let sid_t2 = stmt_id(&command(&mut cli, &prep_t2).await?).ok_or_else(|| other("prep"))?;
+        assert_eq!(
+            wire::kind(&command(&mut cli, &execute_packet(sid_t2)).await?),
+            PacketKind::Ok
+        );
+        assert_eq!(c.route_default.load(Ordering::Relaxed), 3);
+        assert_eq!(c.txn_candidate.load(Ordering::Relaxed), 3);
+        assert_eq!(c.switch_draining.load(Ordering::Relaxed), 3);
+        assert_eq!(c.txn_exec_fallback.load(Ordering::Relaxed), 3);
+        assert_eq!(c.txn_routed.load(Ordering::Relaxed), 0);
+
+        // Verify Prometheus output and zero queries sent to draining B.
+        let metrics = r.render_metrics();
+        assert!(
+            metrics
+                .lines()
+                .any(|l| l == "tiproxy_locality_switch_skipped_total{reason=\"draining\"} 3"),
+            "missing draining skip metric in:\n{metrics}"
+        );
+        assert!(
+            metrics
+                .lines()
+                .any(|l| l == "tiproxy_locality_txn_executed_total{outcome=\"fallback\"} 3"),
+            "missing fallback metric in:\n{metrics}"
+        );
+        assert!(
+            logged(&lb).is_empty(),
+            "draining backend B should not have been dialed or queried: {:?}",
+            logged(&lb)
+        );
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pipelined_batch_records_packet1_placement_when_packet2_disconnects() -> io::Result<()>
+    {
+        // Custom mock backend A: answers PREPARE, BEGIN, and the 1st STMT_EXECUTE with OK,
+        // then closes the socket immediately on the 2nd STMT_EXECUTE in the pipelined batch.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let aa = listener.local_addr()?.to_string();
+        let _srv = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut conn = PacketConn::new(sock);
+            let _ = conn.send(&mock_greeting(141_200)).await;
+            let Ok(_) = conn.read().await else { return };
+            let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+            let mut in_trans = false;
+            let mut exec_count = 0usize;
+            while let Ok(pkt) = conn.read().await {
+                match pkt.first().copied() {
+                    Some(cmd::QUERY) => {
+                        let sql = String::from_utf8_lossy(&pkt[1..]);
+                        if sql.eq_ignore_ascii_case("SHOW SESSION_STATES") {
+                            let _ = conn.write(&[2]).await;
+                            let _ = conn
+                                .write(
+                                    b"\x03def\0\0\0\x06states\0\x0c\x3f\0\xff\0\0\0\xfd\0\0\0\0\0",
+                                )
+                                .await;
+                            let _ = conn
+                                .write(
+                                    b"\x03def\0\0\0\x05token\0\x0c\x3f\0\xff\0\0\0\xfd\0\0\0\0\0",
+                                )
+                                .await;
+                            let state_json = br#"{"current-db":"d","sys-vars":{"sql_mode":"","character_set_client":"utf8mb4","character_set_connection":"utf8mb4","collation_connection":"utf8mb4_bin","tidb_enable_window_function":"on","tidb_enable_strict_double_type_check":"on","character_set_database":"utf8mb4","collation_database":"utf8mb4_bin"}}"#;
+                            let mut row = Vec::new();
+                            for col in [state_json.as_slice(), b"tok:root".as_slice()] {
+                                if col.len() < 251 {
+                                    row.push(u8::try_from(col.len()).unwrap_or(0));
+                                } else {
+                                    row.push(0xfc);
+                                    row.extend_from_slice(
+                                        &u16::try_from(col.len()).unwrap_or(u16::MAX).to_le_bytes(),
+                                    );
+                                }
+                                row.extend_from_slice(col);
+                            }
+                            let _ = conn.write(&row).await;
+                            let st = status::AUTOCOMMIT.to_le_bytes();
+                            let _ = conn.send(&[0xfe, 0, 0, st[0], st[1]]).await;
+                        } else if sql.eq_ignore_ascii_case("BEGIN") {
+                            in_trans = true;
+                            let st = status::AUTOCOMMIT
+                                | status::IN_TRANS
+                                | status::TIDB_ONE_TXN_START_TS;
+                            let _ = conn.send(&ok_with(460_000_000_000_000_001, st)).await;
+                        } else {
+                            let st = if in_trans {
+                                status::AUTOCOMMIT | status::IN_TRANS
+                            } else {
+                                status::AUTOCOMMIT
+                            };
+                            let _ = conn.send(&wire::ok_packet(st)).await;
+                        }
+                    }
+                    Some(cmd::STMT_PREPARE) => {
+                        // OK prepare reply: status=0, stmt_id=1, num_cols=0, num_params=0, filler=0, warnings=0
+                        let mut p = vec![0u8];
+                        p.extend_from_slice(&1u32.to_le_bytes());
+                        p.extend_from_slice(&0u16.to_le_bytes());
+                        p.extend_from_slice(&0u16.to_le_bytes());
+                        p.push(0);
+                        p.extend_from_slice(&0u16.to_le_bytes());
+                        let _ = conn.send(&p).await;
+                    }
+                    Some(cmd::STMT_EXECUTE) => {
+                        exec_count += 1;
+                        if exec_count == 1 {
+                            let _ = conn
+                                .write(&wire::ok_packet(status::AUTOCOMMIT | status::IN_TRANS))
+                                .await;
+                        } else {
+                            // Coalesce packet 1's OK with packet 2's 1-column result-set
+                            // header in one TCP write (`has_buffered_data() == true` after
+                            // `idx == 0`), then disconnect before column definitions.
+                            let _ = conn.write(&[1]).await;
+                            let _ = conn.flush().await;
+                            return;
+                        }
+                    }
+                    _ => {
+                        let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                    }
+                }
+            }
+        });
+
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&aa, 1)], &[("t1", 1)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        let mut prep = vec![cmd::STMT_PREPARE];
+        prep.extend_from_slice(b"UPDATE t1 SET v = 1");
+        let sid = stmt_id(&command(&mut cli, &prep).await?).ok_or_else(|| other("prep"))?;
+        expect_ok(&mut cli, "BEGIN").await?;
+
+        // Pipeline TWO COM_STMT_EXECUTE packets in one write so `execute_pipelined_batch`
+        // handles both: packet 1 completes (AlreadyLocal), packet 2 disconnects.
+        let p1 = execute_packet(sid);
+        let p2 = execute_packet(sid);
+        cli.reset_seq();
+        cli.write(&p1).await?;
+        cli.reset_seq();
+        cli.send(&p2).await?;
+
+        // Packet 1's buffered OK reply MUST be flushed to the client socket before
+        // packet 2's mid-result EOF closes the session (`R5-P2-04`).
+        let pkt1_reply = cli.read().await?;
+        assert_eq!(pkt1_reply.first().copied(), Some(0x00), "{pkt1_reply:?}");
+        drop(cli);
+        let ended = task.await.map_err(io::Error::other)?;
+        assert!(ended.is_err(), "expected disconnect error on packet 2");
+
+        // Packet 1's confirmed placement MUST have been recorded right after idx == 0.
+        assert_eq!(r.counters.txn_candidate.load(Ordering::Relaxed), 1);
+        assert_eq!(r.counters.txn_routed.load(Ordering::Relaxed), 1);
+        assert_eq!(r.counters.txn_exec_local.load(Ordering::Relaxed), 1);
         Ok(())
     }
 }

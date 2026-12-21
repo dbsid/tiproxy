@@ -573,6 +573,17 @@ pub enum Reason {
     Default,
 }
 
+/// Resolved locality target for a statement before switch evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteTarget {
+    /// Open (non-draining) backend owning the resolved locality target.
+    Open(String),
+    /// Resolved locality target whose backend is currently draining.
+    Draining(String),
+    /// No locality target could be resolved.
+    None,
+}
+
 /// Prometheus-style counters.
 #[derive(Default)]
 pub struct Counters {
@@ -613,6 +624,11 @@ pub struct Counters {
     /// Switches skipped because the statement reads the previous statement's
     /// results (`ROW_COUNT()`, `FOUND_ROWS()`, warnings).
     pub switch_prev_dependent: AtomicU64,
+    /// Switches skipped because the candidate backend is draining.
+    pub switch_draining: AtomicU64,
+    /// Transaction handoffs skipped because the first statement or target is
+    /// ineligible for handoff (cursor, multi-statement, non-DML, or no handoff support).
+    pub switch_handoff_ineligible: AtomicU64,
     /// Duration of switches by kind (see `SWITCH_KINDS`).
     pub switch_seconds: [Histogram; 4],
     /// Round trips added on the critical path by switches.
@@ -627,8 +643,21 @@ pub struct Counters {
     pub verify_mismatch: AtomicU64,
     /// Open backend connections.
     pub backend_conns: AtomicI64,
-    /// Transactions whose first statement was routed.
+    /// Boundary or first-in-transaction statements that resolved a locality
+    /// candidate backend (before switch/skip/fallback evaluation).
+    pub txn_candidate: AtomicU64,
+    /// Transactions whose first statement actually executed on the routed
+    /// locality target (`txn_exec_switched + txn_exec_local`).
     pub txn_routed: AtomicU64,
+    /// Transactions executed on the routed target after a confirmed switch or handoff.
+    pub txn_exec_switched: AtomicU64,
+    /// Transactions executed on the routed target because `cur` was already local.
+    pub txn_exec_local: AtomicU64,
+    /// Transactions that had a remote locality candidate but executed on `cur`
+    /// after a skipped or failed switch/handoff.
+    pub txn_exec_fallback: AtomicU64,
+    /// Boundary or first-in-transaction statements without a locality candidate.
+    pub txn_exec_unrouted: AtomicU64,
     /// Explicit transactions moved with their start TS to the backend of
     /// their first statement.
     pub txn_handoff: AtomicU64,
@@ -659,6 +688,53 @@ pub struct Counters {
 
 /// Switch kinds, index into `Counters::switch_seconds`.
 pub const SWITCH_KINDS: [&str; 4] = ["warm", "delta", "migrate", "dial"];
+
+/// Finite enum of reasons why a candidate backend switch or handoff was skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchSkipReason {
+    /// Session holds unmigratable state (temporary table, lock, cursor, long data, one-shot txn).
+    Unmigratable,
+    /// Statement reads previous-statement result state (`ROW_COUNT()`, `FOUND_ROWS()`, warnings).
+    PrevDependent,
+    /// Target backend failed a switch recently and is in backoff.
+    Backoff,
+    /// Prepared statement parser context is not yet known.
+    PrepareContextUnknown,
+    /// Target backend is marked draining.
+    Draining,
+    /// Explicit-transaction first statement or target is ineligible for handoff.
+    HandoffIneligible,
+}
+
+impl SwitchSkipReason {
+    /// Canonical Prometheus `reason` label value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unmigratable => "unmigratable",
+            Self::PrevDependent => "prev_dependent",
+            Self::Backoff => "backoff",
+            Self::PrepareContextUnknown => "prepare_context_unknown",
+            Self::Draining => "draining",
+            Self::HandoffIneligible => "handoff_ineligible",
+        }
+    }
+}
+
+impl Counters {
+    /// Increments the counter for `reason`.
+    pub fn record_switch_skip(&self, reason: SwitchSkipReason) {
+        let counter = match reason {
+            SwitchSkipReason::Unmigratable => &self.switch_pinned,
+            SwitchSkipReason::PrevDependent => &self.switch_prev_dependent,
+            SwitchSkipReason::Backoff => &self.switch_backoff,
+            SwitchSkipReason::PrepareContextUnknown => &self.switch_prepare_unknown,
+            SwitchSkipReason::Draining => &self.switch_draining,
+            SwitchSkipReason::HandoffIneligible => &self.switch_handoff_ineligible,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// A fixed-bucket latency histogram.
 #[derive(Default)]
@@ -1104,8 +1180,29 @@ impl Router {
         named: &[(&str, RouteVal<'_>)],
         positional: &[(usize, RouteVal<'_>)],
     ) -> (Option<String>, Reason) {
+        let (target, reason) =
+            self.route_statement_target(default_db, table, join_tables, named, positional);
+        let addr = match target {
+            RouteTarget::Open(a) => Some(a),
+            RouteTarget::Draining(_) | RouteTarget::None => None,
+        };
+        (addr, reason)
+    }
+
+    /// Like [`Router::route_statement`], but distinguishes an unresolved target
+    /// ([`RouteTarget::None`]) from a resolved locality target whose backend is
+    /// currently draining ([`RouteTarget::Draining`]) so callers can record
+    /// `switch_skipped_total{reason="draining"}` while keeping `route_default`.
+    pub fn route_statement_target(
+        &self,
+        default_db: Option<&str>,
+        table: (Option<&str>, &str),
+        join_tables: &[(Option<&str>, &str)],
+        named: &[(&str, RouteVal<'_>)],
+        positional: &[(usize, RouteVal<'_>)],
+    ) -> (RouteTarget, Reason) {
         let Ok(state) = self.state.read() else {
-            return (None, Reason::Default);
+            return (RouteTarget::None, Reason::Default);
         };
         let primary_db = table.0.or(default_db);
         let primary = primary_db.and_then(|db| state.tables.get(db).and_then(|t| t.get(table.1)));
@@ -1192,18 +1289,19 @@ impl Router {
             }
         }
 
-        let addr = addr.filter(|a| !self.is_marked_draining(a));
-        let counter = match (addr.is_some(), reason) {
-            (true, Reason::Partition) => &self.counters.route_partition,
-            (true, Reason::Point) => &self.counters.route_point,
-            (true, Reason::Table) => &self.counters.route_table,
+        let (target, out_reason) = match addr {
+            Some(a) if self.is_marked_draining(&a) => (RouteTarget::Draining(a), Reason::Default),
+            Some(a) => (RouteTarget::Open(a), reason),
+            None => (RouteTarget::None, Reason::Default),
+        };
+        let counter = match (&target, out_reason) {
+            (RouteTarget::Open(_), Reason::Partition) => &self.counters.route_partition,
+            (RouteTarget::Open(_), Reason::Point) => &self.counters.route_point,
+            (RouteTarget::Open(_), Reason::Table) => &self.counters.route_table,
             _ => &self.counters.route_default,
         };
         counter.fetch_add(1, Ordering::Relaxed);
-        if addr.is_none() {
-            reason = Reason::Default;
-        }
-        (addr, reason)
+        (target, out_reason)
     }
 
     /// Finds the backend next to the leader of the row `handle` of `db.table`,
@@ -1812,6 +1910,16 @@ impl Router {
             &c.switch_prepare_unknown,
         );
         put(
+            "switch_skipped_total",
+            "{reason=\"draining\"}",
+            &c.switch_draining,
+        );
+        put(
+            "switch_skipped_total",
+            "{reason=\"handoff_ineligible\"}",
+            &c.switch_handoff_ineligible,
+        );
+        put(
             "prepare_restore_total",
             "{result=\"ok\"}",
             &c.prepare_restore_ok,
@@ -1826,7 +1934,28 @@ impl Router {
         put("kill_rewritten_total", "", &c.kill_rewritten);
         put("verify_total", "{result=\"ok\"}", &c.verify_ok);
         put("verify_total", "{result=\"mismatch\"}", &c.verify_mismatch);
+        put("txn_candidate_total", "", &c.txn_candidate);
         put("txn_routed_total", "", &c.txn_routed);
+        put(
+            "txn_executed_total",
+            "{outcome=\"switched\"}",
+            &c.txn_exec_switched,
+        );
+        put(
+            "txn_executed_total",
+            "{outcome=\"already_local\"}",
+            &c.txn_exec_local,
+        );
+        put(
+            "txn_executed_total",
+            "{outcome=\"fallback\"}",
+            &c.txn_exec_fallback,
+        );
+        put(
+            "txn_executed_total",
+            "{outcome=\"unrouted\"}",
+            &c.txn_exec_unrouted,
+        );
         put("txn_handoff_total", "{result=\"ok\"}", &c.txn_handoff);
         put(
             "txn_handoff_skipped_total",
