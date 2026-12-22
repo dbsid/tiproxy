@@ -25,8 +25,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
@@ -75,6 +75,14 @@ const TABLE_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const TABLE_BATCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Consecutive failed probes after which a backend drains.
 const PROBE_FAILURES: u32 = 2;
+/// How long an operator drain outlives its server's absence from `/info/all`.
+/// A server missing from one or a few snapshots keeps its drain intent when it
+/// returns with the same boot identity; a server gone this long with no open
+/// connection counts as decommissioned and its drain is forgotten.
+const DRAIN_INTENT_RETENTION: Duration = Duration::from_secs(600);
+/// Maximum number of unregistered, zero-connection entries kept in
+/// `drain_state.drains` at once, bounding memory and Prometheus cardinality.
+const MAX_UNREGISTERED_DRAINS: usize = 256;
 /// Most tables waiting for their first refresh. The set is drained every
 /// refresh; the cap keeps a client that names many tables that do not exist
 /// from making one refresh cycle (and the probes in it) arbitrarily long.
@@ -116,6 +124,58 @@ fn prom_escape(s: &str) -> String {
     out
 }
 
+/// Extracts a canonical non-empty instance boot identity from `TiDB` `/info/all`,
+/// `/info`, or `/status` JSON: `ddl_id@start_timestamp` (requiring both fields so
+/// `/status` and `/info` / `/info/all` always produce the same format) or an
+/// explicit `instance_id` / `boot_id`. Returns `None` when no canonical boot
+/// identity is present (for example `{}`, partial fields, or `server_id` alone).
+fn extract_instance_identity(v: &Json) -> Option<String> {
+    let obj = v.as_object()?;
+    let non_empty_str = |key: &str| {
+        obj.get(key)
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let positive_num_or_str = |key: &str| match obj.get(key)? {
+        Json::Number(n) => n
+            .as_i64()
+            .filter(|&x| x > 0)
+            .map(|x| x.to_string())
+            .or_else(|| n.as_u64().filter(|&x| x > 0).map(|x| x.to_string())),
+        Json::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_owned())
+        }
+        _ => None,
+    };
+
+    if let (Some(id), Some(ts)) = (
+        non_empty_str("ddl_id"),
+        positive_num_or_str("start_timestamp"),
+    ) {
+        return Some(format!("{id}@{ts}"));
+    }
+    non_empty_str("instance_id")
+        .or_else(|| non_empty_str("boot_id"))
+        .map(str::to_owned)
+}
+
+/// Instance binding for an active administrative (`api`) drain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DrainTarget {
+    /// Unguarded `drain(addr)` requested while healthy before any canonical
+    /// instance identity was observed; the next healthy probe while still
+    /// continuously healthy latches the current instance identity.
+    PendingCurrent,
+    /// Bound to a specific canonical instance identity; auto-clears only when a
+    /// healthy probe confirms a distinct canonical instance identity.
+    Instance(String),
+    /// Manual-only drain (requested while unhealthy, or after recovering from an
+    /// unhealthy outage while `PendingCurrent`); cleared only by `resume()`.
+    ManualOnly,
+}
+
 /// Why a backend is draining.
 #[derive(Debug, Clone, Default)]
 struct Drain {
@@ -127,6 +187,522 @@ struct Drain {
     failures: u32,
     /// When the backend started draining.
     since: Option<Instant>,
+    /// Instance binding for an active `api` drain (`None` when `!api`).
+    target: Option<DrainTarget>,
+    /// True when an explicit `manual_only` drain superseded an active
+    /// `DrainTarget::Instance(_)` drain, pinning operator manual intent so
+    /// subsequent `preStop` retries carrying `instance=` cannot downgrade it
+    /// until an explicit `resume`.
+    manual_pinned: bool,
+    /// Since when an `api` drain's server has been missing from `/info/all`.
+    absent_since: Option<Instant>,
+    /// Monotonic generation stamped on every administrative (`api`) drain
+    /// activation or update so async cross-instance resume/rebind checks and
+    /// stale in-flight health probes never clear or regress a newer drain.
+    generation: u64,
+}
+
+/// Outcome of an instance-guarded or unconditional administrative drain call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainResult {
+    /// Backend is now administratively draining.
+    Drained,
+    /// `expected_instance` did not match the observed or bound boot (or was empty).
+    Conflict,
+    /// Too many unregistered zero-connection drain entries are already active.
+    CapacityExceeded,
+}
+
+/// Captured active drain target and generation verified under `drain_state.lock()`
+/// after an unconditional live direct `/info` probe on a drain rebind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RebindGuard {
+    expected_target: Option<DrainTarget>,
+    expected_drain_gen: u64,
+}
+
+/// Decision produced by inspecting drain state before executing an HTTP
+/// instance-scoped drain (`POST /api/backends/drain?addr=...&instance=...`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstanceDrainPlan {
+    /// Resolved synchronously under lock (`Drained`, `CapacityExceeded`, or
+    /// immediate `Conflict` e.g. empty `want`, pinned `ManualOnly`, or
+    /// unregistered conflict).
+    Done(DrainResult),
+    /// Active operator drain exists with a different target (`ManualOnly`
+    /// unpinned, `PendingCurrent`, `None`, or `Instance(other != want)`), or
+    /// cached `instances` disagrees with `want`: unconditionally probe live
+    /// direct `/info` and re-check `(expected_target, expected_drain_gen,
+    /// !manual_pinned)` under `drain_state.lock()` before rebinding.
+    VerifyRebind(RebindGuard),
+    /// No active operator drain (`!d.api`), cached instance disagrees with
+    /// `want`, and `status_addr` is known: probe live direct `/info`, verify
+    /// `direct_inst == want` and that no conflicting `d.api` drain appeared
+    /// while probing, then apply the drain.
+    VerifyOpenConflict,
+    /// No active operator drain (`!d.api`), no cached instance, and backend is
+    /// registered with a non-empty `status_addr`: best-effort probe live direct
+    /// `/info` (reject `Conflict` if live `/info` reports a different boot;
+    /// record `want` bumping `obs_gen` if live `/info` confirms `want`; still
+    /// verify no conflicting `d.api` drain appeared while probing before
+    /// applying the drain).
+    BestEffortVerifyOpenUnknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeDrainSnap {
+    /// Async health probe snapshotted `cur_api_gen` before issuing network I/O.
+    AtStart(Option<u64>),
+    /// Synchronous in-memory test helper executed atomically under one lock.
+    #[cfg(test)]
+    Atomic,
+}
+
+impl ProbeDrainSnap {
+    fn changed_from(self, cur_api_gen: Option<u64>) -> bool {
+        match self {
+            Self::AtStart(snap_api_gen) => cur_api_gen != snap_api_gen,
+            #[cfg(test)]
+            Self::Atomic => false,
+        }
+    }
+}
+
+struct InflightProbe {
+    addr: String,
+    spawned_at: TokioInstant,
+    status_ok: Arc<AtomicBool>,
+    obs_gen: u64,
+    snap_api_gen: Option<u64>,
+}
+
+/// Decision produced by inspecting drain state before executing an HTTP
+/// startup-scoped resume (`X-TiDBOne-Resume-Scope: startup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartupResumePlan {
+    /// No active operator drain and cached identity matches (or is unknown):
+    /// idempotent `200 OK`.
+    AlreadyOpen,
+    /// No active operator drain, but cached identity disagrees with `want_id`:
+    /// refresh direct `/info` once to confirm whether `want_id` is now running.
+    VerifyOpenInstance,
+    /// Same-boot, `ManualOnly`, `PendingCurrent`, or malformed request:
+    /// immediate `409 Conflict` without probing `/info`.
+    Conflict,
+    /// Active operator drain is bound to a distinct boot `bound != want_id`:
+    /// unconditionally verify direct `/info` and re-check `drain_gen` under
+    /// `drain_state.lock()` before clearing.
+    VerifyCrossInstanceClear { bound: String, drain_gen: u64 },
+}
+
+/// How long a direct `/status` or `/info` instance observation shields against
+/// a conflicting `/info/all` etcd snapshot (including across transient non-empty
+/// topology omissions, covering `TiDB`'s 45 s etcd lease TTL with margin).
+const DIRECT_INSTANCE_GUARD_TTL: Duration = Duration::from_secs(60);
+
+/// Maximum number of absent, idle, undrained SQL addresses whose fresh (`< 60s`)
+/// direct `/status` or `/info` observation and route metadata are retained
+/// across transient `/info/all` omissions.
+const MAX_ABSENT_DIRECT_INSTANCE_GUARDS: usize = 1024;
+
+/// Parses the trailing positive decimal `@<u64>` `start_timestamp` from a
+/// `ddl_id@start_timestamp` canonical instance identity.
+fn parse_instance_start_ts(id: &str) -> Option<u64> {
+    let (_, ts) = id.rsplit_once('@')?;
+    if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    ts.parse::<u64>().ok().filter(|&x| x > 0)
+}
+
+fn extract_json_start_ts(v: &Json, inst: Option<&str>) -> Option<u64> {
+    if let Some(ts) = v.get("start_timestamp").and_then(|raw| match raw {
+        Json::Number(n) => n.as_u64().filter(|&x| x > 0).or_else(|| {
+            n.as_i64()
+                .and_then(|x| u64::try_from(x).ok())
+                .filter(|&x| x > 0)
+        }),
+        Json::String(s) => s.trim().parse::<u64>().ok().filter(|&x| x > 0),
+        _ => None,
+    }) {
+        return Some(ts);
+    }
+    inst.and_then(parse_instance_start_ts)
+}
+
+#[derive(Debug, Clone)]
+struct DirectInfoObs {
+    id: String,
+    store_id: Option<u64>,
+}
+
+struct ProbeJobResult {
+    offset: usize,
+    addr: String,
+    ok: bool,
+    obs: Option<DirectInfoObs>,
+    obs_gen: u64,
+    snap_api_gen: Option<u64>,
+}
+
+fn extract_info_store_id(v: &Json) -> Option<u64> {
+    let labels = v.get("labels")?.as_object()?;
+    match labels.get(STORE_ID_LABEL) {
+        Some(Json::String(s)) => Some(s.trim().parse::<u64>().unwrap_or(0)),
+        Some(Json::Number(n)) => Some(n.as_u64().unwrap_or(0)),
+        _ => Some(0),
+    }
+}
+
+fn backend_known_meta(b: &Backend) -> (Option<&str>, Option<u64>) {
+    if !b.status_addr.is_empty() {
+        (Some(b.status_addr.as_str()), Some(b.store_id))
+    } else if b.store_id != 0 {
+        (None, Some(b.store_id))
+    } else {
+        (None, None)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InstanceRecord {
+    id: String,
+    obs_gen: u64,
+    from_direct: bool,
+    direct_at: Instant,
+    status_addr: String,
+    store_id: Option<u64>,
+}
+
+impl InstanceRecord {
+    fn is_direct_fresh(&self, now: Instant) -> bool {
+        self.from_direct
+            && now.saturating_duration_since(self.direct_at) < DIRECT_INSTANCE_GUARD_TTL
+    }
+
+    fn record_backend_meta(&mut self, b: &Backend) {
+        if !b.status_addr.is_empty() {
+            self.status_addr.clone_from(&b.status_addr);
+            self.store_id = Some(b.store_id);
+        } else if b.store_id != 0 {
+            self.store_id = Some(b.store_id);
+        }
+    }
+}
+
+/// Drain records and latest observed instance identities unified under one lock
+/// so `drain_if_instance`, `apply_probe_outcome`, and topology updates have zero
+/// lock-gap TOCTOU windows.
+#[derive(Debug, Default)]
+struct DrainState {
+    drains: HashMap<String, Drain>,
+    /// Latest observed instance record per SQL address.
+    instances: HashMap<String, InstanceRecord>,
+    /// Monotonic per-address observation floor retained across temporary
+    /// omissions / instance evictions so an in-flight probe started before
+    /// omission can never be accepted as fresh afterward.
+    obs_floors: HashMap<String, (u64, Instant)>,
+    /// Monotonic counter for `Drain::generation`, preventing remove+reinsert ABA.
+    next_drain_gen: u64,
+}
+
+impl DrainState {
+    fn alloc_drain_gen(&mut self) -> u64 {
+        self.next_drain_gen = self.next_drain_gen.wrapping_add(1);
+        if self.next_drain_gen == 0 {
+            self.next_drain_gen = 1;
+        }
+        self.next_drain_gen
+    }
+
+    fn record_obs_floor(&mut self, addr: &str, floor: u64, now: Instant) {
+        if floor == 0 {
+            return;
+        }
+        self.obs_floors
+            .entry(addr.to_owned())
+            .and_modify(|(cur, at)| {
+                if floor > *cur {
+                    *cur = floor;
+                }
+                *at = now;
+            })
+            .or_insert((floor, now));
+        if self.obs_floors.len() > MAX_ABSENT_DIRECT_INSTANCE_GUARDS {
+            self.obs_floors.retain(|_, &mut (_, at)| {
+                now.saturating_duration_since(at) < DIRECT_INSTANCE_GUARD_TTL
+            });
+            if self.obs_floors.len() > MAX_ABSENT_DIRECT_INSTANCE_GUARDS {
+                let mut entries: Vec<(Instant, u64, String)> = self
+                    .obs_floors
+                    .iter()
+                    .map(|(a, &(g, at))| (at, g, a.clone()))
+                    .collect();
+                entries.sort_unstable();
+                let evict = entries.len() - MAX_ABSENT_DIRECT_INSTANCE_GUARDS;
+                for (_, _, a) in entries.into_iter().take(evict) {
+                    self.obs_floors.remove(&a);
+                }
+            }
+        }
+    }
+    /// Updates the observed instance identity for `addr`. Direct `/status` or
+    /// `/info` observations (`from_info_all == false`) require `obs_gen >= cur.obs_gen`
+    /// and stamp `from_direct = true`. `/info/all` snapshots (`from_info_all == true`)
+    /// require `obs_gen > cur.obs_gen` and cannot overwrite any distinct fresh (`< 60s`)
+    /// direct probe observation—even when re-verification fails or lacks identity and a
+    /// stale overlapping lease carries a higher wall-clock `start_timestamp`—preserving
+    /// `cur.direct_at` and verified `(status_addr, store_id)` metadata across transient
+    /// omissions until either a positive direct observation or `DIRECT_INSTANCE_GUARD_TTL`
+    /// expiry.
+    #[cfg(test)]
+    fn update_instance(
+        &mut self,
+        addr: &str,
+        inst: &str,
+        obs_gen: u64,
+        from_info_all: bool,
+    ) -> bool {
+        self.update_instance_at(addr, inst, obs_gen, from_info_all, Instant::now())
+    }
+
+    fn update_instance_at(
+        &mut self,
+        addr: &str,
+        inst: &str,
+        obs_gen: u64,
+        from_info_all: bool,
+        now: Instant,
+    ) -> bool {
+        self.update_instance_with_meta_at(addr, inst, obs_gen, from_info_all, None, None, now)
+    }
+
+    fn update_instance_with_meta(
+        &mut self,
+        addr: &str,
+        inst: &str,
+        obs_gen: u64,
+        from_info_all: bool,
+        known_status: Option<&str>,
+        known_store: Option<u64>,
+    ) -> bool {
+        self.update_instance_with_meta_at(
+            addr,
+            inst,
+            obs_gen,
+            from_info_all,
+            known_status,
+            known_store,
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_instance_with_meta_at(
+        &mut self,
+        addr: &str,
+        inst: &str,
+        obs_gen: u64,
+        from_info_all: bool,
+        known_status: Option<&str>,
+        known_store: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        let inst = inst.trim();
+        if inst.is_empty() {
+            return false;
+        }
+        let known_status = known_status.filter(|s| !s.is_empty());
+        if !from_info_all {
+            if self
+                .obs_floors
+                .get(addr)
+                .is_some_and(|&(floor, _)| obs_gen < floor)
+            {
+                return false;
+            }
+            let (status_addr, store_id) = match self.instances.get(addr) {
+                Some(cur) if obs_gen < cur.obs_gen => return false,
+                Some(cur) => {
+                    let st = known_status.unwrap_or(&cur.status_addr).to_owned();
+                    let sid = if cur.id == inst {
+                        known_store.or(cur.store_id)
+                    } else {
+                        known_store
+                    };
+                    (st, sid)
+                }
+                None => (known_status.unwrap_or("").to_owned(), known_store),
+            };
+            self.instances.insert(
+                addr.to_owned(),
+                InstanceRecord {
+                    id: inst.to_owned(),
+                    obs_gen,
+                    from_direct: true,
+                    direct_at: now,
+                    status_addr,
+                    store_id,
+                },
+            );
+            self.obs_floors.remove(addr);
+            return true;
+        }
+
+        if self
+            .obs_floors
+            .get(addr)
+            .is_some_and(|&(floor, _)| obs_gen <= floor)
+        {
+            return false;
+        }
+        let mut keep_direct_at = None;
+        let mut prev_meta: Option<(String, Option<u64>)> = None;
+        let new_ts = parse_instance_start_ts(inst);
+        let active_drain = self.drains.get(addr).filter(|d| d.api);
+        if let Some(d) = active_drain
+            && let Some(DrainTarget::Instance(bound)) = &d.target
+            && inst != bound
+            && let (Some(bound_ts), Some(nts)) = (parse_instance_start_ts(bound), new_ts)
+            && nts < bound_ts
+        {
+            return false;
+        }
+        if let Some(cur) = self.instances.get(addr) {
+            if obs_gen <= cur.obs_gen {
+                return false;
+            }
+            if cur.is_direct_fresh(now) {
+                if inst != cur.id {
+                    return false;
+                }
+                keep_direct_at = Some(cur.direct_at);
+            }
+            if active_drain.is_some()
+                && inst != cur.id
+                && let (Some(cur_ts), Some(nts)) = (parse_instance_start_ts(&cur.id), new_ts)
+                && nts < cur_ts
+            {
+                return false;
+            }
+            if cur.id == inst {
+                prev_meta = Some((cur.status_addr.clone(), cur.store_id));
+            }
+        }
+        let (prev_status, prev_store) = prev_meta.unwrap_or_default();
+        let status_addr = known_status.unwrap_or(&prev_status).to_owned();
+        let store_id = known_store.or(prev_store);
+        self.instances.insert(
+            addr.to_owned(),
+            InstanceRecord {
+                id: inst.to_owned(),
+                obs_gen,
+                from_direct: keep_direct_at.is_some(),
+                direct_at: keep_direct_at.unwrap_or(now),
+                status_addr,
+                store_id,
+            },
+        );
+        self.obs_floors.remove(addr);
+        true
+    }
+
+    fn retain_instances(
+        &mut self,
+        present_addrs: &HashSet<String>,
+        idle: &HashSet<String>,
+        floor_gen: u64,
+        now: Instant,
+    ) {
+        let mut removed_floors: Vec<(String, u64)> = Vec::new();
+        {
+            let drains = &self.drains;
+            self.instances.retain(|a, rec| {
+                let keep = present_addrs.contains(a)
+                    || !idle.contains(a)
+                    || drains.contains_key(a)
+                    || rec.is_direct_fresh(now);
+                if !keep {
+                    removed_floors.push((a.clone(), rec.obs_gen.max(floor_gen)));
+                }
+                keep
+            });
+        }
+        let mut absent_guards: Vec<(Instant, u64, String)> = self
+            .instances
+            .iter()
+            .filter(|(a, _)| {
+                !present_addrs.contains(*a) && idle.contains(*a) && !self.drains.contains_key(*a)
+            })
+            .map(|(a, rec)| (rec.direct_at, rec.obs_gen, a.clone()))
+            .collect();
+        if absent_guards.len() > MAX_ABSENT_DIRECT_INSTANCE_GUARDS {
+            absent_guards.sort_unstable();
+            let evict_count = absent_guards.len() - MAX_ABSENT_DIRECT_INSTANCE_GUARDS;
+            for (_, obs_gen, addr) in absent_guards.into_iter().take(evict_count) {
+                self.instances.remove(&addr);
+                removed_floors.push((addr, obs_gen.max(floor_gen)));
+            }
+        }
+        self.obs_floors.retain(|_, &mut (_, at)| {
+            now.saturating_duration_since(at) < DIRECT_INSTANCE_GUARD_TTL
+        });
+        for (addr, floor) in removed_floors {
+            self.record_obs_floor(&addr, floor, now);
+        }
+    }
+
+    /// Checks `MAX_UNREGISTERED_DRAINS`, lazily pruning expired entries first.
+    /// Returns `(still_at_capacity, pruned_any_active_drain)`.
+    fn enforce_unregistered_cap(
+        &mut self,
+        sql_addr: &str,
+        registered: &HashSet<&str>,
+        active_conns: &HashSet<String>,
+    ) -> (bool, bool) {
+        let count_unreg = |drains: &HashMap<String, Drain>| {
+            drains
+                .keys()
+                .filter(|a| !registered.contains(a.as_str()) && !active_conns.contains(*a))
+                .count()
+        };
+        if count_unreg(&self.drains) < MAX_UNREGISTERED_DRAINS {
+            return (false, false);
+        }
+        let now = Instant::now();
+        let mut pruned_active = false;
+        let mut pruned = Vec::new();
+        self.drains.retain(|a, d| {
+            if registered.contains(a.as_str()) || active_conns.contains(a) {
+                return true;
+            }
+            let keep = d.api
+                && d.absent_since
+                    .is_none_or(|since| now.duration_since(since) < DRAIN_INTENT_RETENTION);
+            if !keep {
+                if d.active() {
+                    pruned_active = true;
+                }
+                pruned.push(a.clone());
+            }
+            keep
+        });
+        for a in pruned {
+            if a != sql_addr
+                && !self
+                    .instances
+                    .get(&a)
+                    .is_some_and(|rec| rec.is_direct_fresh(now))
+                && let Some(rec) = self.instances.remove(&a)
+            {
+                self.record_obs_floor(&a, rec.obs_gen, now);
+            }
+        }
+        (
+            count_unreg(&self.drains) >= MAX_UNREGISTERED_DRAINS,
+            pruned_active,
+        )
+    }
 }
 
 impl Drain {
@@ -796,10 +1372,13 @@ pub struct Router {
     topology_gen: AtomicU64,
     /// Monotonic generation counter for per-table route snapshots.
     table_gen: AtomicU64,
+    /// Shared monotonic generation counter sampled before `/info/all`,
+    /// `/status`+`/info`, and on-demand `/info` observations.
+    instance_gen: AtomicU64,
     /// Notifies the probe loop immediately when initial backend discovery completes.
     topology_notify: watch::Sender<u64>,
-    /// Drain state by SQL address.
-    drains: Mutex<HashMap<String, Drain>>,
+    /// Drain state and observed instance identities by SQL address.
+    drain_state: Mutex<DrainState>,
     /// Number of draining SQL addresses, for a lock-free check per command.
     draining: AtomicUsize,
     /// Bumped whenever the set of draining backends changes; sessions watch it.
@@ -835,8 +1414,9 @@ impl Router {
             probe_cursor: AtomicUsize::new(0),
             topology_gen: AtomicU64::new(0),
             table_gen: AtomicU64::new(0),
+            instance_gen: AtomicU64::new(0),
             topology_notify: watch::channel(0).0,
-            drains: Mutex::new(HashMap::new()),
+            drain_state: Mutex::new(DrainState::default()),
             draining: AtomicUsize::new(0),
             drain_epoch: watch::channel(0).0,
             conns: Mutex::new(HashMap::new()),
@@ -864,6 +1444,10 @@ impl Router {
 
     fn next_table_gen(&self) -> u64 {
         self.table_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn next_instance_gen(&self) -> u64 {
+        self.instance_gen.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     #[cfg(test)]
@@ -944,24 +1528,61 @@ impl Router {
     }
 
     /// Picks the backend of a new connection (round robin over the backends
-    /// that are not draining; any backend if all are).
+    /// that are not draining; when all are draining, prefers health-draining
+    /// backends without an operator drain before falling back to
+    /// operator-drained backends).
     pub fn pick_default(&self) -> Option<String> {
         let mut backends = self.backends();
         if backends.is_empty() {
             return None;
         }
-        if self.any_draining() {
+        if self.any_draining()
+            && let Ok(ds) = self.drain_state.lock()
+        {
             let open: Vec<Backend> = backends
                 .iter()
-                .filter(|b| !self.is_draining(&b.sql_addr))
+                .filter(|b| !ds.drains.get(&b.sql_addr).is_some_and(Drain::active))
                 .cloned()
                 .collect();
-            if !open.is_empty() {
+            if open.is_empty() {
+                let non_admin: Vec<Backend> = backends
+                    .iter()
+                    .filter(|b| !ds.drains.get(&b.sql_addr).is_some_and(|d| d.api))
+                    .cloned()
+                    .collect();
+                if !non_admin.is_empty() {
+                    backends = non_admin;
+                }
+            } else {
                 backends = open;
             }
         }
         let i = self.rr.fetch_add(1, Ordering::Relaxed) % backends.len();
         Some(backends[i].sql_addr.clone())
+    }
+
+    /// Fallback dial priority for `sql_addr` when establishing a new session:
+    /// `0` = open, `1` = health-draining without an operator `api` drain (or
+    /// removed from `/info/all` without `api`), `2` = operator `api`-drained.
+    #[must_use]
+    pub fn dial_priority(&self, sql_addr: &str) -> u8 {
+        if self.any_draining()
+            && let Ok(ds) = self.drain_state.lock()
+            && let Some(d) = ds.drains.get(sql_addr)
+        {
+            if d.api {
+                return 2;
+            }
+            if d.unhealthy {
+                return 1;
+            }
+        }
+        if self.state.read().is_ok_and(|s| {
+            !s.backends.is_empty() && !s.backends.iter().any(|b| b.sql_addr == sql_addr)
+        }) {
+            return 1;
+        }
+        0
     }
 
     /// Like `pick_default`, but never a draining backend.
@@ -979,9 +1600,9 @@ impl Router {
     fn is_marked_draining(&self, sql_addr: &str) -> bool {
         self.any_draining()
             && self
-                .drains
+                .drain_state
                 .lock()
-                .is_ok_and(|d| d.get(sql_addr).is_some_and(Drain::active))
+                .is_ok_and(|ds| ds.drains.get(sql_addr).is_some_and(Drain::active))
     }
 
     /// Whether sessions must leave the backend at `sql_addr`: it is draining,
@@ -1000,25 +1621,38 @@ impl Router {
         self.drain_epoch.subscribe()
     }
 
+    #[cfg(test)]
     fn update_drain(&self, sql_addr: &str, f: impl FnOnce(&mut Drain)) {
-        let Ok(mut drains) = self.drains.lock() else {
+        let Ok(mut ds) = self.drain_state.lock() else {
             return;
         };
-        let d = drains.entry(sql_addr.to_owned()).or_default();
+        let d = ds.drains.entry(sql_addr.to_owned()).or_default();
         let was = d.active();
         f(d);
-        let now = d.active();
-        if now && !was {
-            d.since = Some(Instant::now());
-        } else if !now {
-            d.since = None;
+        self.settle_drain(ds, sql_addr, was);
+    }
+
+    /// Finishes a change to the drain record of `sql_addr` made under `ds`:
+    /// stamps or clears `since`, forgets a record with nothing left in it,
+    /// republishes the draining count and, after releasing the lock, announces
+    /// a transition.
+    fn settle_drain(&self, mut ds: MutexGuard<'_, DrainState>, sql_addr: &str, was: bool) {
+        let now = ds.drains.get(sql_addr).is_some_and(Drain::active);
+        let mut forget = false;
+        if let Some(d) = ds.drains.get_mut(sql_addr) {
+            if now && !was {
+                d.since = Some(Instant::now());
+            } else if !now {
+                d.since = None;
+            }
+            forget = !now && d.failures == 0;
         }
-        if !now && d.failures == 0 {
-            drains.remove(sql_addr);
+        if forget {
+            ds.drains.remove(sql_addr);
         }
-        let n = drains.values().filter(|d| d.active()).count();
+        let n = ds.drains.values().filter(|d| d.active()).count();
         self.draining.store(n, Ordering::Release);
-        drop(drains);
+        drop(ds);
         if now != was {
             eprintln!(
                 "locality-router: backend {sql_addr} {}",
@@ -1028,17 +1662,812 @@ impl Router {
         }
     }
 
+    /// Returns the latest observed non-empty instance identity for `sql_addr`.
+    #[must_use]
+    pub fn observed_instance(&self, sql_addr: &str) -> Option<String> {
+        self.drain_state
+            .lock()
+            .ok()
+            .and_then(|ds| ds.instances.get(sql_addr).map(|rec| rec.id.clone()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_observed_instance(&self, sql_addr: &str, instance_id: &str) {
+        let known = self.backends().into_iter().find(|b| b.sql_addr == sql_addr);
+        let (ks, ksid) = known.as_ref().map_or((None, None), backend_known_meta);
+        let obs_gen = self.next_instance_gen();
+        if let Ok(mut ds) = self.drain_state.lock() {
+            ds.update_instance_with_meta(sql_addr, instance_id, obs_gen, false, ks, ksid);
+        }
+    }
+
+    fn known_status_addr(&self, sql_addr: &str) -> Option<String> {
+        self.backends()
+            .into_iter()
+            .find(|b| b.sql_addr == sql_addr && !b.status_addr.is_empty())
+            .map(|b| b.status_addr)
+            .or_else(|| {
+                self.drain_state
+                    .lock()
+                    .ok()
+                    .and_then(|ds| ds.instances.get(sql_addr).map(|r| r.status_addr.clone()))
+                    .filter(|a| !a.is_empty())
+            })
+    }
+
+    async fn fetch_direct_info(&self, sql_addr: &str) -> Option<(String, DirectInfoObs, u64)> {
+        let status_addr = self.known_status_addr(sql_addr)?;
+        let obs_gen = self.next_instance_gen();
+        let tls = self.options.tls.cluster.clone();
+        let obs = timeout(
+            PROBE_TIMEOUT,
+            fetch_info_details(&status_addr, tls.as_ref()),
+        )
+        .await
+        .ok()??;
+        if obs.id.trim().is_empty() {
+            return None;
+        }
+        Some((status_addr, obs, obs_gen))
+    }
+
+    fn record_direct_info_locked(
+        s: &mut State,
+        ds: &mut DrainState,
+        sql_addr: &str,
+        status_addr: &str,
+        obs: &DirectInfoObs,
+        obs_gen: u64,
+    ) -> bool {
+        let trimmed = obs.id.trim();
+        let prev_inst_id = ds.instances.get(sql_addr).map(|r| r.id.clone());
+        let (ks, backend_sid) = s
+            .backends
+            .iter()
+            .find(|b| b.sql_addr == sql_addr)
+            .map_or((None, None), backend_known_meta);
+        let effective_store = obs.store_id.or_else(|| match prev_inst_id.as_deref() {
+            None => backend_sid,
+            Some(cur_id) if cur_id == trimmed => backend_sid,
+            Some(_) => None,
+        });
+        let accepted = ds.update_instance_with_meta(
+            sql_addr,
+            trimmed,
+            obs_gen,
+            false,
+            ks.or(Some(status_addr)),
+            effective_store,
+        );
+        if accepted {
+            let rec_store = ds.instances.get(sql_addr).and_then(|r| r.store_id);
+            if let Some(b) = s.backends.iter_mut().find(|b| b.sql_addr == sql_addr) {
+                if let Some(sid) = rec_store {
+                    b.store_id = sid;
+                } else if prev_inst_id.as_deref().is_some_and(|old| old != trimmed) {
+                    b.store_id = 0;
+                }
+            }
+        }
+        accepted
+    }
+
+    /// Runs one bounded `/info` probe against the registered backend's known
+    /// `status_addr` (or retained direct-guard `status_addr` during a transient
+    /// omission, never a caller-supplied address) to resolve discovery lag
+    /// after an instance-guarded `409 Conflict`. Returns `true` if a newer
+    /// identity was recorded.
+    pub(crate) async fn refresh_observed_instance(&self, sql_addr: &str) -> bool {
+        let Some((status_addr, obs, obs_gen)) = self.fetch_direct_info(sql_addr).await else {
+            return false;
+        };
+        let Ok(mut s) = self.state.write() else {
+            return false;
+        };
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return false;
+        };
+        Self::record_direct_info_locked(&mut s, &mut ds, sql_addr, &status_addr, &obs, obs_gen)
+    }
+
+    fn snapshot_probe_start(&self, sql_addr: &str) -> (bool, Option<u64>, u64) {
+        if let Ok(ds) = self.drain_state.lock() {
+            let snap_api_gen = ds
+                .drains
+                .get(sql_addr)
+                .filter(|d| d.api)
+                .map(|d| d.generation);
+            let obs_gen = self.next_instance_gen();
+            (snap_api_gen.is_some(), snap_api_gen, obs_gen)
+        } else {
+            (false, None, self.next_instance_gen())
+        }
+    }
+
+    fn check_unregistered_cap_locked(
+        ds: &mut DrainState,
+        sql_addr: &str,
+        backends: &[Backend],
+        active_conns: &HashSet<String>,
+    ) -> Result<bool, bool> {
+        if ds.drains.contains_key(sql_addr) || active_conns.contains(sql_addr) {
+            return Ok(false);
+        }
+        let registered: HashSet<&str> = backends.iter().map(|b| b.sql_addr.as_str()).collect();
+        if registered.contains(sql_addr) {
+            return Ok(false);
+        }
+        let (still_full, pruned_active) =
+            ds.enforce_unregistered_cap(sql_addr, &registered, active_conns);
+        if still_full {
+            Err(pruned_active)
+        } else {
+            Ok(pruned_active)
+        }
+    }
+
+    fn apply_new_instance_drain_locked<G: std::ops::Deref<Target = State>>(
+        &self,
+        mut ds: MutexGuard<'_, DrainState>,
+        state_guard: G,
+        sql_addr: &str,
+        active_conns: &HashSet<String>,
+        want_id: &str,
+    ) -> DrainResult {
+        let pruned_active = match Self::check_unregistered_cap_locked(
+            &mut ds,
+            sql_addr,
+            &state_guard.backends,
+            active_conns,
+        ) {
+            Ok(pruned) => pruned,
+            Err(pruned) => {
+                let n = ds.drains.values().filter(|d| d.active()).count();
+                self.draining.store(n, Ordering::Release);
+                drop(ds);
+                drop(state_guard);
+                if pruned {
+                    self.drain_epoch.send_modify(|e| *e += 1);
+                }
+                return DrainResult::CapacityExceeded;
+            }
+        };
+        let new_drain_gen = ds.alloc_drain_gen();
+        let d = ds.drains.entry(sql_addr.to_owned()).or_default();
+        let was = d.active();
+        d.api = true;
+        d.absent_since = None;
+        d.generation = new_drain_gen;
+        d.target = Some(DrainTarget::Instance(want_id.to_owned()));
+        d.manual_pinned = false;
+        let now_active = d.active();
+        drop(state_guard);
+        self.settle_drain(ds, sql_addr, was);
+        if pruned_active && now_active == was {
+            self.drain_epoch.send_modify(|e| *e += 1);
+        }
+        DrainResult::Drained
+    }
+
+    fn active_conn_addrs(&self) -> HashSet<String> {
+        self.conns
+            .lock()
+            .map(|c| {
+                c.iter()
+                    .filter(|(_, n)| n.load(Ordering::Relaxed) > 0)
+                    .map(|(a, _)| a.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Starts draining `sql_addr` on an operator's request.
     pub fn drain(&self, sql_addr: &str) {
-        self.update_drain(sql_addr, |d| d.api = true);
+        let _ = self.drain_if_instance(sql_addr, None);
+    }
+
+    /// Starts draining `sql_addr` on an operator's request. When
+    /// `expected_instance` is `Some(target_id)` and `sql_addr` is already known
+    /// to run a different instance identity, the stale drain request is ignored
+    /// and `false` is returned atomically under `drain_state` so an old pre-stop
+    /// retry cannot drain a newly replaced instance. Present-but-empty
+    /// `expected_instance` is also rejected (`false`) without draining.
+    pub fn drain_if_instance(&self, sql_addr: &str, expected_instance: Option<&str>) -> bool {
+        self.drain_if_instance_checked(sql_addr, expected_instance) == DrainResult::Drained
+    }
+
+    /// Like [`Router::drain_if_instance`], distinguishing an instance conflict
+    /// from hitting the unregistered zero-connection drain capacity cap
+    /// (`MAX_UNREGISTERED_DRAINS`).
+    pub fn drain_if_instance_checked(
+        &self,
+        sql_addr: &str,
+        expected_instance: Option<&str>,
+    ) -> DrainResult {
+        self.drain_if_instance_with_manual(sql_addr, expected_instance, false)
+    }
+
+    /// Like [`Router::drain_if_instance_checked`], with an optional `manual_only`
+    /// hold for unscoped drains when the caller cannot prove its own boot
+    /// identity.
+    ///
+    /// When `manual_only` is `true`, combining it with `expected_instance.is_some()`
+    /// returns [`DrainResult::Conflict`]; otherwise the drain is explicitly bound
+    /// to [`DrainTarget::ManualOnly`] without latching a possibly stale cached
+    /// instance identity, so neither subsequent healthy probes nor startup-scoped
+    /// resumes can auto-clear it until an explicit manual `resume`.
+    pub fn drain_if_instance_with_manual(
+        &self,
+        sql_addr: &str,
+        expected_instance: Option<&str>,
+        manual_only: bool,
+    ) -> DrainResult {
+        if manual_only && expected_instance.is_some() {
+            return DrainResult::Conflict;
+        }
+        let want = match expected_instance {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return DrainResult::Conflict;
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        // Hold `state.read()` across `active_conn_addrs` and `drain_state.lock()`
+        // so `registered` cannot race a concurrent topology update, matching the
+        // global lock hierarchy `state` -> `conns` / `drain_state`.
+        let Ok(state_guard) = self.state.read() else {
+            return DrainResult::Conflict;
+        };
+        let active_conns = self.active_conn_addrs();
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return DrainResult::Conflict;
+        };
+        if let Some(ref want_id) = want {
+            if let Some(d) = ds.drains.get(sql_addr)
+                && d.api
+                && d.target == Some(DrainTarget::ManualOnly)
+            {
+                return DrainResult::Conflict;
+            }
+            if Self::names_other_instance(&ds, sql_addr, want_id) {
+                return DrainResult::Conflict;
+            }
+        }
+        let pruned_active = match Self::check_unregistered_cap_locked(
+            &mut ds,
+            sql_addr,
+            &state_guard.backends,
+            &active_conns,
+        ) {
+            Ok(pruned) => pruned,
+            Err(pruned) => {
+                let n = ds.drains.values().filter(|d| d.active()).count();
+                self.draining.store(n, Ordering::Release);
+                drop(ds);
+                drop(state_guard);
+                if pruned {
+                    self.drain_epoch.send_modify(|e| *e += 1);
+                }
+                return DrainResult::CapacityExceeded;
+            }
+        };
+        let current_obs = ds.instances.get(sql_addr).map(|rec| rec.id.clone());
+        let new_drain_gen = ds.alloc_drain_gen();
+        let d = ds.drains.entry(sql_addr.to_owned()).or_default();
+        let was = d.active();
+        let had_instance_drain = d.api && matches!(d.target, Some(DrainTarget::Instance(_)));
+        let was_manual_pinned = d.api && d.manual_pinned;
+        d.api = true;
+        d.absent_since = None;
+        d.generation = new_drain_gen;
+        if manual_only {
+            d.target = Some(DrainTarget::ManualOnly);
+            d.manual_pinned = had_instance_drain || was_manual_pinned;
+        } else if let Some(want_id) = want {
+            d.target = Some(DrainTarget::Instance(want_id));
+            d.manual_pinned = false;
+        } else {
+            Self::update_unscoped_drain_target(d, current_obs);
+        }
+        let now_active = d.active();
+        drop(state_guard);
+        self.settle_drain(ds, sql_addr, was);
+        if pruned_active && now_active == was {
+            self.drain_epoch.send_modify(|e| *e += 1);
+        }
+        DrainResult::Drained
+    }
+
+    fn update_unscoped_drain_target(d: &mut Drain, current_obs: Option<String>) {
+        if d.unhealthy {
+            // When no operator drain is bound yet and an instance identity is
+            // already known, bind to that boot so a replacement pod auto-clears
+            // the drain even if `preStop` fell back to an unscoped drain while
+            // `/status` was already unhealthy. An active `ManualOnly` drain is
+            // never downgraded to a cached instance. If an unhealthy drain is
+            // already bound to an older boot while a newer boot has been
+            // observed, rebind to `ManualOnly` so the next healthy probe for
+            // the new boot cannot clear this fresh operator drain.
+            match (&d.target, current_obs) {
+                (None, Some(obs)) => {
+                    d.target = Some(DrainTarget::Instance(obs));
+                    d.manual_pinned = false;
+                }
+                (Some(DrainTarget::ManualOnly), _) | (Some(DrainTarget::Instance(_)), None) => {}
+                (Some(DrainTarget::Instance(bound)), Some(ref obs)) if bound == obs => {}
+                _ => {
+                    d.target = Some(DrainTarget::ManualOnly);
+                    d.manual_pinned = false;
+                }
+            }
+        } else {
+            // A drain still bound to a replaced boot is rebound to the
+            // observed current boot, or the next probe would clear it. An
+            // active `ManualOnly` drain is never downgraded to a cached boot.
+            match (&d.target, current_obs) {
+                (Some(DrainTarget::ManualOnly), _) | (Some(DrainTarget::Instance(_)), None) => {}
+                (Some(DrainTarget::Instance(bound)), Some(ref obs)) if bound == obs => {}
+                (_, Some(obs)) => {
+                    d.target = Some(DrainTarget::Instance(obs));
+                    d.manual_pinned = false;
+                }
+                (_, None) => {
+                    d.target = Some(DrainTarget::PendingCurrent);
+                    d.manual_pinned = false;
+                }
+            }
+        }
+    }
+
+    /// Inspects drain and instance state under `state.read()` -> `drain_state.lock()`
+    /// to plan an HTTP instance-scoped drain (`POST /api/backends/drain?addr=...&instance=...`).
+    pub(crate) fn plan_instance_drain(&self, sql_addr: &str, want: &str) -> InstanceDrainPlan {
+        let want = want.trim();
+        if want.is_empty() {
+            return InstanceDrainPlan::Done(DrainResult::Conflict);
+        }
+        let Ok(state_guard) = self.state.read() else {
+            return InstanceDrainPlan::Done(DrainResult::Conflict);
+        };
+        let active_conns = self.active_conn_addrs();
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return InstanceDrainPlan::Done(DrainResult::Conflict);
+        };
+        if let Some(d) = ds.drains.get(sql_addr)
+            && d.api
+        {
+            if d.target == Some(DrainTarget::ManualOnly) && d.manual_pinned {
+                return InstanceDrainPlan::Done(DrainResult::Conflict);
+            }
+            if matches!(&d.target, Some(DrainTarget::Instance(bound)) if bound == want)
+                && !Self::names_other_instance(&ds, sql_addr, want)
+            {
+                let new_drain_gen = ds.alloc_drain_gen();
+                if let Some(d) = ds.drains.get_mut(sql_addr) {
+                    let was = d.active();
+                    d.absent_since = None;
+                    d.generation = new_drain_gen;
+                    drop(state_guard);
+                    self.settle_drain(ds, sql_addr, was);
+                    return InstanceDrainPlan::Done(DrainResult::Drained);
+                }
+                return InstanceDrainPlan::Done(DrainResult::Conflict);
+            }
+            return InstanceDrainPlan::VerifyRebind(RebindGuard {
+                expected_target: d.target.clone(),
+                expected_drain_gen: d.generation,
+            });
+        }
+        match ds.instances.get(sql_addr) {
+            Some(rec) if rec.id == want => {
+                let outcome = self.apply_new_instance_drain_locked(
+                    ds,
+                    state_guard,
+                    sql_addr,
+                    &active_conns,
+                    want,
+                );
+                InstanceDrainPlan::Done(outcome)
+            }
+            Some(rec) => {
+                let has_status = !rec.status_addr.is_empty()
+                    || state_guard
+                        .backends
+                        .iter()
+                        .any(|b| b.sql_addr == sql_addr && !b.status_addr.is_empty());
+                if has_status {
+                    InstanceDrainPlan::VerifyOpenConflict
+                } else {
+                    InstanceDrainPlan::Done(DrainResult::Conflict)
+                }
+            }
+            None => {
+                let has_status = state_guard
+                    .backends
+                    .iter()
+                    .any(|b| b.sql_addr == sql_addr && !b.status_addr.is_empty());
+                if has_status {
+                    InstanceDrainPlan::BestEffortVerifyOpenUnknown
+                } else {
+                    let outcome = self.apply_new_instance_drain_locked(
+                        ds,
+                        state_guard,
+                        sql_addr,
+                        &active_conns,
+                        want,
+                    );
+                    InstanceDrainPlan::Done(outcome)
+                }
+            }
+        }
+    }
+
+    /// Unconditionally probes live direct `/info` against `sql_addr`'s known
+    /// `status_addr` before rebinding an active operator drain (`ManualOnly`,
+    /// `PendingCurrent`, `None`, or another `Instance`) to `Instance(want)`,
+    /// re-checking `(d.api, !d.manual_pinned, d.target, d.generation)` under
+    /// `drain_state.lock()` and failing closed with `Conflict` on any mismatch,
+    /// `/info` error, missing `status_addr`, or concurrent drain mutation.
+    pub(crate) async fn verify_and_rebind_instance_drain(
+        &self,
+        sql_addr: &str,
+        want: &str,
+        guard: RebindGuard,
+    ) -> DrainResult {
+        let want = want.trim();
+        if want.is_empty() {
+            return DrainResult::Conflict;
+        }
+        let Some((status_addr, obs, obs_gen)) = self.fetch_direct_info(sql_addr).await else {
+            return DrainResult::Conflict;
+        };
+        let direct_id = obs.id.trim().to_owned();
+        let Ok(mut s) = self.state.write() else {
+            return DrainResult::Conflict;
+        };
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return DrainResult::Conflict;
+        };
+        let _ =
+            Self::record_direct_info_locked(&mut s, &mut ds, sql_addr, &status_addr, &obs, obs_gen);
+        drop(s);
+        if direct_id != want
+            || !ds
+                .instances
+                .get(sql_addr)
+                .is_some_and(|rec| rec.id == want && rec.from_direct)
+        {
+            return DrainResult::Conflict;
+        }
+        let unchanged = ds.drains.get(sql_addr).is_some_and(|d| {
+            d.api
+                && !d.manual_pinned
+                && d.target == guard.expected_target
+                && d.generation == guard.expected_drain_gen
+        });
+        if !unchanged {
+            return DrainResult::Conflict;
+        }
+        let new_drain_gen = ds.alloc_drain_gen();
+        let Some(d) = ds.drains.get_mut(sql_addr) else {
+            return DrainResult::Conflict;
+        };
+        let was = d.active();
+        d.api = true;
+        d.absent_since = None;
+        d.generation = new_drain_gen;
+        d.target = Some(DrainTarget::Instance(want.to_owned()));
+        d.manual_pinned = false;
+        self.settle_drain(ds, sql_addr, was);
+        DrainResult::Drained
+    }
+
+    /// Probes live direct `/info` after a cache conflict on an undrained
+    /// backend, re-checking under lock that no conflicting operator drain
+    /// appeared while probing before applying `Instance(want)`.
+    pub(crate) async fn verify_and_drain_open_conflict(
+        &self,
+        sql_addr: &str,
+        want: &str,
+    ) -> DrainResult {
+        let want = want.trim();
+        if want.is_empty() {
+            return DrainResult::Conflict;
+        }
+        let Some((status_addr, obs, obs_gen)) = self.fetch_direct_info(sql_addr).await else {
+            return DrainResult::Conflict;
+        };
+        let direct_id = obs.id.trim().to_owned();
+        let Ok(mut s) = self.state.write() else {
+            return DrainResult::Conflict;
+        };
+        let active_conns = self.active_conn_addrs();
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return DrainResult::Conflict;
+        };
+        let _ =
+            Self::record_direct_info_locked(&mut s, &mut ds, sql_addr, &status_addr, &obs, obs_gen);
+        if direct_id != want
+            || !ds
+                .instances
+                .get(sql_addr)
+                .is_some_and(|rec| rec.id == want && rec.from_direct)
+        {
+            return DrainResult::Conflict;
+        }
+        if let Some(d) = ds.drains.get(sql_addr)
+            && d.api
+            && d.target.as_ref() != Some(&DrainTarget::Instance(want.to_owned()))
+        {
+            return DrainResult::Conflict;
+        }
+        self.apply_new_instance_drain_locked(ds, s, sql_addr, &active_conns, want)
+    }
+
+    /// Best-effort probes live direct `/info` for an undrained registered
+    /// backend whose cached instance is unknown: rejects `Conflict` if live
+    /// `/info` proves a different boot, records `want` (bumping `obs_gen`) if
+    /// live `/info` confirms `want`, and always re-checks under lock that no
+    /// conflicting concurrent operator drain appeared while probing.
+    pub(crate) async fn best_effort_verify_and_drain_open_unknown(
+        &self,
+        sql_addr: &str,
+        want: &str,
+    ) -> DrainResult {
+        let want = want.trim();
+        if want.is_empty() {
+            return DrainResult::Conflict;
+        }
+        let direct = self.fetch_direct_info(sql_addr).await;
+        let Ok(mut s) = self.state.write() else {
+            return DrainResult::Conflict;
+        };
+        let active_conns = self.active_conn_addrs();
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return DrainResult::Conflict;
+        };
+        if let Some((status_addr, obs, obs_gen)) = direct {
+            let direct_id = obs.id.trim().to_owned();
+            let _ = Self::record_direct_info_locked(
+                &mut s,
+                &mut ds,
+                sql_addr,
+                &status_addr,
+                &obs,
+                obs_gen,
+            );
+            if direct_id != want {
+                return DrainResult::Conflict;
+            }
+        }
+        if Self::names_other_instance(&ds, sql_addr, want) {
+            return DrainResult::Conflict;
+        }
+        if let Some(d) = ds.drains.get(sql_addr)
+            && d.api
+            && d.target.as_ref() != Some(&DrainTarget::Instance(want.to_owned()))
+        {
+            return DrainResult::Conflict;
+        }
+        self.apply_new_instance_drain_locked(ds, s, sql_addr, &active_conns, want)
+    }
+
+    /// Whether `want` is stale for `sql_addr`: the address is known to run a
+    /// different instance or, with no observed instance, its drain is bound
+    /// to a different instance. A drain still bound to a replaced boot does
+    /// not make a request for the observed current boot stale.
+    fn names_other_instance(ds: &DrainState, sql_addr: &str, want: &str) -> bool {
+        match ds.instances.get(sql_addr) {
+            Some(rec) => rec.id != want,
+            None => ds.drains.get(sql_addr).is_some_and(
+                |d| matches!(&d.target, Some(DrainTarget::Instance(bound)) if bound != want),
+            ),
+        }
     }
 
     /// Ends an operator's drain of `sql_addr`. A backend whose probe fails
-    /// keeps draining until it is healthy again. A drain also ends when the
-    /// backend becomes unhealthy and then healthy again (it restarted), so a
-    /// node restarted without a `resume` call does not stay drained.
+    /// keeps draining until it is healthy again. An administrative drain also
+    /// ends when probes confirm a distinct non-empty instance identity replaced
+    /// the drained instance; transient health recovery on the same or unknown
+    /// instance never clears `d.api`.
     pub fn resume(&self, sql_addr: &str) {
-        self.update_drain(sql_addr, |d| d.api = false);
+        let _ = self.resume_if_instance(sql_addr, None);
+    }
+
+    /// Ends an operator's drain of `sql_addr` like [`Router::resume`]. When
+    /// `expected_instance` is `Some(id)` and `sql_addr` is known to run, or its
+    /// drain is bound to, a different instance identity, the stale request is
+    /// ignored and `false` is returned, so a resume meant for an old boot
+    /// cannot reopen its replacement. A present-but-empty `expected_instance`
+    /// is rejected the same way.
+    pub fn resume_if_instance(&self, sql_addr: &str, expected_instance: Option<&str>) -> bool {
+        self.resume_if_instance_for_startup(sql_addr, expected_instance, false)
+    }
+
+    /// Ends an operator's drain of `sql_addr` like [`Router::resume_if_instance`],
+    /// with an optional `startup_only` guard for `postStart` startup hooks.
+    ///
+    /// When `startup_only` is `true`, a non-empty `expected_instance` is
+    /// required (returning `false` fail-closed otherwise), and an active
+    /// operator drain (`d.api`) is cleared only when it is bound to a distinct
+    /// prior boot (`DrainTarget::Instance(bound)` with `bound != want_id`).
+    /// A same-instance drain (`bound == want_id`), an unscoped or pending drain
+    /// (`PendingCurrent` / `None`), or a `ManualOnly` drain is kept intact and
+    /// `false` is returned so a delayed `postStart` resume cannot reopen a boot
+    /// after its own `preStop` has already drained it. If the backend has no
+    /// active operator drain (`!d.api`), returns `true` as an idempotent no-op
+    /// after verifying `expected_instance` does not name another observed boot.
+    pub fn resume_if_instance_for_startup(
+        &self,
+        sql_addr: &str,
+        expected_instance: Option<&str>,
+        startup_only: bool,
+    ) -> bool {
+        let want = match expected_instance.map(str::trim) {
+            Some("") => return false,
+            None if startup_only => return false,
+            other => other,
+        };
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return false;
+        };
+        if let Some(want_id) = want
+            && Self::names_other_instance(&ds, sql_addr, want_id)
+        {
+            return false;
+        }
+        if startup_only {
+            let Some(want_id) = want else {
+                return false;
+            };
+            if let Some(d) = ds.drains.get(sql_addr)
+                && d.api
+            {
+                let Some(DrainTarget::Instance(bound)) = &d.target else {
+                    return false;
+                };
+                if bound == want_id {
+                    return false;
+                }
+                if !ds
+                    .instances
+                    .get(sql_addr)
+                    .is_some_and(|rec| rec.id == want_id && rec.from_direct)
+                {
+                    return false;
+                }
+                if let (Some(bound_ts), Some(want_ts)) = (
+                    parse_instance_start_ts(bound),
+                    parse_instance_start_ts(want_id),
+                ) && want_ts < bound_ts
+                {
+                    return false;
+                }
+            } else {
+                return true;
+            }
+        }
+        let Some(d) = ds.drains.get_mut(sql_addr) else {
+            return true;
+        };
+        let was = d.active();
+        d.api = false;
+        d.target = None;
+        d.manual_pinned = false;
+        d.absent_since = None;
+        self.settle_drain(ds, sql_addr, was);
+        true
+    }
+
+    /// Inspects `sql_addr`'s drain state under `drain_state.lock()` to plan an
+    /// HTTP startup-scoped resume (`X-TiDBOne-Resume-Scope: startup`).
+    pub(crate) fn inspect_startup_resume_target(
+        &self,
+        sql_addr: &str,
+        want_id: &str,
+    ) -> StartupResumePlan {
+        let want_id = want_id.trim();
+        if want_id.is_empty() {
+            return StartupResumePlan::Conflict;
+        }
+        let Ok(ds) = self.drain_state.lock() else {
+            return StartupResumePlan::Conflict;
+        };
+        if let Some(d) = ds.drains.get(sql_addr)
+            && d.api
+        {
+            return match &d.target {
+                Some(DrainTarget::Instance(bound)) if bound != want_id => {
+                    StartupResumePlan::VerifyCrossInstanceClear {
+                        bound: bound.clone(),
+                        drain_gen: d.generation,
+                    }
+                }
+                _ => StartupResumePlan::Conflict,
+            };
+        }
+        if Self::names_other_instance(&ds, sql_addr, want_id) {
+            StartupResumePlan::VerifyOpenInstance
+        } else {
+            StartupResumePlan::AlreadyOpen
+        }
+    }
+
+    /// Performs an unconditional direct `/info` probe against `sql_addr`'s
+    /// known `status_addr`, records the fresh direct observation, and clears
+    /// the prior-boot operator drain only if the live backend reports
+    /// `want_id` and the drain record (`expected_bound`, `expected_drain_gen`)
+    /// is unchanged under `drain_state.lock()`.
+    pub(crate) async fn verify_and_clear_prior_boot_drain(
+        &self,
+        sql_addr: &str,
+        want_id: &str,
+        expected_bound: &str,
+        expected_drain_gen: u64,
+    ) -> bool {
+        let Some((status_addr, obs, obs_gen)) = self.fetch_direct_info(sql_addr).await else {
+            return false;
+        };
+        let direct_id = obs.id.trim().to_owned();
+        let Ok(mut s) = self.state.write() else {
+            return false;
+        };
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return false;
+        };
+        let _ =
+            Self::record_direct_info_locked(&mut s, &mut ds, sql_addr, &status_addr, &obs, obs_gen);
+        drop(s);
+        if direct_id != want_id {
+            return false;
+        }
+        self.clear_prior_boot_drain_locked(
+            ds,
+            sql_addr,
+            want_id,
+            expected_bound,
+            expected_drain_gen,
+        )
+    }
+
+    fn clear_prior_boot_drain_locked(
+        &self,
+        mut ds: MutexGuard<'_, DrainState>,
+        sql_addr: &str,
+        want_id: &str,
+        expected_bound: &str,
+        expected_drain_gen: u64,
+    ) -> bool {
+        if !ds
+            .instances
+            .get(sql_addr)
+            .is_some_and(|rec| rec.id == want_id && rec.from_direct)
+        {
+            return false;
+        }
+        let Some(d) = ds.drains.get_mut(sql_addr) else {
+            return true;
+        };
+        if !d.api {
+            return true;
+        }
+        if d.generation != expected_drain_gen {
+            return false;
+        }
+        if !matches!(&d.target, Some(DrainTarget::Instance(bound)) if bound == expected_bound && bound != want_id)
+        {
+            return false;
+        }
+        let was = d.active();
+        d.api = false;
+        d.target = None;
+        d.manual_pinned = false;
+        d.absent_since = None;
+        self.settle_drain(ds, sql_addr, was);
+        true
     }
 
     /// Counter of open connections to `sql_addr`, shared by the sessions.
@@ -1060,71 +2489,218 @@ impl Router {
     /// included until their last connection closes.
     pub fn backends_json(&self) -> Json {
         let backends = self.backends();
-        let drains = self.drains.lock().map(|d| d.clone()).unwrap_or_default();
-        let mut addrs: Vec<String> = backends.iter().map(|b| b.sql_addr.clone()).collect();
-        for a in drains.keys() {
-            if !addrs.contains(a) {
-                addrs.push(a.clone());
+        let has_backends = !backends.is_empty();
+        let backend_map: HashMap<&str, &Backend> =
+            backends.iter().map(|b| (b.sql_addr.as_str(), b)).collect();
+        let (drains, instances) = self
+            .drain_state
+            .lock()
+            .map(|ds| (ds.drains.clone(), ds.instances.clone()))
+            .unwrap_or_default();
+        let conn_counts: HashMap<String, i64> = self
+            .conns
+            .lock()
+            .map(|c| {
+                c.iter()
+                    .map(|(a, n)| (a.clone(), n.load(Ordering::Relaxed)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut addr_set: HashSet<String> = backends.iter().map(|b| b.sql_addr.clone()).collect();
+        addr_set.extend(drains.keys().cloned());
+        for (a, &n) in &conn_counts {
+            if n > 0 {
+                addr_set.insert(a.clone());
             }
         }
-        if let Ok(c) = self.conns.lock() {
-            for (a, n) in c.iter() {
-                if n.load(Ordering::Relaxed) > 0 && !addrs.contains(a) {
-                    addrs.push(a.clone());
-                }
-            }
-        }
+        let mut addrs: Vec<String> = addr_set.into_iter().collect();
         addrs.sort();
         let list: Vec<Json> = addrs
             .iter()
             .map(|a| {
-                let b = backends.iter().find(|b| &b.sql_addr == a);
+                let b = backend_map.get(a.as_str()).copied();
                 let d = drains.get(a).cloned().unwrap_or_default();
+                let draining = d.active() || (has_backends && b.is_none());
                 json!({
                     "addr": a,
                     "status_addr": b.map(|b| b.status_addr.clone()),
                     "store_id": b.map_or(0, |b| b.store_id),
+                    "instance_id": instances.get(a).map(|rec| rec.id.clone()),
                     "registered": b.is_some(),
-                    "draining": self.is_draining(a),
+                    "draining": draining,
                     "drain_requested": d.api,
+                    "drain_instance": match &d.target {
+                        Some(DrainTarget::Instance(id)) => Some(id.clone()),
+                        _ => None,
+                    },
                     "healthy": !d.unhealthy,
                     "draining_seconds": d.since.map(|t| t.elapsed().as_secs_f64()),
-                    "connections": self.conn_count(a),
+                    "connections": conn_counts.get(a).copied().unwrap_or(0),
                 })
             })
             .collect();
         Json::Array(list)
     }
 
-    fn apply_probe_outcome(&self, addr: &str, ok: bool) {
-        self.update_drain(addr, |d| {
-            if ok {
-                if d.unhealthy {
-                    // The backend went away and came back: it restarted,
-                    // which ends a drain requested for the restart.
-                    d.api = false;
+    #[cfg(test)]
+    fn apply_probe_outcome(&self, addr: &str, ok: bool, probe_instance: Option<&str>) {
+        let obs_gen = self.next_instance_gen();
+        let _ = self.apply_probe_outcome_with_gen_and_store(
+            addr,
+            ok,
+            probe_instance,
+            None,
+            obs_gen,
+            ProbeDrainSnap::Atomic,
+        );
+    }
+
+    #[cfg(test)]
+    fn apply_probe_outcome_with_gen(
+        &self,
+        addr: &str,
+        ok: bool,
+        probe_instance: Option<&str>,
+        obs_gen: u64,
+    ) {
+        let _ = self.apply_probe_outcome_with_gen_and_store(
+            addr,
+            ok,
+            probe_instance,
+            None,
+            obs_gen,
+            ProbeDrainSnap::Atomic,
+        );
+    }
+
+    fn apply_probe_outcome_with_gen_and_store(
+        &self,
+        addr: &str,
+        ok: bool,
+        probe_instance: Option<&str>,
+        probe_store: Option<u64>,
+        obs_gen: u64,
+        drain_snap: ProbeDrainSnap,
+    ) -> bool {
+        let probe_inst = probe_instance.map(str::trim).filter(|s| !s.is_empty());
+        // Acquire `state.write()` before `drain_state.lock()` ONLY when a healthy
+        // probe carries an instance identity, so steady-state `/status` probes
+        // avoid `state.write()` while boot transitions update `s.backends`
+        // atomically before `settle_drain` opens a replaced backend.
+        let mut state_guard = if ok && probe_inst.is_some() {
+            let Ok(g) = self.state.write() else {
+                return false;
+            };
+            Some(g)
+        } else {
+            None
+        };
+        let Ok(mut ds) = self.drain_state.lock() else {
+            return false;
+        };
+        let cur_api_gen = ds.drains.get(addr).filter(|d| d.api).map(|d| d.generation);
+        if drain_snap.changed_from(cur_api_gen) {
+            // Drain state changed while this probe was in flight: discard any
+            // stale identity so it can neither regress `ds.instances` nor clear
+            // or latch a newer drain. Request an immediate bounded re-probe
+            // when an active drain is now in force.
+            return cur_api_gen.is_some();
+        }
+        // Only treat the probe identity as fresh when its observation generation
+        // wins against `ds.instances` and `ds.obs_floors`; a delayed older probe
+        // cannot regress `ds.instances` or clear a newer boot's drain.
+        let fresh_inst = if ok {
+            probe_inst.filter(|id| {
+                let prev_inst_id = ds.instances.get(addr).map(|r| r.id.clone());
+                let (ks, backend_sid) = state_guard
+                    .as_ref()
+                    .and_then(|s| s.backends.iter().find(|b| b.sql_addr == addr))
+                    .map_or((None, None), backend_known_meta);
+                let effective_store = probe_store.or_else(|| match prev_inst_id.as_deref() {
+                    None => backend_sid,
+                    Some(cur_id) if cur_id == *id => backend_sid,
+                    Some(_) => None,
+                });
+                let accepted =
+                    ds.update_instance_with_meta(addr, id, obs_gen, false, ks, effective_store);
+                if accepted && let Some(ref mut s) = state_guard {
+                    let rec_store = ds.instances.get(addr).and_then(|r| r.store_id);
+                    if let Some(b) = s.backends.iter_mut().find(|b| b.sql_addr == addr) {
+                        if let Some(sid) = rec_store {
+                            b.store_id = sid;
+                        } else if prev_inst_id.as_deref().is_some_and(|old| old != *id) {
+                            b.store_id = 0;
+                        }
+                    }
                 }
-                d.failures = 0;
-                d.unhealthy = false;
-            } else {
-                d.failures += 1;
-                if d.failures >= PROBE_FAILURES {
-                    d.unhealthy = true;
+                accepted
+            })
+        } else {
+            None
+        };
+        drop(state_guard);
+        let mut bump_gen = false;
+        let d = ds.drains.entry(addr.to_owned()).or_default();
+        let was = d.active();
+        let was_unhealthy = d.unhealthy;
+        if ok {
+            // Only clear an operator-requested administrative drain when
+            // bound to `DrainTarget::Instance(old_id)` AND the healthy backend
+            // now serves a distinct canonical identity. If `PendingCurrent`
+            // recovers after an unhealthy outage, lock into `ManualOnly` so
+            // subsequent probes never latch the post-outage instance.
+            if d.api {
+                match (&d.target, fresh_inst) {
+                    (Some(DrainTarget::Instance(old_id)), Some(new_id)) if old_id != new_id => {
+                        d.api = false;
+                        d.target = None;
+                        d.manual_pinned = false;
+                        d.absent_since = None;
+                    }
+                    (Some(DrainTarget::PendingCurrent), _) if was_unhealthy => {
+                        d.target = Some(DrainTarget::ManualOnly);
+                        d.manual_pinned = false;
+                        bump_gen = true;
+                    }
+                    (Some(DrainTarget::PendingCurrent), Some(cur_id)) => {
+                        d.target = Some(DrainTarget::Instance(cur_id.to_owned()));
+                        d.manual_pinned = false;
+                        bump_gen = true;
+                    }
+                    (Some(DrainTarget::ManualOnly | DrainTarget::Instance(_)) | None, _)
+                    | (Some(DrainTarget::PendingCurrent), None) => {}
                 }
             }
-        });
+            d.failures = 0;
+            d.unhealthy = false;
+        } else {
+            d.failures += 1;
+            if d.failures >= PROBE_FAILURES {
+                d.unhealthy = true;
+            }
+        }
+        if bump_gen {
+            let next_gen = ds.alloc_drain_gen();
+            if let Some(d) = ds.drains.get_mut(addr) {
+                d.generation = next_gen;
+            }
+        }
+        self.settle_drain(ds, addr, was);
+        false
     }
 
     /// Probes `/status` of every backend once with bounded concurrency and a
     /// bounded round deadline. Once less than `probe_timeout` remains before
     /// the round deadline, no additional probes are started, and the next round
     /// resumes at the first backend whose probe did not complete so no tail
-    /// slice starves or suffers false deadline failures.
-    async fn probe_backends(&self) {
+    /// slice starves or suffers false deadline failures. `/status` and the
+    /// `/info` identity fallback share one `PROBE_TIMEOUT`.
+    pub(crate) async fn probe_backends(&self) {
         self.probe_backends_bounded(PROBE_TIMEOUT, PROBE_ROUND_TIMEOUT, MAX_PROBE_CONCURRENCY)
             .await;
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn probe_backends_bounded(
         &self,
         probe_timeout: Duration,
@@ -1144,16 +2720,22 @@ impl Router {
         let start = self.probe_cursor.load(Ordering::Relaxed) % n;
         let round_deadline = TokioInstant::now() + round_timeout;
         let mut completed = vec![false; n];
-        let mut inflight: HashMap<usize, (String, TokioInstant)> = HashMap::new();
+        let mut reprobed = vec![false; n];
+        let mut inflight: HashMap<usize, InflightProbe> = HashMap::new();
         let _ = timeout_at(round_deadline, async {
-            let mut probes: tokio::task::JoinSet<(usize, String, bool)> =
-                tokio::task::JoinSet::new();
+            let mut probes: tokio::task::JoinSet<ProbeJobResult> = tokio::task::JoinSet::new();
             for offset in 0..n {
                 while probes.len() >= max_conc {
-                    if let Some(Ok((done_off, addr, ok))) = probes.join_next().await {
-                        inflight.remove(&done_off);
-                        completed[done_off] = true;
-                        self.apply_probe_outcome(&addr, ok);
+                    if let Some(Ok(done)) = probes.join_next().await {
+                        self.handle_probe_completion(
+                            done,
+                            &mut probes,
+                            &mut inflight,
+                            &mut completed,
+                            &mut reprobed,
+                            probe_timeout,
+                            round_deadline,
+                        );
                     }
                 }
                 if offset >= max_conc && TokioInstant::now() + probe_timeout > round_deadline {
@@ -1163,38 +2745,136 @@ impl Router {
                 let addr = b.sql_addr.clone();
                 let status_addr = b.status_addr.clone();
                 let tls = self.options.tls.cluster.clone();
-                inflight.insert(offset, (addr.clone(), TokioInstant::now()));
-                probes.spawn(async move {
-                    let ok = matches!(
-                        timeout(
-                            probe_timeout,
-                            http_get(&status_addr, "/status", tls.as_ref())
-                        )
-                        .await,
-                        Ok(Ok(_))
-                    );
-                    (offset, addr, ok)
-                });
+                let (need_info_fallback, snap_api_gen, obs_gen) = self.snapshot_probe_start(&addr);
+                let status_ok = Arc::new(AtomicBool::new(false));
+                inflight.insert(
+                    offset,
+                    InflightProbe {
+                        addr: addr.clone(),
+                        spawned_at: TokioInstant::now(),
+                        status_ok: Arc::clone(&status_ok),
+                        obs_gen,
+                        snap_api_gen,
+                    },
+                );
+                probes.spawn(run_one_status_probe(
+                    offset,
+                    addr,
+                    status_addr,
+                    tls,
+                    need_info_fallback,
+                    obs_gen,
+                    snap_api_gen,
+                    probe_timeout,
+                    round_deadline,
+                    status_ok,
+                ));
             }
             while let Some(res) = probes.join_next().await {
-                if let Ok((done_off, addr, ok)) = res {
-                    inflight.remove(&done_off);
-                    completed[done_off] = true;
-                    self.apply_probe_outcome(&addr, ok);
+                if let Ok(done) = res {
+                    self.handle_probe_completion(
+                        done,
+                        &mut probes,
+                        &mut inflight,
+                        &mut completed,
+                        &mut reprobed,
+                        probe_timeout,
+                        round_deadline,
+                    );
                 }
             }
         })
         .await;
         let ended_at = TokioInstant::now();
-        for (off, (addr, spawned_at)) in inflight {
-            if ended_at.saturating_duration_since(spawned_at) >= probe_timeout {
+        for (off, job) in inflight {
+            if job.status_ok.load(Ordering::Acquire) {
                 completed[off] = true;
-                self.apply_probe_outcome(&addr, false);
+                let _ = self.apply_probe_outcome_with_gen_and_store(
+                    &job.addr,
+                    true,
+                    None,
+                    None,
+                    job.obs_gen,
+                    ProbeDrainSnap::AtStart(job.snap_api_gen),
+                );
+            } else if ended_at.saturating_duration_since(job.spawned_at) >= probe_timeout {
+                completed[off] = true;
+                let _ = self.apply_probe_outcome_with_gen_and_store(
+                    &job.addr,
+                    false,
+                    None,
+                    None,
+                    job.obs_gen,
+                    ProbeDrainSnap::AtStart(job.snap_api_gen),
+                );
             }
         }
         let advance = completed.iter().position(|&done| !done).unwrap_or(n);
         self.probe_cursor
             .store((start + advance) % n, Ordering::Relaxed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_probe_completion(
+        &self,
+        done: ProbeJobResult,
+        probes: &mut tokio::task::JoinSet<ProbeJobResult>,
+        inflight: &mut HashMap<usize, InflightProbe>,
+        completed: &mut [bool],
+        reprobed: &mut [bool],
+        probe_timeout: Duration,
+        round_deadline: TokioInstant,
+    ) {
+        inflight.remove(&done.offset);
+        let (inst, sid) = match done.obs {
+            Some(ref o) => (Some(o.id.as_str()), o.store_id),
+            None => (None, None),
+        };
+        let needs_reprobe = self.apply_probe_outcome_with_gen_and_store(
+            &done.addr,
+            done.ok,
+            inst,
+            sid,
+            done.obs_gen,
+            ProbeDrainSnap::AtStart(done.snap_api_gen),
+        );
+        if needs_reprobe
+            && !reprobed[done.offset]
+            && TokioInstant::now() < round_deadline
+            && let Some(status_addr) = self
+                .backends()
+                .into_iter()
+                .find(|b| b.sql_addr == done.addr && !b.status_addr.is_empty())
+                .map(|b| b.status_addr)
+        {
+            reprobed[done.offset] = true;
+            let (need_info_fallback, snap_api_gen, obs_gen) = self.snapshot_probe_start(&done.addr);
+            let status_ok = Arc::new(AtomicBool::new(false));
+            inflight.insert(
+                done.offset,
+                InflightProbe {
+                    addr: done.addr.clone(),
+                    spawned_at: TokioInstant::now(),
+                    status_ok: Arc::clone(&status_ok),
+                    obs_gen,
+                    snap_api_gen,
+                },
+            );
+            probes.spawn(run_one_status_probe(
+                done.offset,
+                done.addr,
+                status_addr,
+                self.options.tls.cluster.clone(),
+                need_info_fallback,
+                obs_gen,
+                snap_api_gen,
+                probe_timeout,
+                round_deadline,
+                status_ok,
+            ));
+        } else {
+            completed[done.offset] = true;
+        }
     }
 
     /// Routes one statement against cached table metadata in a single lock
@@ -1657,10 +3337,10 @@ impl Router {
     }
 
     fn is_probe_unhealthy(&self, sql_addr: &str) -> bool {
-        self.drains
+        self.drain_state
             .lock()
             .ok()
-            .and_then(|d| d.get(sql_addr).map(|st| st.unhealthy))
+            .and_then(|ds| ds.drains.get(sql_addr).map(|st| st.unhealthy))
             .unwrap_or(false)
     }
 
@@ -1815,10 +3495,28 @@ impl Router {
         .await
     }
 
-    async fn refresh_backends(&self) -> io::Result<()> {
-        let seq_gen = self.next_topology_gen();
-        let info = self.status_get("/info/all").await?;
-        let mut backends = Vec::new();
+    fn parse_info_all_servers(&self, info: &Json) -> (Vec<Backend>, Vec<(String, String)>) {
+        struct InfoAllEntry {
+            backend: Backend,
+            inst: Option<String>,
+            start_ts: Option<u64>,
+            ddl_id: String,
+        }
+
+        let now = Instant::now();
+        let direct_instances: HashMap<String, String> = self
+            .drain_state
+            .lock()
+            .map(|ds| {
+                ds.instances
+                    .iter()
+                    .filter(|(_, rec)| rec.is_direct_fresh(now))
+                    .map(|(a, rec)| (a.clone(), rec.id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut by_addr: HashMap<String, InfoAllEntry> = HashMap::new();
         if let Some(all) = info.get("all_servers_info").and_then(Json::as_object) {
             for s in all.values() {
                 let ip = s.get("ip").and_then(Json::as_str).unwrap_or("127.0.0.1");
@@ -1834,30 +3532,242 @@ impl Router {
                     .and_then(Json::as_str)
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
-                backends.push(Backend {
-                    sql_addr: format!("{host}:{port}"),
-                    status_addr: format!("{host}:{status}"),
-                    store_id,
-                });
+                let sql_addr = format!("{host}:{port}");
+                let inst = extract_instance_identity(s);
+                let start_ts = extract_json_start_ts(s, inst.as_deref());
+                let ddl_id = s
+                    .get("ddl_id")
+                    .and_then(Json::as_str)
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| inst.clone())
+                    .unwrap_or_default();
+                let cand = InfoAllEntry {
+                    backend: Backend {
+                        sql_addr: sql_addr.clone(),
+                        status_addr: format!("{host}:{status}"),
+                        store_id,
+                    },
+                    inst,
+                    start_ts,
+                    ddl_id,
+                };
+                let direct_id = direct_instances.get(&sql_addr).map(String::as_str);
+                let cand_key = (
+                    direct_id.is_some() && cand.inst.as_deref() == direct_id,
+                    cand.start_ts,
+                    cand.inst.is_some(),
+                    cand.ddl_id.as_str(),
+                    cand.backend.status_addr.as_str(),
+                    cand.backend.store_id,
+                );
+                match by_addr.get_mut(&sql_addr) {
+                    Some(existing) => {
+                        let cur_key = (
+                            direct_id.is_some() && existing.inst.as_deref() == direct_id,
+                            existing.start_ts,
+                            existing.inst.is_some(),
+                            existing.ddl_id.as_str(),
+                            existing.backend.status_addr.as_str(),
+                            existing.backend.store_id,
+                        );
+                        if cand_key > cur_key {
+                            *existing = cand;
+                        }
+                    }
+                    None => {
+                        by_addr.insert(sql_addr, cand);
+                    }
+                }
             }
         }
-        backends.sort_by(|a, b| a.sql_addr.cmp(&b.sql_addr));
+        let mut entries: Vec<InfoAllEntry> = by_addr.into_values().collect();
+        entries.sort_by(|a, b| a.backend.sql_addr.cmp(&b.backend.sql_addr));
+        let mut backends = Vec::with_capacity(entries.len());
+        let mut instances = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(inst) = entry.inst {
+                instances.push((entry.backend.sql_addr.clone(), inst));
+            }
+            backends.push(entry.backend);
+        }
+        (backends, instances)
+    }
+
+    fn collect_reverify_targets(&self, now: Instant) -> HashMap<String, (String, String)> {
+        self.drain_state
+            .lock()
+            .map(|ds| {
+                let mut map: HashMap<String, (String, String)> = ds
+                    .instances
+                    .iter()
+                    .filter(|(_, rec)| rec.is_direct_fresh(now))
+                    .map(|(a, rec)| (a.clone(), (rec.id.clone(), rec.status_addr.clone())))
+                    .collect();
+                for (a, d) in &ds.drains {
+                    if d.api
+                        && let Some(DrainTarget::Instance(bound)) = &d.target
+                    {
+                        map.entry(a.clone()).or_insert_with(|| {
+                            let saved_status = ds
+                                .instances
+                                .get(a)
+                                .map(|r| r.status_addr.clone())
+                                .unwrap_or_default();
+                            (bound.clone(), saved_status)
+                        });
+                    }
+                }
+                map
+            })
+            .unwrap_or_default()
+    }
+
+    /// When `/info/all` reports an instance identity for `sql_addr` that disagrees
+    /// with (or omits) a fresh (`< 60s`) direct observation or an active
+    /// instance-bound operator drain, re-probes the backend's known `status_addr`
+    /// (from `s.backends` or retained on `InstanceRecord` across a transient
+    /// omission) once before deduplicating and applying the snapshot.
+    /// This both shields a live negative-skewed boot against a lagging `/info/all`
+    /// peer and immediately adopts a genuine replacement boot during `TiDB`'s 45 s
+    /// etcd lease overlap or upon reappearance after a transient omission.
+    async fn reverify_conflicting_direct_instances(&self, info: &Json) {
+        let Some(all) = info.get("all_servers_info").and_then(Json::as_object) else {
+            return;
+        };
+        let guarded_instances = self.collect_reverify_targets(Instant::now());
+        if guarded_instances.is_empty() {
+            return;
+        }
+        let known_status: HashMap<String, String> = self
+            .backends()
+            .into_iter()
+            .filter(|b| !b.status_addr.is_empty())
+            .map(|b| (b.sql_addr, b.status_addr))
+            .collect();
+
+        let mut to_probe: HashMap<String, (String, u64)> = HashMap::new();
+        for s in all.values() {
+            let ip = s.get("ip").and_then(Json::as_str).unwrap_or("127.0.0.1");
+            let host = join_host(ip);
+            let port = s
+                .get("listening_port")
+                .and_then(Json::as_u64)
+                .unwrap_or(4000);
+            let sql_addr = format!("{host}:{port}");
+            if to_probe.contains_key(&sql_addr) {
+                continue;
+            }
+            let Some((expected_id, saved_status_addr)) = guarded_instances.get(&sql_addr) else {
+                continue;
+            };
+            let status_addr = known_status
+                .get(&sql_addr)
+                .filter(|a| !a.is_empty())
+                .or_else(|| (!saved_status_addr.is_empty()).then_some(saved_status_addr));
+            let Some(status_addr) = status_addr else {
+                continue;
+            };
+            if extract_instance_identity(s).as_deref() != Some(expected_id.as_str()) {
+                to_probe.insert(sql_addr, (status_addr.clone(), self.next_instance_gen()));
+            }
+        }
+        if to_probe.is_empty() {
+            return;
+        }
+
+        let tls = self.options.tls.cluster.clone();
+        let mut probes: tokio::task::JoinSet<(String, String, Option<DirectInfoObs>, u64)> =
+            tokio::task::JoinSet::new();
+        for (sql_addr, (status_addr, probe_gen)) in to_probe {
+            let tls = tls.clone();
+            probes.spawn(async move {
+                let found = timeout(
+                    PROBE_TIMEOUT,
+                    fetch_info_details(&status_addr, tls.as_ref()),
+                )
+                .await
+                .ok()
+                .flatten();
+                (sql_addr, status_addr, found, probe_gen)
+            });
+        }
+        let mut verified: Vec<(String, String, DirectInfoObs, u64)> = Vec::new();
+        while let Some(res) = probes.join_next().await {
+            if let Ok((sql_addr, status_addr, Some(obs), probe_gen)) = res {
+                verified.push((sql_addr, status_addr, obs, probe_gen));
+            }
+        }
+        if !verified.is_empty()
+            && let Ok(mut ds) = self.drain_state.lock()
+        {
+            for (sql_addr, status_addr, obs, probe_gen) in verified {
+                ds.update_instance_with_meta(
+                    &sql_addr,
+                    &obs.id,
+                    probe_gen,
+                    false,
+                    Some(&status_addr),
+                    obs.store_id,
+                );
+            }
+        }
+    }
+
+    async fn refresh_backends(&self) -> io::Result<()> {
+        let seq_gen = self.next_topology_gen();
+        let inst_gen = self.next_instance_gen();
+        let info = self.status_get("/info/all").await?;
+        self.reverify_conflicting_direct_instances(&info).await;
+        let (backends, instances) = self.parse_info_all_servers(&info);
         if backends.is_empty() {
             return Err(io::Error::other("/info/all returned no servers"));
         }
-        self.set_backends_with_gen(backends, seq_gen);
+        self.set_backends_inner(backends, &instances, seq_gen, inst_gen, true);
         Ok(())
     }
 
     /// Replaces the backend list with the servers in `/info/all` if `seq_gen` is
     /// newer than the currently published topology generation.
     #[cfg(test)]
-    fn set_backends(&self, backends: Vec<Backend>) {
+    pub(crate) fn set_backends(&self, backends: Vec<Backend>) {
         let seq_gen = self.next_topology_gen();
-        self.set_backends_with_gen(backends, seq_gen);
+        let inst_gen = self.next_instance_gen();
+        self.set_backends_inner(backends, &[], seq_gen, inst_gen, false);
     }
 
-    fn set_backends_with_gen(&self, backends: Vec<Backend>, seq_gen: u64) {
+    #[cfg(test)]
+    fn set_backends_with_gen(
+        &self,
+        backends: Vec<Backend>,
+        instances: &[(String, String)],
+        seq_gen: u64,
+    ) {
+        let inst_gen = self.next_instance_gen();
+        self.set_backends_with_gen_and_inst(backends, instances, seq_gen, inst_gen);
+    }
+
+    #[cfg(test)]
+    fn set_backends_with_gen_and_inst(
+        &self,
+        backends: Vec<Backend>,
+        instances: &[(String, String)],
+        seq_gen: u64,
+        inst_gen: u64,
+    ) {
+        self.set_backends_inner(backends, instances, seq_gen, inst_gen, false);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn set_backends_inner(
+        &self,
+        backends: Vec<Backend>,
+        instances: &[(String, String)],
+        seq_gen: u64,
+        inst_gen: u64,
+        guard_missing_inst: bool,
+    ) {
         let Ok(mut s) = self.state.write() else {
             return;
         };
@@ -1869,34 +3779,112 @@ impl Router {
             && s.backends
                 .iter()
                 .any(|old| !backends.iter().any(|b| b.sql_addr == old.sql_addr));
+        let prev_by_addr: HashMap<String, Backend> = s
+            .backends
+            .iter()
+            .map(|b| (b.sql_addr.clone(), b.clone()))
+            .collect();
         s.backends_gen = seq_gen;
         s.backends = backends;
 
-        // Forget drains of servers that left `/info/all` (scaled in, or
-        // stopped) once no session uses them, ONLY after winning the generation
-        // check under `state.write()`. Lock order is strictly `state` -> `drains`
-        // (never `drains` -> `state`).
-        let gone: Vec<String> = self
-            .drains
+        // Forget health state and unguarded instance observations of servers
+        // that left `/info/all` once no session uses them, while retaining
+        // fresh (`< 60s`) direct observations (bounded by
+        // `MAX_ABSENT_DIRECT_INSTANCE_GUARDS`) and active operator drains
+        // (`< DRAIN_INTENT_RETENTION`). Newly discovered instance identities
+        // are recorded ONLY after winning the generation check under
+        // `state.write()`. Lock order is strictly `state` -> `drain_state`.
+        let present_addrs: HashSet<String> =
+            s.backends.iter().map(|b| b.sql_addr.clone()).collect();
+        let gone: HashSet<String> = self
+            .drain_state
             .lock()
-            .map(|d| {
-                d.keys()
-                    .filter(|a| !s.backends.iter().any(|b| &b.sql_addr == *a))
+            .map(|ds| {
+                ds.drains
+                    .keys()
+                    .chain(ds.instances.keys())
+                    .filter(|a| !present_addrs.contains(*a))
                     .cloned()
                     .collect()
             })
             .unwrap_or_default();
-        let idle: Vec<String> = gone
+        let idle: HashSet<String> = gone
             .into_iter()
             .filter(|a| self.conn_count(a) == 0)
             .collect();
-        if !idle.is_empty()
-            && let Ok(mut d) = self.drains.lock()
-        {
-            for a in &idle {
-                d.remove(a);
+        if let Ok(mut ds) = self.drain_state.lock() {
+            let now = Instant::now();
+            for (addr, prev) in &prev_by_addr {
+                if let Some(rec) = ds.instances.get_mut(addr)
+                    && rec.status_addr.is_empty()
+                    && !prev.status_addr.is_empty()
+                {
+                    rec.status_addr.clone_from(&prev.status_addr);
+                }
+                if !present_addrs.contains(addr) {
+                    ds.record_obs_floor(addr, inst_gen, now);
+                }
             }
-            let n = d.values().filter(|d| d.active()).count();
+            ds.drains.retain(|a, d| {
+                if present_addrs.contains(a) {
+                    d.absent_since = None;
+                    return true;
+                }
+                if !idle.contains(a) {
+                    return true;
+                }
+                if !d.api {
+                    return false;
+                }
+                let since = *d.absent_since.get_or_insert(now);
+                now.duration_since(since) < DRAIN_INTENT_RETENTION
+            });
+            let mut incoming_inst_by_addr: HashMap<&str, &str> =
+                HashMap::with_capacity(instances.len());
+            let mut guarded_addrs: HashSet<String> = HashSet::new();
+            for (addr, inst) in instances {
+                let trimmed = inst.trim();
+                incoming_inst_by_addr.insert(addr.as_str(), trimmed);
+                if !ds.update_instance_at(addr, trimmed, inst_gen, true, now)
+                    && ds
+                        .instances
+                        .get(addr.as_str())
+                        .is_some_and(|cur| cur.id != trimmed)
+                {
+                    guarded_addrs.insert(addr.clone());
+                }
+            }
+            if guard_missing_inst {
+                for b in &s.backends {
+                    if !incoming_inst_by_addr.contains_key(b.sql_addr.as_str())
+                        && ds
+                            .instances
+                            .get(&b.sql_addr)
+                            .is_some_and(|cur| cur.is_direct_fresh(now))
+                    {
+                        guarded_addrs.insert(b.sql_addr.clone());
+                    }
+                }
+            }
+            for b in &mut s.backends {
+                if guarded_addrs.contains(&b.sql_addr) {
+                    let prev = prev_by_addr.get(&b.sql_addr);
+                    let rec = ds.instances.get(&b.sql_addr);
+                    if let Some(r) = rec.filter(|r| !r.status_addr.is_empty()) {
+                        b.status_addr.clone_from(&r.status_addr);
+                    } else if let Some(p) = prev.filter(|p| !p.status_addr.is_empty()) {
+                        b.status_addr.clone_from(&p.status_addr);
+                    }
+                    b.store_id = rec.and_then(|r| r.store_id).unwrap_or(0);
+                } else if let Some(&inst) = incoming_inst_by_addr.get(b.sql_addr.as_str())
+                    && let Some(rec) = ds.instances.get_mut(&b.sql_addr)
+                    && rec.id == inst
+                {
+                    rec.record_backend_meta(b);
+                }
+            }
+            ds.retain_instances(&present_addrs, &idle, inst_gen, now);
+            let n = ds.drains.values().filter(|d| d.active()).count();
             self.draining.store(n, Ordering::Release);
         }
         drop(s);
@@ -2131,8 +4119,8 @@ impl Router {
                 );
             }
         }
-        if let Ok(d) = self.drains.lock() {
-            for (a, d) in d.iter().filter(|(_, d)| d.active()) {
+        if let Ok(ds) = self.drain_state.lock() {
+            for (a, d) in ds.drains.iter().filter(|(_, d)| d.active()) {
                 let _ = writeln!(
                     s,
                     "tiproxy_locality_backend_draining{{addr=\"{}\",requested=\"{}\"}} 1",
@@ -2639,13 +4627,89 @@ async fn http_get_json(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_one_status_probe(
+    offset: usize,
+    addr: String,
+    status_addr: String,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    need_info_fallback: bool,
+    obs_gen: u64,
+    snap_api_gen: Option<u64>,
+    probe_timeout: Duration,
+    round_deadline: TokioInstant,
+    status_ok: Arc<AtomicBool>,
+) -> ProbeJobResult {
+    let deadline = (TokioInstant::now() + probe_timeout).min(round_deadline);
+    let status_res = timeout_at(deadline, http_get(&status_addr, "/status", tls.as_ref())).await;
+    let Ok(Ok(body)) = status_res else {
+        return ProbeJobResult {
+            offset,
+            addr,
+            ok: false,
+            obs: None,
+            obs_gen,
+            snap_api_gen,
+        };
+    };
+    status_ok.store(true, Ordering::Release);
+    let parsed_status = serde_json::from_slice::<Json>(&body).ok();
+    let mut obs = parsed_status
+        .as_ref()
+        .and_then(extract_instance_identity)
+        .map(|id| DirectInfoObs {
+            id,
+            store_id: parsed_status.as_ref().and_then(extract_info_store_id),
+        });
+    let info_deadline = deadline.min(round_deadline);
+    if obs.is_none()
+        && need_info_fallback
+        && TokioInstant::now() < info_deadline
+        && let Ok(found) = timeout_at(
+            info_deadline,
+            fetch_info_details(&status_addr, tls.as_ref()),
+        )
+        .await
+    {
+        obs = found;
+    }
+    ProbeJobResult {
+        offset,
+        addr,
+        ok: true,
+        obs,
+        obs_gen,
+        snap_api_gen,
+    }
+}
+
+/// Fetches `/info` from `status_addr` and extracts its canonical boot identity
+/// paired with `labels[STORE_ID_LABEL]` when `"labels"` is present.
+async fn fetch_info_details(
+    status_addr: &str,
+    tls: Option<&Arc<rustls::ClientConfig>>,
+) -> Option<DirectInfoObs> {
+    let info = http_get_json(status_addr, "/info", tls).await.ok()?;
+    let id = extract_instance_identity(&info)?;
+    Some(DirectInfoObs {
+        id,
+        store_id: extract_info_store_id(&info),
+    })
+}
+
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 << 20;
 
-fn join_host(ip: &str) -> String {
-    if ip.contains(':') && !ip.starts_with('[') {
-        format!("[{ip}]")
+pub(crate) fn join_host(ip: &str) -> String {
+    let bare = ip
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(ip);
+    if let Ok(ipv6) = bare.parse::<std::net::Ipv6Addr>() {
+        format!("[{ipv6}]")
+    } else if let Ok(ipv4) = bare.parse::<std::net::Ipv4Addr>() {
+        ipv4.to_string()
     } else {
-        ip.to_owned()
+        ip.to_ascii_lowercase()
     }
 }
 
@@ -3547,13 +5611,121 @@ mod tests {
         r.set_backends(only_b());
         assert!(r.any_draining());
         assert_eq!(r.backends_json().as_array().map(Vec::len), Some(2));
-        // Its last session is gone: the drain is dropped.
+        // Its last session is gone: the operator drain outlives the absence
+        // for `DRAIN_INTENT_RETENTION`, listed as unregistered.
         conns.fetch_sub(1, Ordering::Relaxed);
+        r.set_backends(only_b());
+        assert!(r.any_draining());
+        let listed = r.backends_json();
+        assert_eq!(listed.as_array().map(Vec::len), Some(2));
+        assert_eq!(listed[0]["addr"], "a:1");
+        assert_eq!(listed[0]["registered"], false);
+        assert_eq!(listed[0]["drain_requested"], true);
+        // Absent for the whole retention: decommissioned, the drain is dropped.
+        if let Ok(mut ds) = r.drain_state.lock()
+            && let Some(d) = ds.drains.get_mut("a:1")
+        {
+            d.absent_since = Instant::now().checked_sub(DRAIN_INTENT_RETENTION);
+        }
         r.set_backends(only_b());
         assert!(!r.any_draining());
         assert_eq!(r.backends_json().as_array().map(Vec::len), Some(1));
         // Sessions still never go to a server outside `/info/all`.
         assert!(r.is_draining("a:1"));
+    }
+
+    #[test]
+    fn health_drain_of_removed_backend_is_forgotten_at_once() {
+        let r = two_backends();
+        r.apply_probe_outcome("a:1", false, None);
+        r.apply_probe_outcome("a:1", false, None);
+        assert!(r.any_draining());
+        r.set_backends(vec![Backend {
+            sql_addr: "b:1".into(),
+            status_addr: String::new(),
+            store_id: 0,
+        }]);
+        assert!(!r.any_draining());
+        assert_eq!(r.backends_json().as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn admin_drain_survives_one_topology_omission_with_same_boot() {
+        let r = two_backends();
+        let all = r.backends();
+        r.apply_probe_outcome("a:1", true, Some("boot1@100"));
+        assert!(r.drain_if_instance("a:1", Some("boot1@100")));
+        assert_eq!(r.conn_count("a:1"), 0);
+        // One `/info/all` snapshot omits `a:1`.
+        r.set_backends(vec![all[1].clone()]);
+        assert!(r.is_draining("a:1"));
+        assert_eq!(r.observed_instance("a:1").as_deref(), Some("boot1@100"));
+        // It returns with the same boot: still drained, never picked.
+        r.set_backends(all.clone());
+        r.apply_probe_outcome("a:1", true, Some("boot1@100"));
+        assert!(
+            r.is_draining("a:1"),
+            "same boot after one omission reopened"
+        );
+        for _ in 0..8 {
+            assert_ne!(r.pick_open().as_deref(), Some("a:1"));
+        }
+        let listed = r.backends_json();
+        assert_eq!(listed[0]["drain_requested"], true);
+        assert_eq!(listed[0]["drain_instance"], "boot1@100");
+        // A stale guarded drain or resume for another boot changes nothing.
+        assert!(!r.drain_if_instance("a:1", Some("boot0@50")));
+        assert!(!r.resume_if_instance("a:1", Some("boot0@50")));
+        assert!(r.is_draining("a:1"));
+        // A verified replacement ends the drain.
+        r.apply_probe_outcome("a:1", true, Some("boot2@300"));
+        assert!(!r.is_draining("a:1"));
+        assert!(r.backends_json()[0]["drain_instance"].is_null());
+    }
+
+    #[test]
+    fn guarded_requests_follow_the_observed_boot_over_a_replaced_binding() {
+        let r = two_backends();
+        r.apply_probe_outcome("a:1", true, Some("boot1@100"));
+        assert!(r.drain_if_instance("a:1", Some("boot1@100")));
+        // After `DIRECT_INSTANCE_GUARD_TTL` elapses (`t = 100 -> 200`), topology
+        // reports the replacement while no probe has cleared the old binding yet.
+        if let Ok(mut ds) = r.drain_state.lock()
+            && let Some(rec) = ds.instances.get_mut("a:1")
+            && let Some(expired) = Instant::now().checked_sub(DIRECT_INSTANCE_GUARD_TTL)
+        {
+            rec.direct_at = expired;
+        }
+        r.set_backends_with_gen(
+            r.backends(),
+            &[("a:1".to_owned(), "boot2@200".to_owned())],
+            r.next_topology_gen(),
+        );
+        assert!(!r.resume_if_instance("a:1", Some("boot1@100")));
+        assert!(r.drain_if_instance("a:1", Some("boot2@200")));
+        assert_eq!(r.backends_json()[0]["drain_instance"], "boot2@200");
+        r.apply_probe_outcome("a:1", true, Some("boot2@200"));
+        assert!(
+            r.is_draining("a:1"),
+            "drain for the current boot was cleared"
+        );
+        assert!(r.resume_if_instance("a:1", Some("boot2@200")));
+        assert!(!r.is_draining("a:1"));
+
+        // An unguarded drain over a binding to a replaced boot (confirmed via
+        // direct `/info` recheck before the next health probe) rebinds too.
+        let r = two_backends();
+        r.apply_probe_outcome("a:1", true, Some("boot1@100"));
+        r.drain("a:1");
+        assert_eq!(r.backends_json()[0]["drain_instance"], "boot1@100");
+        r.record_observed_instance("a:1", "boot2@200");
+        r.drain("a:1");
+        assert_eq!(r.backends_json()[0]["drain_instance"], "boot2@200");
+        r.apply_probe_outcome("a:1", true, Some("boot2@200"));
+        assert!(
+            r.is_draining("a:1"),
+            "unguarded drain of the current boot was cleared"
+        );
     }
 
     const EMPTY_REGIONS: &str = r#"{"count":0,"regions":[]}"#;
@@ -3821,21 +5993,38 @@ mod tests {
 
     #[tokio::test]
     async fn restart_ends_requested_drain() -> io::Result<()> {
-        // A status endpoint that can be switched between down and up.
+        // Mode 0: HTTP 500; Mode 1: HTTP 200 `{}` (no identity);
+        // Mode 2: HTTP 200 instance 1; Mode 3: HTTP 200 instance 2 (restarted).
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let status = listener.local_addr()?.to_string();
-        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let up2 = Arc::clone(&up);
+        let mode = Arc::new(AtomicUsize::new(2));
+        let mode_srv = Arc::clone(&mode);
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = s.read(&mut buf).await;
-                let resp: &[u8] = if up2.load(Ordering::Relaxed) {
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-                } else {
-                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let cur = mode_srv.load(Ordering::Relaxed);
+                let resp = match cur {
+                    0 => b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    1 => b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+                    2 => {
+                        let body = r#"{"ddl_id":"boot-1","start_timestamp":1700000001}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .into_bytes()
+                    }
+                    _ => {
+                        let body = r#"{"ddl_id":"boot-2","start_timestamp":1700000099}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .into_bytes()
+                    }
                 };
-                let _ = s.write_all(resp).await;
+                let _ = s.write_all(&resp).await;
             }
         });
         let r = two_backends();
@@ -3843,16 +6032,57 @@ mod tests {
             s.backends.truncate(1);
             s.backends[0].status_addr = status;
         }
+        // Observe initial instance `boot-1@1700000001`, then request admin drain.
+        r.probe_backends().await;
+        assert_eq!(
+            r.observed_instance("a:1").as_deref(),
+            Some("boot-1@1700000001")
+        );
         r.drain("a:1");
+
+        // Transient 500 -> 200 flap on the SAME instance (`boot-1`) MUST keep admin drain!
+        mode.store(0, Ordering::Relaxed);
         r.probe_backends().await;
         r.probe_backends().await;
         assert!(r.is_draining("a:1"));
-        // The server restarted: healthy again, and the drain is over.
-        up.store(true, Ordering::Relaxed);
+        assert_eq!(r.backends_json()[0]["healthy"], false);
+
+        mode.store(2, Ordering::Relaxed);
+        r.probe_backends().await;
+        assert!(
+            r.is_draining("a:1"),
+            "500 -> 200 on unchanged instance ID must keep administrative drain"
+        );
+        assert_eq!(r.backends_json()[0]["healthy"], true);
+        assert_eq!(r.backends_json()[0]["drain_requested"], true);
+
+        // Transient 500 -> 200 with `{}` (absent identity) MUST ALSO keep admin drain!
+        mode.store(0, Ordering::Relaxed);
+        r.probe_backends().await;
+        r.probe_backends().await;
+        mode.store(1, Ordering::Relaxed);
+        r.probe_backends().await;
+        assert!(
+            r.is_draining("a:1"),
+            "500 -> 200 without instance identity proof must keep administrative drain"
+        );
+        assert_eq!(r.backends_json()[0]["healthy"], true);
+        assert_eq!(r.backends_json()[0]["drain_requested"], true);
+
+        // Genuine restart (`500 -> 200` with new `boot-2@1700000099`) clears pre-restart drain!
+        mode.store(0, Ordering::Relaxed);
+        r.probe_backends().await;
+        r.probe_backends().await;
+        mode.store(3, Ordering::Relaxed);
         r.probe_backends().await;
         assert!(
             !r.is_draining("a:1"),
-            "the requested drain ended with the restart"
+            "verified instance replacement must clear pre-restart drain"
+        );
+        assert_eq!(r.backends_json()[0]["drain_requested"], false);
+        assert_eq!(
+            r.observed_instance("a:1").as_deref(),
+            Some("boot-2@1700000099")
         );
         Ok(())
     }
@@ -4537,7 +6767,7 @@ mod tests {
         };
 
         // Newer generation (gen2) publishes `[a:1, b:2, c:3]`, and `c:3` is drained.
-        r.set_backends_with_gen(vec![b("a:1", 1), b("b:2", 2), b("c:3", 3)], gen2);
+        r.set_backends_with_gen(vec![b("a:1", 1), b("b:2", 2), b("c:3", 3)], &[], gen2);
         r.drain("c:3");
         assert!(r.is_draining("c:3"));
         assert!(r.any_draining());
@@ -4545,7 +6775,7 @@ mod tests {
 
         // Stale generation (gen1) only knows `[a:1, b:2]` (missing `c:3`): it MUST
         // be rejected under `state.write()` without pruning the drain on `c:3`.
-        r.set_backends_with_gen(vec![b("a:1", 1), b("b:2", 2)], gen1);
+        r.set_backends_with_gen(vec![b("a:1", 1), b("b:2", 2)], &[], gen1);
         assert_eq!(r.backends().len(), 3);
         assert!(
             r.is_draining("c:3"),
@@ -4557,7 +6787,7 @@ mod tests {
         // Newer generation (gen3) genuinely removes `b:2`: `drain_epoch` MUST bump
         // so idle sessions parked on `b:2` wake up and leave it.
         let gen3 = r.next_topology_gen();
-        r.set_backends_with_gen(vec![b("a:1", 1), b("c:3", 3)], gen3);
+        r.set_backends_with_gen(vec![b("a:1", 1), b("c:3", 3)], &[], gen3);
         assert!(r.is_draining("b:2"));
         assert!(
             *drain_rx.borrow() > epoch_before,
@@ -4714,8 +6944,8 @@ mod tests {
             store_id: 97,
         });
         r.set_backends(nodes);
-        r.apply_probe_outcome("tail:1", false);
-        r.apply_probe_outcome("tail:1", false);
+        r.apply_probe_outcome("tail:1", false, None);
+        r.apply_probe_outcome("tail:1", false, None);
         assert!(r.is_draining("tail:1"));
         let began = Instant::now();
         let mut rounds = 0;
@@ -4841,7 +7071,7 @@ mod tests {
         // Seed `b4` with one prior transient failure (`failures = 1 < PROBE_FAILURES`)
         // so even a single false deadline failure would immediately mark `b4` draining,
         // and confirming `b4` healthy must reset `failures` back to `0`.
-        r.apply_probe_outcome("b4:4000", false);
+        r.apply_probe_outcome("b4:4000", false, None);
         assert!(!r.is_draining("b4:4000"));
 
         for round in 1..=4 {
@@ -4869,7 +7099,7 @@ mod tests {
         );
         // Because `b4` was probed and confirmed healthy, its failure streak was reset to 0:
         // one subsequent failure must NOT push it over `PROBE_FAILURES`.
-        r.apply_probe_outcome("b4:4000", false);
+        r.apply_probe_outcome("b4:4000", false, None);
         assert!(
             !r.is_draining("b4:4000"),
             "b4 failure counter was not reset by a confirmed healthy probe"
@@ -4887,6 +7117,2477 @@ mod tests {
         for task in [t0, t1, t2, t3, t4] {
             task.abort();
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn admin_drain_survives_empty_status_flap_and_verifies_tidb_info_endpoint()
+    -> io::Result<()> {
+        // 1. Backend that only ever serves `{}` on `/status` and 404 on `/info`:
+        //    `500 -> 200` never clears `r.drain("a:1")`; only explicit `r.resume("a:1")` does.
+        let empty_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let empty_status = empty_listener.local_addr()?.to_string();
+        let up = Arc::new(AtomicBool::new(false));
+        let up_srv = Arc::clone(&up);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = empty_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp: &[u8] = if !up_srv.load(Ordering::Relaxed) {
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else if req.starts_with("GET /info ") {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                };
+                let _ = s.write_all(resp).await;
+            }
+        });
+        let r = two_backends();
+        if let Ok(mut s) = r.state.write() {
+            s.backends.truncate(1);
+            s.backends[0].status_addr = empty_status;
+        }
+        r.drain("a:1");
+        r.probe_backends().await;
+        r.probe_backends().await;
+        assert!(r.is_draining("a:1"));
+        up.store(true, Ordering::Relaxed);
+        r.probe_backends().await;
+        assert!(
+            r.is_draining("a:1"),
+            "`500 -> 200` with `{{}}` must NEVER clear administrative drain"
+        );
+        assert_eq!(r.backends_json()[0]["healthy"], true);
+        assert_eq!(r.backends_json()[0]["drain_requested"], true);
+        r.resume("a:1");
+        assert!(
+            !r.is_draining("a:1"),
+            "explicit resume must clear admin drain"
+        );
+
+        // 2. Real TiDB layout: `/status` has `{"connections":0,"version":"8.5.0"}` (no boot ID)
+        //    while `/info` has `StaticInfo` (`ddl_id`, `start_timestamp`), plus stale
+        //    `drain_if_instance` protection!
+        let tidb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let tidb_status = tidb_listener.local_addr()?.to_string();
+        let boot_epoch = Arc::new(AtomicU64::new(1000));
+        let healthy = Arc::new(AtomicBool::new(true));
+        let boot_srv = Arc::clone(&boot_epoch);
+        let healthy_srv = Arc::clone(&healthy);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tidb_listener.accept().await {
+                let ts = boot_srv.load(Ordering::Relaxed);
+                let ok = healthy_srv.load(Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if !ok {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
+                    let body = if req.starts_with("GET /info ") {
+                        format!(r#"{{"ddl_id":"tidb-{ts}","start_timestamp":{ts}}}"#)
+                    } else {
+                        r#"{"connections":0,"version":"8.0.11-TiDB"}"#.to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let r2 = two_backends();
+        if let Ok(mut s) = r2.state.write() {
+            s.backends.truncate(1);
+            s.backends[0].status_addr = tidb_status;
+        }
+        // Before `drain`, steady-state probes only hit `/status` (0 `/info` calls);
+        // once `drain` is requested while `a:1` is healthy, the next probe queries
+        // `/info` and latches `tidb-1000@1000`!
+        r2.drain("a:1");
+        r2.probe_backends().await;
+        assert_eq!(
+            r2.observed_instance("a:1").as_deref(),
+            Some("tidb-1000@1000")
+        );
+        assert!(r2.drain_if_instance("a:1", Some("tidb-1000@1000")));
+        assert!(r2.is_draining("a:1"));
+
+        // Flap 500 -> 200 on same `/info` (`tidb-1000@1000`): still draining!
+        healthy.store(false, Ordering::Relaxed);
+        r2.probe_backends().await;
+        r2.probe_backends().await;
+        healthy.store(true, Ordering::Relaxed);
+        r2.probe_backends().await;
+        assert!(r2.is_draining("a:1"));
+
+        // Restart TiDB (`boot_epoch = 2000` -> `tidb-2000@2000`): clears pre-restart drain!
+        healthy.store(false, Ordering::Relaxed);
+        r2.probe_backends().await;
+        r2.probe_backends().await;
+        boot_epoch.store(2000, Ordering::Relaxed);
+        healthy.store(true, Ordering::Relaxed);
+        r2.probe_backends().await;
+        assert!(!r2.is_draining("a:1"));
+
+        // Late/retried drain targeting old instance `tidb-1000@1000` MUST NOT drain `tidb-2000@2000`!
+        assert!(!r2.drain_if_instance("a:1", Some("tidb-1000@1000")));
+        assert!(!r2.is_draining("a:1"));
+        Ok(())
+    }
+
+    #[test]
+    fn extract_instance_identity_ignores_server_id_and_partial_fields() {
+        assert_eq!(extract_instance_identity(&json!({})), None);
+        assert_eq!(
+            extract_instance_identity(&json!({"server_id": 42})),
+            None,
+            "server_id-only JSON must be ignored"
+        );
+        assert_eq!(
+            extract_instance_identity(&json!({"ddl_id": "boot-1"})),
+            None,
+            "ddl_id without start_timestamp must be ignored to avoid format mismatch"
+        );
+        assert_eq!(
+            extract_instance_identity(&json!({"start_timestamp": 1_700_000_001})),
+            None,
+            "start_timestamp without ddl_id must be ignored to avoid format mismatch"
+        );
+        assert_eq!(
+            extract_instance_identity(&json!({"ddl_id": "boot-1", "start_timestamp": 0})),
+            None
+        );
+        assert_eq!(
+            extract_instance_identity(
+                &json!({"ddl_id": "boot-1", "start_timestamp": 1_700_000_001})
+            )
+            .as_deref(),
+            Some("boot-1@1700000001")
+        );
+        assert_eq!(
+            extract_instance_identity(&json!({"instance_id": "inst-explicit"})).as_deref(),
+            Some("inst-explicit")
+        );
+        assert_eq!(
+            extract_instance_identity(&json!({"boot_id": "boot-explicit"})).as_deref(),
+            Some("boot-explicit")
+        );
+    }
+
+    #[test]
+    fn stale_info_all_generation_cannot_overwrite_newer_instance_identity() {
+        let r = Router::new(vec![], vec![]);
+        let gen1 = r.next_topology_gen();
+        let gen2 = r.next_topology_gen();
+        let b = vec![Backend {
+            sql_addr: "a:1".to_owned(),
+            status_addr: String::new(),
+            store_id: 1,
+        }];
+        r.set_backends_with_gen(
+            b.clone(),
+            &[("a:1".to_owned(), "boot-new@2000".to_owned())],
+            gen2,
+        );
+        assert_eq!(r.observed_instance("a:1").as_deref(), Some("boot-new@2000"));
+
+        // Stale gen1 carrying old instance identity MUST be discarded!
+        r.set_backends_with_gen(b, &[("a:1".to_owned(), "boot-old@1000".to_owned())], gen1);
+        assert_eq!(
+            r.observed_instance("a:1").as_deref(),
+            Some("boot-new@2000"),
+            "stale /info/all generation overwrote newer instance identity"
+        );
+        // Guarded drain with old instance MUST still be rejected!
+        assert!(!r.drain_if_instance("a:1", Some("boot-old@1000")));
+        assert!(!r.is_draining("a:1"));
+        // Empty/whitespace expected_instance MUST be rejected without draining!
+        assert!(!r.drain_if_instance("a:1", Some("")));
+        assert!(!r.drain_if_instance("a:1", Some("   ")));
+        assert!(!r.is_draining("a:1"));
+    }
+
+    #[test]
+    fn manual_only_drain_survives_multiple_probes_and_instance_changes_after_unhealthy_recovery() {
+        // Case A: Drained while healthy with no observed instance (`PendingCurrent`),
+        // then goes unhealthy, then recovers across 4 healthy probes with changing instances.
+        let r = two_backends();
+        r.drain("a:1");
+        r.apply_probe_outcome("a:1", false, None);
+        r.apply_probe_outcome("a:1", false, None);
+        assert!(r.is_draining("a:1"));
+
+        // Probe 1 recovers with `inst-2` -> transitions PendingCurrent -> ManualOnly!
+        r.apply_probe_outcome("a:1", true, Some("inst-2"));
+        assert!(r.is_draining("a:1"));
+        // Probe 2 with `inst-2` MUST NOT latch `inst-2`!
+        r.apply_probe_outcome("a:1", true, Some("inst-2"));
+        assert!(r.is_draining("a:1"));
+        // Probe 3 with `inst-3` MUST STILL preserve ManualOnly drain!
+        r.apply_probe_outcome("a:1", true, Some("inst-3"));
+        assert!(
+            r.is_draining("a:1"),
+            "ManualOnly drain was auto-cleared on probe 3 with inst-3"
+        );
+        // Probe 4 with `inst-4` MUST STILL preserve ManualOnly drain!
+        r.apply_probe_outcome("a:1", true, Some("inst-4"));
+        assert!(r.is_draining("a:1"));
+        r.resume("a:1");
+        assert!(!r.is_draining("a:1"));
+
+        // Case B: Drained while ALREADY unhealthy -> immediately ManualOnly!
+        let r2 = two_backends();
+        r2.apply_probe_outcome("a:1", false, None);
+        r2.apply_probe_outcome("a:1", false, None);
+        r2.drain("a:1");
+        for inst in ["inst-2", "inst-2", "inst-3", "inst-4"] {
+            r2.apply_probe_outcome("a:1", true, Some(inst));
+            assert!(
+                r2.is_draining("a:1"),
+                "drain requested while unhealthy was cleared after probe {inst}"
+            );
+        }
+        r2.resume("a:1");
+        assert!(!r2.is_draining("a:1"));
+    }
+
+    #[test]
+    fn drain_if_instance_and_apply_probe_outcome_are_atomic_under_contention() {
+        // Race stale `drain_if_instance("a:1", Some("inst-1"))` against
+        // `apply_probe_outcome("a:1", true, Some("inst-2"))` in a loop:
+        // after BOTH complete, `a:1` MUST NEVER remain draining for `inst-2`!
+        for _ in 0..200 {
+            let r = two_backends();
+            r.record_observed_instance("a:1", "inst-1");
+            let r1 = Arc::clone(&r);
+            let r2 = Arc::clone(&r);
+            let t1 = std::thread::spawn(move || {
+                let _ = r1.drain_if_instance("a:1", Some("inst-1"));
+            });
+            let t2 = std::thread::spawn(move || {
+                r2.apply_probe_outcome("a:1", true, Some("inst-2"));
+            });
+            let _ = t1.join();
+            let _ = t2.join();
+            // Whichever acquired `drain_state` first:
+            // - If t2 ran first: t1 saw `inst-2 != inst-1` and rejected -> not draining.
+            // - If t1 ran first: t2 saw `Instance("inst-1") != "inst-2"` and cleared -> not draining.
+            assert!(
+                !r.is_draining("a:1"),
+                "TOCTOU race stranded inst-2 in draining state"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_fallback_uses_info_on_server_id_only_status_and_shares_single_probe_timeout()
+    -> io::Result<()> {
+        // 1. `/status` returns `{"server_id":42,"start_timestamp":1000}` (non-canonical),
+        //    so `probe_backends` MUST fall back to `/info` (`ddl_id` + `start_timestamp`)
+        //    and obtain canonical `tidb-1@1000`!
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let status_addr = listener.local_addr()?.to_string();
+        let info_delay_ms = Arc::new(AtomicU64::new(0));
+        let info_hits = Arc::new(AtomicUsize::new(0));
+        let delay_srv = Arc::clone(&info_delay_ms);
+        let hits_srv = Arc::clone(&info_hits);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let delay_srv = Arc::clone(&delay_srv);
+                let hits_srv = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /info ") {
+                        hits_srv.fetch_add(1, Ordering::Relaxed);
+                        let d = delay_srv.load(Ordering::Relaxed);
+                        if d > 0 {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                        }
+                        r#"{"ddl_id":"tidb-1","start_timestamp":1000}"#
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(55)).await;
+                        r#"{"server_id":42,"start_timestamp":1000}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let r = two_backends();
+        if let Ok(mut s) = r.state.write() {
+            s.backends.truncate(1);
+            s.backends[0].status_addr = status_addr;
+        }
+        r.drain("a:1");
+        r.probe_backends_bounded(Duration::from_millis(300), Duration::from_secs(1), 4)
+            .await;
+        assert_eq!(info_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(r.observed_instance("a:1").as_deref(), Some("tidb-1@1000"));
+
+        // 2. Single combined `probe_timeout` across `/status` (55ms) + `/info` (80ms)
+        //    with `probe_timeout = 95ms`: total probe finishes around ~95ms (NOT 135ms/190ms)!
+        info_delay_ms.store(80, Ordering::Relaxed);
+        let t0 = Instant::now();
+        r.probe_backends_bounded(Duration::from_millis(95), Duration::from_secs(1), 4)
+            .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(130),
+            "/status + /info exceeded single combined probe_timeout: {elapsed:?}"
+        );
+        assert!(r.is_draining("a:1"));
+        assert_eq!(r.backends_json()[0]["healthy"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn pick_default_prefers_health_draining_over_operator_drained_when_all_draining() {
+        let r = two_backends();
+        r.drain("a:1");
+        r.apply_probe_outcome("b:1", false, None);
+        r.apply_probe_outcome("b:1", false, None);
+        assert!(r.is_draining("a:1") && r.is_draining("b:1"));
+        assert_eq!(r.pick_open(), None);
+
+        for _ in 0..4 {
+            assert_eq!(r.pick_default().as_deref(), Some("b:1"));
+        }
+
+        r.drain("b:1");
+        let mut seen = HashSet::new();
+        for _ in 0..4 {
+            if let Some(addr) = r.pick_default() {
+                seen.insert(addr);
+            }
+        }
+        assert_eq!(seen, HashSet::from(["a:1".to_owned(), "b:1".to_owned()]));
+        assert_eq!(r.pick_open(), None);
+    }
+
+    #[test]
+    fn stale_info_all_and_stale_probes_cannot_regress_observed_instance() {
+        let r = two_backends();
+        let all = r.backends();
+
+        // 1. Generation guard: `/info/all` sampled BEFORE a direct probe cannot
+        //    overwrite the direct probe's newer opaque identity.
+        let topo_gen = r.next_topology_gen();
+        let stale_info_inst_gen = r.next_instance_gen();
+        let probe_gen = r.next_instance_gen();
+        r.apply_probe_outcome_with_gen("a:1", true, Some("boot-new"), probe_gen);
+        assert_eq!(r.observed_instance("a:1").as_deref(), Some("boot-new"));
+
+        r.set_backends_with_gen_and_inst(
+            all.clone(),
+            &[("a:1".to_owned(), "boot-old".to_owned())],
+            topo_gen,
+            stale_info_inst_gen,
+        );
+        assert_eq!(
+            r.observed_instance("a:1").as_deref(),
+            Some("boot-new"),
+            "older /info/all instance_gen must not overwrite newer direct probe"
+        );
+
+        // 2. Timestamp guard: even a LATER `/info/all` (higher instance_gen) from
+        //    a lagging etcd cache with a strictly smaller `@start_timestamp` must
+        //    not overwrite a newer `ddl_id@start_timestamp` direct probe.
+        r.apply_probe_outcome("a:1", true, Some("ddl-2@2000"));
+        assert_eq!(r.observed_instance("a:1").as_deref(), Some("ddl-2@2000"));
+        let later_topo_gen = r.next_topology_gen();
+        let later_info_gen = r.next_instance_gen();
+        r.set_backends_with_gen_and_inst(
+            all,
+            &[("a:1".to_owned(), "ddl-1@1000".to_owned())],
+            later_topo_gen,
+            later_info_gen,
+        );
+        assert_eq!(
+            r.observed_instance("a:1").as_deref(),
+            Some("ddl-2@2000"),
+            "lagging /info/all with older start_timestamp must not regress observed instance"
+        );
+
+        // 3. Delayed older probe (`obs_gen < existing_gen`) cannot regress
+        //    `observed_instance` or clear a newer boot's drain.
+        let old_probe_gen = r.next_instance_gen();
+        let new_probe_gen = r.next_instance_gen();
+        r.apply_probe_outcome_with_gen("a:1", true, Some("ddl-3@3000"), new_probe_gen);
+        assert!(r.drain_if_instance("a:1", Some("ddl-3@3000")));
+        assert!(r.is_draining("a:1"));
+        r.apply_probe_outcome_with_gen("a:1", true, Some("ddl-2@2000"), old_probe_gen);
+        assert_eq!(r.observed_instance("a:1").as_deref(), Some("ddl-3@3000"));
+        assert!(
+            r.is_draining("a:1"),
+            "delayed older probe falsely cleared newer boot's drain"
+        );
+    }
+
+    #[test]
+    fn dial_priority_ranks_open_health_draining_and_operator_drained() {
+        let r = Router::new(vec![], vec![]);
+        r.set_backends_for_test(&["open:1", "hlth:1", "op:1", "both:1"]);
+        r.apply_probe_outcome("hlth:1", false, None);
+        r.apply_probe_outcome("hlth:1", false, None);
+        r.drain("op:1");
+        r.drain("both:1");
+        r.apply_probe_outcome("both:1", false, None);
+        r.apply_probe_outcome("both:1", false, None);
+
+        assert_eq!(r.dial_priority("open:1"), 0);
+        assert_eq!(r.dial_priority("hlth:1"), 1);
+        assert_eq!(r.dial_priority("absent:1"), 1);
+        assert_eq!(r.dial_priority("op:1"), 2);
+        assert_eq!(r.dial_priority("both:1"), 2);
+    }
+
+    #[test]
+    fn unguarded_drain_while_unhealthy_with_newer_obs_rebinds_manual_only_and_resets_absent_since()
+    {
+        let r = two_backends();
+        let all = r.backends();
+        r.apply_probe_outcome("a:1", true, Some("boot1@100"));
+        assert!(r.drain_if_instance("a:1", Some("boot1@100")));
+        // Backend goes unhealthy and misses a topology snapshot (stamping absent_since).
+        r.apply_probe_outcome("a:1", false, None);
+        r.apply_probe_outcome("a:1", false, None);
+        r.set_backends(vec![all[1].clone()]);
+        assert!(r.drain_state.lock().is_ok_and(|ds| {
+            ds.drains["a:1"].unhealthy && ds.drains["a:1"].absent_since.is_some()
+        }));
+        // Once `DIRECT_INSTANCE_GUARD_TTL` expires (`t = 100 -> 200`), topology
+        // sees `boot2@200` while `a:1` is still marked unhealthy.
+        if let Ok(mut ds) = r.drain_state.lock()
+            && let Some(rec) = ds.instances.get_mut("a:1")
+            && let Some(expired) = Instant::now().checked_sub(DIRECT_INSTANCE_GUARD_TTL)
+        {
+            rec.direct_at = expired;
+        }
+        let tgen = r.next_topology_gen();
+        let igen = r.next_instance_gen();
+        r.set_backends_with_gen_and_inst(
+            all.clone(),
+            &[("a:1".to_owned(), "boot2@200".to_owned())],
+            tgen,
+            igen,
+        );
+        // Simulate missing snapshot again so `absent_since` is stamped, then
+        // issue an unguarded `drain("a:1")` while `d.unhealthy == true`.
+        r.set_backends(vec![all[1].clone()]);
+        assert_eq!(
+            r.drain_if_instance_checked("a:1", None),
+            DrainResult::Drained
+        );
+        assert!(r.drain_state.lock().is_ok_and(|ds| {
+            let d = &ds.drains["a:1"];
+            d.absent_since.is_none() && d.target == Some(DrainTarget::ManualOnly)
+        }));
+        // A healthy probe for `boot2@200` must NOT clear the operator's fresh drain.
+        r.set_backends(all);
+        r.apply_probe_outcome("a:1", true, Some("boot2@200"));
+        assert!(
+            r.is_draining("a:1"),
+            "healthy probe for boot2@200 cleared unguarded drain issued while unhealthy"
+        );
+        r.resume("a:1");
+        assert!(!r.is_draining("a:1"));
+    }
+
+    #[test]
+    fn unregistered_drain_cap_lazy_prunes_expired_and_never_blocks_registered_backends() {
+        let r = two_backends();
+        for i in 0..MAX_UNREGISTERED_DRAINS {
+            let addr = format!("10.99.{}.{}:4000", i / 250, (i % 250) + 1);
+            assert_eq!(
+                r.drain_if_instance_checked(&addr, None),
+                DrainResult::Drained,
+                "failed at {i}"
+            );
+        }
+        // Exceeding cap for a brand-new unregistered address fails with CapacityExceeded.
+        assert_eq!(
+            r.drain_if_instance_checked("10.100.0.1:4000", None),
+            DrainResult::CapacityExceeded
+        );
+        // Re-draining an existing unregistered address still succeeds.
+        assert_eq!(
+            r.drain_if_instance_checked("10.99.0.1:4000", None),
+            DrainResult::Drained
+        );
+        // Draining a registered backend still succeeds even when unregistered cap is full.
+        assert_eq!(
+            r.drain_if_instance_checked("a:1", None),
+            DrainResult::Drained
+        );
+        // `backends_json` handles >256 entries cleanly and computes snapshot `draining`.
+        let list = r.backends_json();
+        let arr: &[Json] = list.as_array().map_or(&[], Vec::as_slice);
+        assert_eq!(arr.len(), MAX_UNREGISTERED_DRAINS + 2);
+        assert!(
+            arr.iter()
+                .any(|v| v["addr"] == "a:1" && v["draining"] == true && v["registered"] == true)
+        );
+        assert!(
+            arr.iter()
+                .any(|v| v["addr"] == "b:1" && v["draining"] == false && v["registered"] == true)
+        );
+
+        // Expire one unregistered entry's `absent_since`: lazy prune frees a slot.
+        if let Ok(mut ds) = r.drain_state.lock()
+            && let Some(d) = ds.drains.get_mut("10.99.0.1:4000")
+        {
+            d.absent_since =
+                Instant::now().checked_sub(DRAIN_INTENT_RETENTION + Duration::from_secs(1));
+        }
+        assert_eq!(
+            r.drain_if_instance_checked("10.100.0.1:4000", None),
+            DrainResult::Drained
+        );
+        assert!(!r.is_marked_draining("10.99.0.1:4000"));
+
+        // R5-P2-03: Even when lazy pruning removes 1 expired active drain out of
+        // `MAX_UNREGISTERED_DRAINS + 1` unregistered drains (so `CapacityExceeded`
+        // is still returned), `drain_epoch` MUST bump!
+        r.set_backends_for_test(&["10.200.0.1:4000", "b:1"]);
+        assert_eq!(
+            r.drain_if_instance_checked("10.200.0.1:4000", None),
+            DrainResult::Drained
+        );
+        r.set_backends_for_test(&["b:1"]);
+        if let Ok(mut ds) = r.drain_state.lock()
+            && let Some(d) = ds.drains.get_mut("10.200.0.1:4000")
+        {
+            d.absent_since =
+                Instant::now().checked_sub(DRAIN_INTENT_RETENTION + Duration::from_secs(1));
+        }
+        let mut rx = r.subscribe_drain();
+        let before_epoch = *rx.borrow_and_update();
+        assert_eq!(
+            r.drain_if_instance_checked("10.201.0.1:4000", None),
+            DrainResult::CapacityExceeded
+        );
+        assert!(!r.is_marked_draining("10.200.0.1:4000"));
+        assert!(
+            *rx.borrow() > before_epoch,
+            "lazy prune on CapacityExceeded early return must bump drain_epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn info_all_deduplicates_etcd_lease_overlap_and_canonicalizes_hosts() -> io::Result<()> {
+        // POC_2A: During TiDB's 45s etcd lease overlap after OOM/kill -9,
+        // `all_servers_info` contains both the dead lease (`aaaa-old`, sorts first!)
+        // and the live lease (`zzzz-new`, higher `start_timestamp`) for the same
+        // canonical `sql_addr` (even across non-canonical IPv6 spellings).
+        let overlap_json = json!({
+            "all_servers_info": {
+                "aaaa-old": {
+                    "ddl_id": "aaaa-old",
+                    "ip": "FD00:0:0:0:0:0:0:1",
+                    "listening_port": 4000,
+                    "status_port": 10080,
+                    "start_timestamp": 1000,
+                    "labels": { STORE_ID_LABEL: "1" }
+                },
+                "zzzz-new": {
+                    "ddl_id": "zzzz-new",
+                    "ip": "fd00::1",
+                    "listening_port": 4000,
+                    "status_port": 10080,
+                    "start_timestamp": 1005,
+                    "labels": { STORE_ID_LABEL: "1" }
+                }
+            }
+        });
+        let body_str = overlap_json.to_string();
+        let seed = mock_http_server(Arc::new(move |_| body_str.clone())).await?;
+        let r = Router::new(vec![seed], vec![]);
+        r.refresh_backends().await?;
+
+        let backends = r.backends();
+        assert_eq!(
+            backends.len(),
+            1,
+            "expected 1 deduplicated backend: {backends:?}"
+        );
+        assert_eq!(backends[0].sql_addr, "[fd00::1]:4000");
+        assert_eq!(
+            r.observed_instance("[fd00::1]:4000").as_deref(),
+            Some("zzzz-new@1005")
+        );
+
+        // Equal `start_timestamp` tie-breaking: prefers matching direct-probe `inst`
+        // if present, else deterministic higher `ddl_id`.
+        let r_tie = Router::new(vec![], vec![]);
+        let same_ts_json = json!({
+            "all_servers_info": {
+                "aaaa-first": {
+                    "ddl_id": "aaaa-first",
+                    "ip": "10.0.0.1",
+                    "listening_port": 4000,
+                    "status_port": 10080,
+                    "start_timestamp": 2000
+                },
+                "mmmm-second": {
+                    "ddl_id": "mmmm-second",
+                    "ip": "10.0.0.1",
+                    "listening_port": 4000,
+                    "status_port": 10080,
+                    "start_timestamp": 2000
+                }
+            }
+        });
+        let (_, insts_no_direct) = r_tie.parse_info_all_servers(&same_ts_json);
+        assert_eq!(
+            insts_no_direct,
+            vec![("10.0.0.1:4000".to_owned(), "mmmm-second@2000".to_owned())]
+        );
+
+        r_tie.record_observed_instance("10.0.0.1:4000", "aaaa-first@2000");
+        let (_, insts_with_direct) = r_tie.parse_info_all_servers(&same_ts_json);
+        assert_eq!(
+            insts_with_direct,
+            vec![("10.0.0.1:4000".to_owned(), "aaaa-first@2000".to_owned())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn same_second_restart_direct_probe_blocks_lagging_info_all_while_clock_skew_pod_replacement_updates()
+     {
+        let r = two_backends();
+        let all = r.backends();
+
+        // POC_2B: Same-second restart! Direct `/info` observes `ddl-new@1000`,
+        // then a later `/info/all` from a lagging peer serves `ddl-old@1000`
+        // (same `start_timestamp == 1000`, different `ddl_id`).
+        r.apply_probe_outcome("a:1", true, Some("ddl-new@1000"));
+        assert_eq!(r.observed_instance("a:1").as_deref(), Some("ddl-new@1000"));
+
+        r.set_backends_with_gen_and_inst(
+            all.clone(),
+            &[("a:1".to_owned(), "ddl-old@1000".to_owned())],
+            r.next_topology_gen(),
+            r.next_instance_gen(),
+        );
+        assert_eq!(
+            r.observed_instance("a:1").as_deref(),
+            Some("ddl-new@1000"),
+            "same-second lagging /info/all regressed direct /info observation"
+        );
+
+        // Even after an up-to-date `/info/all` confirms `ddl-new@1000`, a subsequent
+        // lagging `/info/all` from another seed within 60s MUST STILL be rejected!
+        r.set_backends_with_gen_and_inst(
+            all.clone(),
+            &[("a:1".to_owned(), "ddl-new@1000".to_owned())],
+            r.next_topology_gen(),
+            r.next_instance_gen(),
+        );
+        r.set_backends_with_gen_and_inst(
+            all,
+            &[("a:1".to_owned(), "ddl-old@1000".to_owned())],
+            r.next_topology_gen(),
+            r.next_instance_gen(),
+        );
+        assert_eq!(r.observed_instance("a:1").as_deref(), Some("ddl-new@1000"));
+
+        // POC_2C: Negative clock-skew pod replacement (`podA@1000` -> `podB@999`)!
+        // 1) Prior record came from `/info/all` (`!from_direct`): `/info/all` updates
+        //    immediately to `podB@999`, so a subsequent unscoped `drain("b:1")` binds
+        //    `Instance("podB@999")` and a healthy probe for `podB@999` NEVER auto-undrains!
+        let r2 = two_backends();
+        let all2 = r2.backends();
+        r2.set_backends_with_gen_and_inst(
+            all2.clone(),
+            &[("b:1".to_owned(), "podA@1000".to_owned())],
+            r2.next_topology_gen(),
+            r2.next_instance_gen(),
+        );
+        assert_eq!(r2.observed_instance("b:1").as_deref(), Some("podA@1000"));
+
+        r2.set_backends_with_gen_and_inst(
+            all2,
+            &[("b:1".to_owned(), "podB@999".to_owned())],
+            r2.next_topology_gen(),
+            r2.next_instance_gen(),
+        );
+        assert_eq!(
+            r2.observed_instance("b:1").as_deref(),
+            Some("podB@999"),
+            "/info/all must accept negative clock-skew replacement podB@999"
+        );
+        r2.drain("b:1");
+        r2.apply_probe_outcome("b:1", true, Some("podB@999"));
+        assert!(
+            r2.is_draining("b:1"),
+            "negative clock-skew replacement podB@999 suffered false 2s auto-undrain!"
+        );
+
+        // 2) Even if `podA@1000` was originally observed via direct `/info`, once
+        //    `DIRECT_INSTANCE_GUARD_TTL` (60s) elapses, `/info/all` accepts `podB@999`.
+        let t0 = Instant::now();
+        let mut ds = DrainState::default();
+        assert!(ds.update_instance_at("x:1", "podA@1000", 1, false, t0));
+        assert!(!ds.update_instance_at("x:1", "podB@999", 2, true, t0 + Duration::from_secs(10)));
+        assert!(ds.update_instance_at("x:1", "podB@999", 3, true, t0 + DIRECT_INSTANCE_GUARD_TTL));
+        assert_eq!(ds.instances["x:1"].id, "podB@999");
+    }
+
+    #[tokio::test]
+    async fn probe_backends_bounded_slow_info_at_round_deadline_keeps_status_healthy()
+    -> io::Result<()> {
+        // POC_2D / R5-P2-01: `/status` returns `200 OK` (`{}`) in 5ms while `/info`
+        // hangs past `round_deadline`. Even when `round_deadline` aborts the in-flight
+        // probe task after `probe_timeout`, `status_ok` was already recorded so the
+        // backend MUST remain `healthy == true` (`!d.unhealthy`, `failures == 0`).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let status_addr = listener.local_addr()?.to_string();
+        let srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /info ") {
+                    // Hang `/info` past both `probe_timeout` and `round_deadline`.
+                    held.push(s);
+                } else {
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let r = Router::new(vec![], vec![]);
+        r.set_backends(vec![Backend {
+            sql_addr: "a:1".to_owned(),
+            status_addr,
+            store_id: 1,
+        }]);
+        // Seed 1 prior transient failure + active operator drain (so `/info` fallback runs).
+        r.apply_probe_outcome("a:1", false, None);
+        r.drain("a:1");
+
+        for round in 1..=4 {
+            r.probe_backends_bounded(Duration::from_millis(60), Duration::from_millis(60), 1)
+                .await;
+            let healthy = r.backends_json()[0]["healthy"].as_bool();
+            assert_eq!(
+                healthy,
+                Some(true),
+                "slow /info at round_deadline falsely marked /status-healthy backend unhealthy in round {round}"
+            );
+            assert!(
+                r.drain_state
+                    .lock()
+                    .is_ok_and(|ds| ds.drains["a:1"].failures == 0 && !ds.drains["a:1"].unhealthy)
+            );
+        }
+        srv.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn unscoped_drain_while_unhealthy_with_known_boot_auto_settles_on_replacement_boot() {
+        // R5-P1-10 (Scenario B): Pod-0 (`boot1@100`) goes unhealthy (`500` x2)
+        // before `preStop` runs, and `preStop`'s local `:10080/info` times out so
+        // it falls back to unscoped `POST /api/backends/drain?addr=a:1`.
+        let r = two_backends();
+        r.record_observed_instance("a:1", "boot1@100");
+        r.apply_probe_outcome("a:1", false, None);
+        r.apply_probe_outcome("a:1", false, None);
+        assert!(r.is_draining("a:1"));
+
+        assert_eq!(
+            r.drain_if_instance_checked("a:1", None),
+            DrainResult::Drained
+        );
+        assert!(r.drain_state.lock().is_ok_and(|ds| {
+            ds.drains["a:1"].target == Some(DrainTarget::Instance("boot1@100".to_owned()))
+        }));
+
+        // Health flap on the same boot `boot1@100` (or unknown `{}`) MUST stay drained.
+        r.apply_probe_outcome("a:1", true, None);
+        assert!(r.is_draining("a:1"));
+        r.apply_probe_outcome("a:1", true, Some("boot1@100"));
+        assert!(r.is_draining("a:1"));
+
+        // Replacement Pod-0 boots as `boot2@200`: auto-clears the drain even if
+        // this TiProxy pod missed `postStart`'s `resume`!
+        r.apply_probe_outcome("a:1", true, Some("boot2@200"));
+        assert!(
+            !r.is_draining("a:1"),
+            "Scenario B unscoped drain while unhealthy failed to auto-settle on replacement boot2@200"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn skew_plus_overlap_preserves_fresh_direct_identity_and_unscoped_drain() -> io::Result<()>
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let status_port = listener.local_addr()?.port();
+        let seed_addr = format!("127.0.0.1:{status_port}");
+        let status_healthy = Arc::new(AtomicBool::new(true));
+        let phase = Arc::new(AtomicU64::new(0));
+        let info_body = Arc::new(Mutex::new(
+            json!({"ddl_id": "live", "start_timestamp": 999}).to_string(),
+        ));
+        let healthy_srv = Arc::clone(&status_healthy);
+        let phase_srv = Arc::clone(&phase);
+        let info_srv = Arc::clone(&info_body);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let healthy_srv = Arc::clone(&healthy_srv);
+                let phase_srv = Arc::clone(&phase_srv);
+                let info_srv = Arc::clone(&info_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 512];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 4096 {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req = String::from_utf8_lossy(&buf);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (code, body) = match path {
+                        "/status" if healthy_srv.load(Ordering::Acquire) => {
+                            ("200 OK", "{}".to_owned())
+                        }
+                        "/info" if healthy_srv.load(Ordering::Acquire) => {
+                            let b = info_srv.lock().map(|g| g.clone()).unwrap_or_default();
+                            ("200 OK", b)
+                        }
+                        "/status" | "/info" => ("500 Internal Server Error", "down".to_owned()),
+                        "/info/all" => {
+                            let body = match phase_srv.load(Ordering::Acquire) {
+                                0 => json!({
+                                    "all_servers_info": {
+                                        "live": {
+                                            "ddl_id": "live", "ip": "127.0.0.1",
+                                            "listening_port": 4000, "status_port": status_port,
+                                            "start_timestamp": 999, "labels": { STORE_ID_LABEL: "2" }
+                                        }
+                                    }
+                                }),
+                                1 => json!({
+                                    "all_servers_info": {
+                                        "aaaa-old": {
+                                            "ddl_id": "old", "ip": "127.0.0.1",
+                                            "listening_port": 4000, "status_port": 10080,
+                                            "start_timestamp": 1000, "labels": { STORE_ID_LABEL: "1" }
+                                        },
+                                        "zzzz-live": {
+                                            "ddl_id": "live", "ip": "127.0.0.1",
+                                            "listening_port": 4000, "status_port": status_port,
+                                            "start_timestamp": 999, "labels": { STORE_ID_LABEL: "2" }
+                                        }
+                                    }
+                                }),
+                                _ => json!({
+                                    "all_servers_info": {
+                                        "aaaa-old": {
+                                            "ddl_id": "old", "ip": "127.0.0.1",
+                                            "listening_port": 4000, "status_port": 10080,
+                                            "start_timestamp": 1000, "labels": { STORE_ID_LABEL: "1" }
+                                        }
+                                    }
+                                }),
+                            };
+                            ("200 OK", body.to_string())
+                        }
+                        _ => ("404 Not Found", "{}".to_owned()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let r = Router::new(vec![seed_addr.clone()], vec![]);
+        r.refresh_backends().await?;
+        r.drain("127.0.0.1:4000");
+        r.probe_backends().await;
+        assert_eq!(
+            r.observed_instance("127.0.0.1:4000").as_deref(),
+            Some("live@999")
+        );
+        r.resume("127.0.0.1:4000");
+
+        // Both overlap (`old@1000` + `live@999`) and lagging single-entry (`old@1000`,
+        // caught by re-verifying `known_status/info`) preserve `live@999` + `store_id = 2`.
+        for ph in [1, 2] {
+            phase.store(ph, Ordering::Release);
+            r.refresh_backends().await?;
+            let snap = &r.backends_json()[0];
+            assert_eq!(snap["instance_id"].as_str(), Some("live@999"), "phase={ph}");
+            assert_eq!(snap["store_id"].as_u64(), Some(2), "phase={ph}");
+            assert_eq!(
+                snap["status_addr"].as_str(),
+                Some(seed_addr.as_str()),
+                "phase={ph}"
+            );
+        }
+
+        // Backend goes unhealthy (`/status` AND `/info` both 500) during overlap (`phase = 1`)
+        // -> `parse_info_all_servers` still keeps `live@999` -> unscoped drain binds `live@999`
+        // -> health recovery on the same boot `live@999` MUST remain drained!
+        phase.store(1, Ordering::Release);
+        status_healthy.store(false, Ordering::Release);
+        r.probe_backends().await;
+        r.probe_backends().await;
+        r.refresh_backends().await?;
+        r.drain("127.0.0.1:4000");
+        assert_eq!(
+            r.backends_json()[0]["drain_instance"].as_str(),
+            Some("live@999")
+        );
+
+        status_healthy.store(true, Ordering::Release);
+        r.probe_backends().await;
+        let recovered = &r.backends_json()[0];
+        assert_eq!(recovered["healthy"].as_bool(), Some(true));
+        assert_eq!(recovered["draining"].as_bool(), Some(true));
+        assert_eq!(recovered["drain_requested"].as_bool(), Some(true));
+        assert_eq!(recovered["instance_id"].as_str(), Some("live@999"));
+
+        // Genuinely replaced boot on direct `/info` (even with `-1s` clock skew) settles drain.
+        if let Ok(mut g) = info_body.lock() {
+            *g = json!({"ddl_id": "replacement", "start_timestamp": 998}).to_string();
+        }
+        r.probe_backends().await;
+        assert!(!r.is_draining("127.0.0.1:4000"));
+        assert_eq!(
+            r.observed_instance("127.0.0.1:4000").as_deref(),
+            Some("replacement@998")
+        );
+
+        // Expired direct records (`>= DIRECT_INSTANCE_GUARD_TTL`) no longer override `start_ts`.
+        if let Ok(mut ds) = r.drain_state.lock()
+            && let Some(rec) = ds.instances.get_mut("127.0.0.1:4000")
+            && let Some(expired) = Instant::now().checked_sub(DIRECT_INSTANCE_GUARD_TTL)
+        {
+            rec.id = "live@999".to_owned();
+            rec.direct_at = expired;
+        }
+        status_healthy.store(false, Ordering::Release);
+        phase.store(1, Ordering::Release);
+        r.refresh_backends().await?;
+        assert_eq!(
+            r.observed_instance("127.0.0.1:4000").as_deref(),
+            Some("old@1000")
+        );
+        srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn same_second_guard_covers_route_tuple() -> io::Result<()> {
+        let meta = json!({
+            "id": 77,
+            "pk_is_handle": true,
+            "cols": [{"name": {"L": "id"}, "offset": 0, "type": {"Tp": 8, "Flag": 2}}]
+        });
+        let stale_inst = Arc::new(Mutex::new(("old", 1000_u64, "1")));
+        let stale_srv = Arc::clone(&stale_inst);
+        let live_info = mock_http_server(Arc::new(move |path| {
+            if path == "/info" {
+                return json!({"ddl_id": "live", "start_timestamp": 1000}).to_string();
+            }
+            let (ddl, ts, sid) = stale_srv.lock().map(|g| *g).unwrap_or(("old", 1000, "1"));
+            json!({
+                "all_servers_info": {
+                    "entry": {
+                        "ddl_id": ddl, "ip": "127.0.0.1",
+                        "listening_port": 4000, "status_port": 10080,
+                        "start_timestamp": ts, "labels": { STORE_ID_LABEL: sid }
+                    }
+                }
+            })
+            .to_string()
+        }))
+        .await?;
+
+        let r = Router::new(vec![live_info.clone()], vec![]);
+        r.seed_table_for_test(&[("127.0.0.1:4000", 2)], "app", "t", &meta, &[2])?;
+        r.apply_probe_outcome("127.0.0.1:4000", true, Some("live@1000"));
+
+        // 1. Seeded table route (`status_addr == ""`, `store_id == 2`): same-second (`old@1000`)
+        //    and older (`old@999`) lagging `/info/all` carrying `store_id = 1` preserve `store_id = 2`.
+        for ts in [1000_u64, 999] {
+            if let Ok(mut g) = stale_inst.lock() {
+                *g = ("old", ts, "1");
+            }
+            r.refresh_backends().await?;
+            let snap = &r.backends_json()[0];
+            assert_eq!(snap["instance_id"].as_str(), Some("live@1000"), "ts={ts}");
+            assert_eq!(snap["store_id"].as_u64(), Some(2), "ts={ts}");
+            let (routed, reason) = r.route_statement(
+                Some("app"),
+                (None, "t"),
+                &[],
+                &[("id", RouteVal::Int(42))],
+                &[],
+            );
+            assert_eq!(
+                (routed.as_deref(), reason),
+                (Some("127.0.0.1:4000"), Reason::Point),
+                "ts={ts}"
+            );
+        }
+
+        // 2. Registered live `status_addr`: even a clock-skewed `old@1005` (`store_id = 1`)
+        //    is caught by re-verifying `live_info/info` and preserves `(status_addr, store_id = 2)`.
+        r.set_backends_with_gen_and_inst(
+            vec![Backend {
+                sql_addr: "127.0.0.1:4000".to_owned(),
+                status_addr: live_info.clone(),
+                store_id: 2,
+            }],
+            &[("127.0.0.1:4000".to_owned(), "live@1000".to_owned())],
+            r.next_topology_gen(),
+            r.next_instance_gen(),
+        );
+        if let Ok(mut g) = stale_inst.lock() {
+            *g = ("old", 1005, "1");
+        }
+        r.refresh_backends().await?;
+        let snap = &r.backends_json()[0];
+        assert_eq!(snap["instance_id"].as_str(), Some("live@1000"));
+        assert_eq!(snap["store_id"].as_u64(), Some(2));
+        assert_eq!(snap["status_addr"].as_str(), Some(live_info.as_str()));
+        assert_eq!(
+            r.route_statement(
+                Some("app"),
+                (None, "t"),
+                &[],
+                &[("id", RouteVal::Int(42))],
+                &[],
+            ),
+            (Some("127.0.0.1:4000".to_owned()), Reason::Point)
+        );
+
+        // 3. Same-instance `/info/all` update (`live@1000` -> `store_id = 3`) applies cleanly,
+        //    and compute-only (`store_id == 0`) backends are not polluted by stale `store_id = 1`.
+        if let Ok(mut g) = stale_inst.lock() {
+            *g = ("live", 1000, "3");
+        }
+        r.refresh_backends().await?;
+        assert_eq!(r.backends_json()[0]["store_id"].as_u64(), Some(3));
+
+        r.set_backends_with_gen_and_inst(
+            vec![Backend {
+                sql_addr: "127.0.0.1:4000".to_owned(),
+                status_addr: live_info.clone(),
+                store_id: 0,
+            }],
+            &[("127.0.0.1:4000".to_owned(), "live@1000".to_owned())],
+            r.next_topology_gen(),
+            r.next_instance_gen(),
+        );
+        if let Ok(mut g) = stale_inst.lock() {
+            *g = ("old", 1000, "1");
+        }
+        r.refresh_backends().await?;
+        let snap = &r.backends_json()[0];
+        assert_eq!(snap["status_addr"].as_str(), Some(live_info.as_str()));
+        assert_eq!(snap["store_id"].as_u64(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_view_during_recheck_gap_preserves_direct_identity_and_route() {
+        for (mode, ts, direct_ok, overlap) in [
+            ("same-second", 999_u64, false, false),
+            ("both-leases", 1000, false, true),
+            ("rechecked", 1000, true, false),
+            ("missing-recheck", 1000, false, false),
+        ] {
+            let r = Router::new(vec![], vec![]);
+            let addr = "127.0.0.1:4000";
+            let live = "live@999";
+            r.set_backends_with_gen_and_inst(
+                vec![Backend {
+                    sql_addr: addr.to_owned(),
+                    status_addr: "127.0.0.1:10080".to_owned(),
+                    store_id: 2,
+                }],
+                &[(addr.to_owned(), live.to_owned())],
+                r.next_topology_gen(),
+                r.next_instance_gen(),
+            );
+            r.apply_probe_outcome(addr, true, Some(live));
+            r.apply_probe_outcome(addr, false, None);
+            r.apply_probe_outcome(addr, false, None);
+            assert!(r.is_draining(addr));
+            let mut view = json!({
+                "all_servers_info": {
+                    "first": {
+                        "ddl_id": "old",
+                        "ip": "127.0.0.1",
+                        "listening_port": 4000,
+                        "status_port": 10080,
+                        "start_timestamp": ts,
+                        "labels": { STORE_ID_LABEL: "1" }
+                    }
+                }
+            });
+            if overlap {
+                view["all_servers_info"]["second"] = json!({
+                    "ddl_id": "live",
+                    "ip": "127.0.0.1",
+                    "listening_port": 4000,
+                    "status_port": 10080,
+                    "start_timestamp": 999,
+                    "labels": { STORE_ID_LABEL: "2" }
+                });
+            }
+            let seq = r.next_topology_gen();
+            let snap = r.next_instance_gen();
+            let probe = r.next_instance_gen();
+            if direct_ok && let Ok(mut ds) = r.drain_state.lock() {
+                ds.update_instance(addr, live, probe, false);
+            }
+            let (backends, instances) = r.parse_info_all_servers(&view);
+            r.set_backends_with_gen_and_inst(backends, &instances, seq, snap);
+            let after = r.backends_json()[0].clone();
+            assert_eq!(
+                r.drain_if_instance_checked(addr, None),
+                DrainResult::Drained
+            );
+            let bound = r.backends_json()[0]["drain_instance"].clone();
+            r.apply_probe_outcome(addr, true, Some(live));
+            assert!(
+                after["instance_id"] == live
+                    && after["store_id"] == 2
+                    && bound == live
+                    && r.is_draining(addr),
+                "{mode}: after={after}, bound={bound}"
+            );
+            // Control: genuine replacement boot still auto-clears the drain.
+            r.apply_probe_outcome(addr, true, Some("replacement@998"));
+            assert!(!r.is_draining(addr), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_with_missing_recheck_identity_preserves_direct_identity_and_drain()
+    -> io::Result<()> {
+        for confirm in [true, false] {
+            let checks = Arc::new(AtomicU64::new(0));
+            let c = Arc::clone(&checks);
+            let srv = mock_http_server(Arc::new(move |path| {
+                if path == "/info" {
+                    c.fetch_add(1, Ordering::Relaxed);
+                    return if confirm {
+                        json!({"ddl_id": "live", "start_timestamp": 999}).to_string()
+                    } else {
+                        json!({}).to_string()
+                    };
+                }
+                json!({
+                    "all_servers_info": {
+                        "stale": {
+                            "ddl_id": "old",
+                            "ip": "127.0.0.1",
+                            "listening_port": 4000,
+                            "status_port": 10080,
+                            "start_timestamp": 1000,
+                            "labels": { STORE_ID_LABEL: "1" }
+                        }
+                    }
+                })
+                .to_string()
+            }))
+            .await?;
+            let r = Router::new(vec![srv.clone()], vec![]);
+            let addr = "127.0.0.1:4000";
+            r.set_backends_with_gen_and_inst(
+                vec![Backend {
+                    sql_addr: addr.to_owned(),
+                    status_addr: srv.clone(),
+                    store_id: 2,
+                }],
+                &[(addr.to_owned(), "live@999".to_owned())],
+                r.next_topology_gen(),
+                r.next_instance_gen(),
+            );
+            r.apply_probe_outcome(addr, true, Some("live@999"));
+            for _ in 0..2 {
+                r.apply_probe_outcome(addr, false, None);
+            }
+            r.refresh_backends().await?;
+            assert_eq!(checks.load(Ordering::Relaxed), 1);
+            let snap = r.backends_json()[0].clone();
+            assert_eq!(
+                r.drain_if_instance_checked(addr, None),
+                DrainResult::Drained
+            );
+            let bound = r.backends_json()[0]["drain_instance"].clone();
+            r.apply_probe_outcome(addr, true, Some("live@999"));
+            assert!(
+                snap["instance_id"] == "live@999"
+                    && snap["store_id"] == 2
+                    && bound == "live@999"
+                    && r.is_draining(addr),
+                "confirm={confirm}: snap={snap}, bound={bound}"
+            );
+            // Control: genuine replacement boot still auto-clears the drain.
+            r.apply_probe_outcome(addr, true, Some("replacement@1005"));
+            assert!(!r.is_draining(addr), "confirm={confirm}");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn check_transient_omission_case(
+        omit: bool,
+        already_drained: bool,
+        stale: bool,
+    ) -> io::Result<()> {
+        let phase = Arc::new(AtomicU64::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let checks = Arc::new(AtomicU64::new(0));
+        let check = Arc::clone(&checks);
+        let port = Arc::new(AtomicU64::new(0));
+        let status_port = Arc::clone(&port);
+        let server = mock_http_server(Arc::new(move |path| {
+            if path == "/info" {
+                if phase_srv.load(Ordering::Relaxed) == 0 {
+                    return json!({"ddl_id": "live", "start_timestamp": 999}).to_string();
+                }
+                check.fetch_add(1, Ordering::Relaxed);
+                return "{}".to_owned();
+            }
+            let p = phase_srv.load(Ordering::Relaxed);
+            let mut v = json!({
+                "all_servers_info": {
+                    "other": {
+                        "ddl_id": "peer",
+                        "ip": "127.0.0.1",
+                        "listening_port": 4001,
+                        "status_port": 10081,
+                        "start_timestamp": 998,
+                        "labels": { STORE_ID_LABEL: "3" }
+                    }
+                }
+            });
+            if p != 1 {
+                let (id, ts, sid) = if p == 2 && stale {
+                    ("old", 1000, "1")
+                } else {
+                    ("live", 999, "2")
+                };
+                v["all_servers_info"]["local"] = json!({
+                    "ddl_id": id,
+                    "ip": "127.0.0.1",
+                    "listening_port": 4000,
+                    "status_port": status_port.load(Ordering::Relaxed),
+                    "start_timestamp": ts,
+                    "labels": { STORE_ID_LABEL: sid }
+                });
+            }
+            v.to_string()
+        }))
+        .await?;
+        let parsed_port = server
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u64>().ok())
+            .unwrap_or(10080);
+        port.store(parsed_port, Ordering::Relaxed);
+
+        let addr = "127.0.0.1:4000";
+        let live = "live@999";
+        let r = Router::new(vec![server], vec![]);
+        let meta = json!({
+            "id": 77,
+            "pk_is_handle": true,
+            "cols": [{"name": {"L": "id"}, "offset": 0, "type": {"Tp": 8, "Flag": 2}}]
+        });
+        r.seed_table_for_test(&[(addr, 2)], "app", "t", &meta, &[2])?;
+        r.refresh_backends().await?;
+        assert!(r.refresh_observed_instance(addr).await);
+        assert_eq!(r.observed_instance(addr).as_deref(), Some(live));
+        if already_drained {
+            assert!(r.drain_if_instance(addr, Some(live)));
+        }
+        if omit {
+            phase.store(1, Ordering::Relaxed);
+            r.refresh_backends().await?;
+            assert!(!r.backends().iter().any(|b| b.sql_addr == addr));
+            assert_eq!(
+                r.route_statement(
+                    Some("app"),
+                    (None, "t"),
+                    &[],
+                    &[("id", RouteVal::Int(42))],
+                    &[],
+                ),
+                (None, Reason::Default)
+            );
+        }
+        assert_eq!(r.observed_instance(addr).as_deref(), Some(live));
+        phase.store(2, Ordering::Relaxed);
+        r.refresh_backends().await?;
+        assert_eq!(
+            checks.load(Ordering::Relaxed),
+            u64::from(stale),
+            "omit={omit} already_drained={already_drained} stale={stale}"
+        );
+        let snap = r.backends_json()[0].clone();
+        assert_eq!(snap["addr"], addr);
+        assert_eq!(snap["instance_id"], live);
+        assert_eq!(snap["store_id"], 2);
+        if !already_drained {
+            r.apply_probe_outcome(addr, false, None);
+            r.apply_probe_outcome(addr, false, None);
+            assert_eq!(
+                r.drain_if_instance_checked(addr, None),
+                DrainResult::Drained
+            );
+        }
+        assert_eq!(r.backends_json()[0]["drain_instance"], live);
+        r.apply_probe_outcome(addr, true, Some(live));
+        assert!(r.is_draining(addr));
+        assert!(r.resume_if_instance(addr, Some(live)));
+        assert_eq!(
+            r.route_statement(
+                Some("app"),
+                (None, "t"),
+                &[],
+                &[("id", RouteVal::Int(42))],
+                &[],
+            ),
+            (Some(addr.to_owned()), Reason::Point)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn transient_topology_omission_preserves_direct_identity_route_and_drain()
+    -> io::Result<()> {
+        for already_drained in [false, true] {
+            for (omit, stale) in [(false, true), (true, false), (true, true)] {
+                check_transient_omission_case(omit, already_drained, stale).await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn genuine_replacement_after_transient_omission_updates_route_and_settles_drain()
+    -> io::Result<()> {
+        let phase = Arc::new(AtomicU64::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let checks = Arc::new(AtomicU64::new(0));
+        let check = Arc::clone(&checks);
+        let port = Arc::new(AtomicU64::new(0));
+        let status_port = Arc::clone(&port);
+        let server = mock_http_server(Arc::new(move |path| {
+            let p = phase_srv.load(Ordering::Relaxed);
+            if path == "/status" {
+                return "{}".to_owned();
+            }
+            if path == "/info" {
+                if p == 0 {
+                    return json!({"ddl_id": "live", "start_timestamp": 999}).to_string();
+                }
+                check.fetch_add(1, Ordering::Relaxed);
+                return json!({"ddl_id": "new", "start_timestamp": 998}).to_string();
+            }
+            let mut v = json!({
+                "all_servers_info": {
+                    "other": {
+                        "ddl_id": "peer",
+                        "ip": "127.0.0.1",
+                        "listening_port": 4001,
+                        "status_port": 10081,
+                        "start_timestamp": 997,
+                        "labels": { STORE_ID_LABEL: "3" }
+                    }
+                }
+            });
+            if p == 0 {
+                v["all_servers_info"]["local"] = json!({
+                    "ddl_id": "live",
+                    "ip": "127.0.0.1",
+                    "listening_port": 4000,
+                    "status_port": status_port.load(Ordering::Relaxed),
+                    "start_timestamp": 999,
+                    "labels": { STORE_ID_LABEL: "2" }
+                });
+            } else if p == 2 {
+                v["all_servers_info"]["local"] = json!({
+                    "ddl_id": "new",
+                    "ip": "127.0.0.1",
+                    "listening_port": 4000,
+                    "status_port": status_port.load(Ordering::Relaxed),
+                    "start_timestamp": 998,
+                    "labels": { STORE_ID_LABEL: "4" }
+                });
+            }
+            v.to_string()
+        }))
+        .await?;
+        let parsed_port = server
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u64>().ok())
+            .unwrap_or(10080);
+        port.store(parsed_port, Ordering::Relaxed);
+
+        let addr = "127.0.0.1:4000";
+        let r = Router::new(vec![server], vec![]);
+        let meta = json!({
+            "id": 77,
+            "pk_is_handle": true,
+            "cols": [{"name": {"L": "id"}, "offset": 0, "type": {"Tp": 8, "Flag": 2}}]
+        });
+        r.seed_table_for_test(&[(addr, 2)], "app", "t", &meta, &[4])?;
+        r.refresh_backends().await?;
+        assert!(r.refresh_observed_instance(addr).await);
+        assert!(r.drain_if_instance(addr, Some("live@999")));
+
+        phase.store(1, Ordering::Relaxed);
+        r.refresh_backends().await?;
+        assert!(!r.backends().iter().any(|b| b.sql_addr == addr));
+
+        phase.store(2, Ordering::Relaxed);
+        r.refresh_backends().await?;
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+        assert_eq!(r.observed_instance(addr).as_deref(), Some("new@998"));
+        assert_eq!(r.backends_json()[0]["store_id"], 4);
+
+        r.probe_backends().await;
+        assert!(!r.is_draining(addr));
+        assert_eq!(
+            r.route_statement(
+                Some("app"),
+                (None, "t"),
+                &[],
+                &[("id", RouteVal::Int(42))],
+                &[],
+            ),
+            (Some(addr.to_owned()), Reason::Point)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn absent_idle_direct_instance_guards_expire_at_ttl_and_enforce_capacity_cap() {
+        let r = Router::new(vec![], vec![]);
+        let peer = Backend {
+            sql_addr: "peer:4000".to_owned(),
+            status_addr: "127.0.0.1:10081".to_owned(),
+            store_id: 3,
+        };
+        r.set_backends(vec![
+            Backend {
+                sql_addr: "10.0.0.1:4000".to_owned(),
+                status_addr: "127.0.0.1:10080".to_owned(),
+                store_id: 2,
+            },
+            peer.clone(),
+        ]);
+        r.record_observed_instance("10.0.0.1:4000", "live@999");
+
+        // 1. Absent, idle, undrained direct guard survives transient omission while `< 60s`,
+        //    then is freed once `DIRECT_INSTANCE_GUARD_TTL` elapses.
+        r.set_backends(vec![peer.clone()]);
+        assert_eq!(
+            r.observed_instance("10.0.0.1:4000").as_deref(),
+            Some("live@999")
+        );
+        if let Ok(mut ds) = r.drain_state.lock()
+            && let Some(rec) = ds.instances.get_mut("10.0.0.1:4000")
+            && let Some(expired) = Instant::now().checked_sub(DIRECT_INSTANCE_GUARD_TTL)
+        {
+            rec.direct_at = expired;
+        }
+        r.set_backends(vec![peer.clone()]);
+        assert_eq!(r.observed_instance("10.0.0.1:4000"), None);
+
+        // 2. Capacity bound `MAX_ABSENT_DIRECT_INSTANCE_GUARDS` evicts oldest absent-idle-undrained
+        //    entries while never evicting registered, connected, or operator-drained addresses.
+        r.record_observed_instance("peer:4000", "peer@1");
+        let conn_holder = r.conn_counter("conn:4000");
+        conn_holder.fetch_add(1, Ordering::Relaxed);
+        r.record_observed_instance("conn:4000", "conn@1");
+        r.record_observed_instance("drained:4000", "drained@1");
+        assert!(r.drain_if_instance("drained:4000", Some("drained@1")));
+
+        let base = Instant::now();
+        let extra = 16_usize;
+        if let Ok(mut ds) = r.drain_state.lock() {
+            for i in 0..(MAX_ABSENT_DIRECT_INSTANCE_GUARDS + extra) {
+                let addr = format!("10.99.{}.{}:4000", i / 256, i % 256);
+                let at = base
+                    .checked_sub(Duration::from_millis(
+                        u64::try_from(MAX_ABSENT_DIRECT_INSTANCE_GUARDS + extra - i).unwrap_or(0),
+                    ))
+                    .unwrap_or(base);
+                let gen_id = r.next_instance_gen();
+                ds.update_instance_at(&addr, &format!("inst@{i}"), gen_id, false, at);
+            }
+        }
+        r.set_backends(vec![peer]);
+        for i in 0..extra {
+            let evicted = format!("10.99.{}.{}:4000", i / 256, i % 256);
+            assert_eq!(r.observed_instance(&evicted), None, "i={i}");
+        }
+        for i in extra..(MAX_ABSENT_DIRECT_INSTANCE_GUARDS + extra) {
+            let kept_addr = format!("10.99.{}.{}:4000", i / 256, i % 256);
+            assert!(r.observed_instance(&kept_addr).is_some(), "i={i}");
+        }
+        assert_eq!(r.observed_instance("peer:4000").as_deref(), Some("peer@1"));
+        assert_eq!(r.observed_instance("conn:4000").as_deref(), Some("conn@1"));
+        assert_eq!(
+            r.observed_instance("drained:4000").as_deref(),
+            Some("drained@1")
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn verified_replacement_updates_store_route_before_lagging_info_all_catches_up()
+    -> io::Result<()> {
+        for (omit, replace, lag, previous) in [
+            (true, false, true, false),
+            (true, true, false, false),
+            (false, true, true, false),
+            (true, true, true, false),
+            (true, true, true, true),
+        ] {
+            let phase = Arc::new(AtomicU64::new(0));
+            let phase_srv = Arc::clone(&phase);
+            let port = Arc::new(AtomicU64::new(0));
+            let port_srv = Arc::clone(&port);
+            let calls = Arc::new(AtomicU64::new(0));
+            let direct = Arc::clone(&calls);
+            let srv = mock_http_server(Arc::new(move |path| {
+                let ph = phase_srv.load(Ordering::SeqCst);
+                let row = |id: &str, ts: u64, sid: &str| {
+                    json!({
+                        "ip": "127.0.0.1",
+                        "listening_port": 4000,
+                        "status_port": port_srv.load(Ordering::SeqCst),
+                        "ddl_id": id,
+                        "start_timestamp": ts,
+                        "labels": { STORE_ID_LABEL: sid }
+                    })
+                };
+                let live = if replace && ph >= 2 {
+                    row("next", 998, "4")
+                } else {
+                    row("live", 999, "2")
+                };
+                match path {
+                    "/info" => {
+                        direct.fetch_add(1, Ordering::SeqCst);
+                        live.to_string()
+                    }
+                    "/status" => json!({"connections": 0, "status": {}}).to_string(),
+                    _ => {
+                        let mut all = json!({"all_servers_info": {}});
+                        if ph == 1 {
+                            all["all_servers_info"]["peer"] = json!({
+                                "ip": "127.0.0.1",
+                                "listening_port": 4001,
+                                "status_port": 10081,
+                                "ddl_id": "peer",
+                                "start_timestamp": 997,
+                                "labels": { STORE_ID_LABEL: "3" }
+                            });
+                        } else if ph == 2 && lag {
+                            all["all_servers_info"]["old"] = if previous {
+                                row("live", 999, "2")
+                            } else {
+                                row("old", 1000, "1")
+                            };
+                        } else {
+                            all["all_servers_info"]["local"] = live;
+                        }
+                        all.to_string()
+                    }
+                }
+            }))
+            .await?;
+            let parsed_port = srv
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u64>().ok())
+                .unwrap_or(10080);
+            port.store(parsed_port, Ordering::SeqCst);
+
+            let addr = "127.0.0.1:4000";
+            let r = Router::new(vec![srv], vec![]);
+            let expected = if replace { 4 } else { 2 };
+            for (name, leader) in [
+                ("current", expected),
+                ("stale", if previous { 2 } else { 1 }),
+            ] {
+                let meta = json!({
+                    "id": 77 + leader,
+                    "pk_is_handle": true,
+                    "cols": [{"name": {"L": "id"}, "offset": 0, "type": {"Tp": 8, "Flag": 2}}]
+                });
+                r.seed_table_for_test(&[(addr, 2)], "app", name, &meta, &[leader])?;
+            }
+            r.refresh_backends().await?;
+            assert!(r.drain_if_instance(addr, Some("live@999")));
+            r.probe_backends().await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            if omit {
+                phase.store(1, Ordering::SeqCst);
+                r.refresh_backends().await?;
+                assert!(!r.backends().iter().any(|b| b.sql_addr == addr));
+            }
+            phase.store(2, Ordering::SeqCst);
+            r.refresh_backends().await?;
+            if previous {
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                r.probe_backends().await;
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                assert!(!r.is_draining(addr));
+                // Even BEFORE the next `/info/all` refresh, `probe_backends` already
+                // updated `store_id` to `4` so `stale` (`store 2`) never misroutes!
+                assert_eq!(r.backends_json()[0]["store_id"], 4);
+                assert_eq!(
+                    r.route_statement(
+                        Some("app"),
+                        (None, "stale"),
+                        &[],
+                        &[("id", RouteVal::Int(42))],
+                        &[],
+                    ),
+                    (None, Reason::Default)
+                );
+                r.refresh_backends().await?;
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), if previous { 3 } else { 2 });
+            let id = if replace { "next@998" } else { "live@999" };
+            assert_eq!(r.observed_instance(addr).as_deref(), Some(id));
+            r.probe_backends().await;
+            assert_eq!(r.is_draining(addr), !replace);
+            if !replace {
+                assert!(r.resume_if_instance(addr, Some(id)));
+            }
+            assert_eq!(r.backends_json()[0]["store_id"], expected);
+            assert_eq!(
+                r.route_statement(
+                    Some("app"),
+                    (None, "current"),
+                    &[],
+                    &[("id", RouteVal::Int(42))],
+                    &[],
+                ),
+                (Some(addr.to_owned()), Reason::Point)
+            );
+            assert_eq!(
+                r.route_statement(
+                    Some("app"),
+                    (None, "stale"),
+                    &[],
+                    &[("id", RouteVal::Int(42))],
+                    &[],
+                ),
+                (None, Reason::Default)
+            );
+            phase.store(3, Ordering::SeqCst);
+            r.refresh_backends().await?;
+            assert_eq!(
+                r.route_statement(
+                    Some("app"),
+                    (None, "current"),
+                    &[],
+                    &[("id", RouteVal::Int(42))],
+                    &[],
+                ),
+                (Some(addr.to_owned()), Reason::Point)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verified_replacement_without_info_labels_clears_stale_store_route_until_convergence()
+    -> io::Result<()> {
+        let phase = Arc::new(AtomicU64::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let port = Arc::new(AtomicU64::new(0));
+        let port_srv = Arc::clone(&port);
+        let srv = mock_http_server(Arc::new(move |path| {
+            let ph = phase_srv.load(Ordering::SeqCst);
+            match path {
+                "/status" => "{}".to_owned(),
+                "/info" if ph == 0 => json!({"ddl_id": "live", "start_timestamp": 999}).to_string(),
+                "/info" => json!({"ddl_id": "next", "start_timestamp": 998}).to_string(),
+                _ => {
+                    let (id, ts, sid) = match ph {
+                        0 | 1 => ("live", 999_u64, "2"),
+                        2 => ("old", 1000, "1"),
+                        _ => ("next", 998, "4"),
+                    };
+                    json!({
+                        "all_servers_info": {
+                            "local": {
+                                "ip": "127.0.0.1",
+                                "listening_port": 4000,
+                                "status_port": port_srv.load(Ordering::SeqCst),
+                                "ddl_id": id,
+                                "start_timestamp": ts,
+                                "labels": { STORE_ID_LABEL: sid }
+                            }
+                        }
+                    })
+                    .to_string()
+                }
+            }
+        }))
+        .await?;
+        let parsed_port = srv
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u64>().ok())
+            .unwrap_or(10080);
+        port.store(parsed_port, Ordering::SeqCst);
+
+        let addr = "127.0.0.1:4000";
+        let r = Router::new(vec![srv], vec![]);
+        for (name, leader) in [("s1", 1_u64), ("s2", 2), ("s4", 4)] {
+            let meta = json!({
+                "id": 90 + leader,
+                "pk_is_handle": true,
+                "cols": [{"name": {"L": "id"}, "offset": 0, "type": {"Tp": 8, "Flag": 2}}]
+            });
+            r.seed_table_for_test(&[(addr, 2)], "app", name, &meta, &[leader])?;
+        }
+        r.refresh_backends().await?;
+        assert!(r.drain_if_instance(addr, Some("live@999")));
+        r.probe_backends().await;
+
+        // Replacement `next@998` has no `"labels"` on `/info`: `probe_backends` clears
+        // drain AND disables `store_id = 2` (`store_id -> 0`), and lagging `old@1000`
+        // (`store_id = 1`) also stays `0` until `/info/all` converges to `next@998`.
+        phase.store(1, Ordering::SeqCst);
+        r.probe_backends().await;
+        assert!(!r.is_draining(addr));
+        assert_eq!(r.backends_json()[0]["store_id"], 0);
+        for tbl in ["s1", "s2", "s4"] {
+            assert_eq!(
+                r.route_statement(
+                    Some("app"),
+                    (None, tbl),
+                    &[],
+                    &[("id", RouteVal::Int(42))],
+                    &[],
+                ),
+                (None, Reason::Default),
+                "tbl={tbl}"
+            );
+        }
+
+        phase.store(2, Ordering::SeqCst);
+        r.refresh_backends().await?;
+        assert_eq!(r.backends_json()[0]["store_id"], 0);
+
+        phase.store(3, Ordering::SeqCst);
+        r.refresh_backends().await?;
+        assert_eq!(r.backends_json()[0]["store_id"], 4);
+        assert_eq!(
+            r.route_statement(
+                Some("app"),
+                (None, "s4"),
+                &[],
+                &[("id", RouteVal::Int(42))],
+                &[],
+            ),
+            (Some(addr.to_owned()), Reason::Point)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn startup_scoped_resume_rejects_same_boot_and_unscoped_drains_and_clears_prior_boot() {
+        let r = Router::new(vec![], vec![]);
+        r.set_backends(vec![Backend {
+            sql_addr: "a:1".to_owned(),
+            status_addr: String::new(),
+            store_id: 1,
+        }]);
+        r.record_observed_instance("a:1", "boot@42");
+
+        // Fail-closed when `expected_instance` is missing or empty, even when not drained.
+        assert!(!r.resume_if_instance_for_startup("a:1", None, true));
+        assert!(!r.resume_if_instance_for_startup("a:1", Some(""), true));
+        assert!(!r.resume_if_instance_for_startup("a:1", Some("   "), true));
+
+        // Idempotent no-op when backend is not operator-drained and instance matches.
+        assert!(r.resume_if_instance_for_startup("a:1", Some("boot@42"), true));
+        // Still rejects a stale boot identity even when not drained.
+        assert!(!r.resume_if_instance_for_startup("a:1", Some("boot@11"), true));
+
+        // Health-only drain (`!d.api && d.unhealthy`): startup resume is an idempotent no-op
+        // that does NOT clear `d.unhealthy`.
+        r.update_drain("a:1", |d| {
+            d.unhealthy = true;
+            d.failures = PROBE_FAILURES;
+        });
+        assert!(r.resume_if_instance_for_startup("a:1", Some("boot@42"), true));
+        assert!(r.is_draining("a:1"));
+        assert_eq!(r.backends_json()[0]["drain_requested"], false);
+        assert_eq!(r.backends_json()[0]["healthy"], false);
+        r.update_drain("a:1", |d| {
+            d.unhealthy = false;
+            d.failures = 0;
+        });
+        assert!(!r.is_draining("a:1"));
+
+        // 1. Same-instance `preStop` drain (`boot@42`) + delayed `postStart` startup resume
+        //    (`boot@42`) MUST NOT reopen `a:1`.
+        assert!(r.drain_if_instance("a:1", Some("boot@42")));
+        assert!(!r.resume_if_instance_for_startup("a:1", Some("boot@42"), true));
+        assert!(r.is_draining("a:1"));
+        let entry = &r.backends_json()[0];
+        assert_eq!(entry["draining"], true);
+        assert_eq!(entry["drain_requested"], true);
+        assert_eq!(entry["drain_instance"], "boot@42");
+        // Manual resume (`startup_only = false`) for `boot@42` STILL clears it.
+        assert!(r.resume_if_instance("a:1", Some("boot@42")));
+        assert!(!r.is_draining("a:1"));
+
+        // 2. Unscoped `PendingCurrent` drain MUST NOT be cleared by startup resume.
+        let r_pending = Router::new(vec![], vec![]);
+        r_pending.set_backends(vec![Backend {
+            sql_addr: "a:1".to_owned(),
+            status_addr: String::new(),
+            store_id: 1,
+        }]);
+        r_pending.drain("a:1");
+        r_pending.record_observed_instance("a:1", "boot@42");
+        assert!(!r_pending.resume_if_instance_for_startup("a:1", Some("boot@42"), true));
+        assert!(r_pending.is_draining("a:1"));
+        assert_eq!(r_pending.backends_json()[0]["drain_requested"], true);
+        assert!(r_pending.resume_if_instance("a:1", Some("boot@42")));
+        assert!(!r_pending.is_draining("a:1"));
+
+        // 3. Unscoped `ManualOnly` drain MUST NOT be cleared by startup resume.
+        let r_manual = Router::new(vec![], vec![]);
+        r_manual.set_backends(vec![Backend {
+            sql_addr: "a:1".to_owned(),
+            status_addr: String::new(),
+            store_id: 1,
+        }]);
+        r_manual.update_drain("a:1", |d| {
+            d.unhealthy = true;
+            d.failures = PROBE_FAILURES;
+        });
+        r_manual.drain("a:1");
+        r_manual.update_drain("a:1", |d| {
+            d.unhealthy = false;
+            d.failures = 0;
+        });
+        r_manual.record_observed_instance("a:1", "boot@42");
+        assert!(!r_manual.resume_if_instance_for_startup("a:1", Some("boot@42"), true));
+        assert!(r_manual.is_draining("a:1"));
+        assert_eq!(r_manual.backends_json()[0]["drain_requested"], true);
+        assert!(r_manual.resume_if_instance("a:1", Some("boot@42")));
+        assert!(!r_manual.is_draining("a:1"));
+
+        // 4. Prior-boot drain (`boot@11`):
+        //    - Rejected before replacement `boot@42` is observed.
+        //    - Cleared once replacement `boot@42` is observed.
+        let r_prior = Router::new(vec![], vec![]);
+        r_prior.set_backends(vec![Backend {
+            sql_addr: "a:1".to_owned(),
+            status_addr: String::new(),
+            store_id: 1,
+        }]);
+        assert!(r_prior.drain_if_instance("a:1", Some("boot@11")));
+        assert!(!r_prior.resume_if_instance_for_startup("a:1", Some("boot@42"), true));
+        assert!(r_prior.is_draining("a:1"));
+        r_prior.record_observed_instance("a:1", "boot@11");
+        assert!(!r_prior.resume_if_instance_for_startup("a:1", Some("boot@42"), true));
+        assert!(r_prior.is_draining("a:1"));
+        r_prior.record_observed_instance("a:1", "boot@42");
+        assert!(r_prior.resume_if_instance_for_startup("a:1", Some("boot@42"), true));
+        assert!(!r_prior.is_draining("a:1"));
+        assert_eq!(r_prior.backends_json()[0]["drain_requested"], false);
+        assert_eq!(r_prior.backends_json()[0]["draining"], false);
+    }
+
+    #[test]
+    fn manual_only_drain_via_with_manual_ignores_cached_boot_survives_probes_and_rejects_startup_resume()
+     {
+        let r = two_backends();
+        r.record_observed_instance("a:1", "boot@11");
+
+        // Combining `manual_only = true` with `expected_instance.is_some()` is rejected cleanly.
+        assert_eq!(
+            r.drain_if_instance_with_manual("a:1", Some("boot@11"), true),
+            DrainResult::Conflict
+        );
+        assert!(!r.is_draining("a:1"));
+
+        // Explicit manual-hold drain MUST NOT latch cached `boot@11` and bumps `generation`.
+        assert_eq!(
+            r.drain_if_instance_with_manual("a:1", None, true),
+            DrainResult::Drained
+        );
+        assert!(r.drain_state.lock().is_ok_and(|ds| {
+            let d = &ds.drains["a:1"];
+            d.api && d.target == Some(DrainTarget::ManualOnly) && d.generation == 1
+        }));
+        let entry = &r.backends_json()[0];
+        assert_eq!(entry["addr"], "a:1");
+        assert_eq!(entry["draining"], true);
+        assert_eq!(entry["drain_requested"], true);
+        assert!(entry["drain_instance"].is_null());
+
+        // 5 consecutive healthy probes after `/info` switches from `boot@11` to `boot@42`
+        // (and even another boot `boot@99`) MUST NEVER auto-clear `ManualOnly`.
+        for round in 0..5 {
+            r.apply_probe_outcome("a:1", true, Some("boot@42"));
+            assert!(
+                r.is_draining("a:1"),
+                "ManualOnly drain cleared on healthy probe round {round}"
+            );
+            let snap = &r.backends_json()[0];
+            assert_eq!(snap["healthy"], true);
+            assert_eq!(snap["draining"], true);
+            assert_eq!(snap["drain_requested"], true);
+            assert!(snap["drain_instance"].is_null());
+            assert_eq!(snap["instance_id"], "boot@42");
+        }
+        r.apply_probe_outcome("a:1", true, Some("boot@99"));
+        assert!(r.is_draining("a:1"));
+
+        // Startup-scoped resume MUST reject `ManualOnly`, while manual resume clears it.
+        assert!(!r.resume_if_instance_for_startup("a:1", Some("boot@99"), true));
+        assert!(r.is_draining("a:1"));
+        assert!(r.resume_if_instance("a:1", Some("boot@99")));
+        assert!(!r.is_draining("a:1"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stale_info_all_cannot_regress_active_drain_and_startup_resume_rejects_older_boot()
+    -> io::Result<()> {
+        assert_eq!(parse_instance_start_ts("boot@42"), Some(42));
+        assert_eq!(
+            parse_instance_start_ts("uuid@1798051345"),
+            Some(1_798_051_345)
+        );
+        assert_eq!(parse_instance_start_ts("a@b@99"), Some(99));
+        assert_eq!(parse_instance_start_ts("boot@0"), None);
+        assert_eq!(parse_instance_start_ts("boot@+42"), None);
+        assert_eq!(parse_instance_start_ts("no-timestamp"), None);
+
+        // Reproduce H2 (`live-lag-1.log`): `/info/all` first reports `boot@42` while
+        // direct `/info` is 503, `boot@42` is drained, then stale `/info/all` reports
+        // `boot@11`. Indirect discovery MUST NOT regress `ds.instances` back to `boot@11`.
+        let phase = Arc::new(AtomicU64::new(0));
+        let phase_srv = Arc::clone(&phase);
+        let port = Arc::new(AtomicU64::new(0));
+        let port_srv = Arc::clone(&port);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let srv_addr = listener.local_addr()?.to_string();
+        port.store(u64::from(listener.local_addr()?.port()), Ordering::SeqCst);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let phase_srv = Arc::clone(&phase_srv);
+                let port_srv = Arc::clone(&port_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (code, body) = if path == "/info" {
+                        ("503 Service Unavailable", "unavailable".to_owned())
+                    } else {
+                        let (ts, sid) = if phase_srv.load(Ordering::SeqCst) == 0 {
+                            (42_u64, "2")
+                        } else {
+                            (11_u64, "1")
+                        };
+                        (
+                            "200 OK",
+                            json!({
+                                "all_servers_info": {
+                                    "local": {
+                                        "ddl_id": "boot",
+                                        "ip": "127.0.0.1",
+                                        "listening_port": 4000,
+                                        "status_port": port_srv.load(Ordering::SeqCst),
+                                        "start_timestamp": ts,
+                                        "labels": { STORE_ID_LABEL: sid }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let addr = "127.0.0.1:4000";
+        let r = Router::new(vec![srv_addr], vec![]);
+        r.refresh_backends().await?;
+        assert_eq!(r.observed_instance(addr).as_deref(), Some("boot@42"));
+        assert!(r.drain_if_instance(addr, Some("boot@42")));
+
+        phase.store(1, Ordering::SeqCst);
+        r.refresh_backends().await?;
+        let snap = &r.backends_json()[0];
+        assert_eq!(
+            snap["instance_id"].as_str(),
+            Some("boot@42"),
+            "stale /info/all regressed active drain's observed instance: {snap}"
+        );
+        assert_eq!(snap["drain_instance"].as_str(), Some("boot@42"));
+        assert_eq!(snap["store_id"].as_u64(), Some(2));
+        assert!(r.is_draining(addr));
+
+        // Direct Rust `resume_if_instance_for_startup` rejects older timestamps AND
+        // unverified (`/info/all`-only, `!from_direct`) newer timestamps.
+        assert!(!r.resume_if_instance_for_startup(addr, Some("boot@11"), true));
+        let tgen = r.next_topology_gen();
+        let igen = r.next_instance_gen();
+        r.set_backends_with_gen_and_inst(
+            r.backends(),
+            &[(addr.to_owned(), "boot@99".to_owned())],
+            tgen,
+            igen,
+        );
+        assert_eq!(r.observed_instance(addr).as_deref(), Some("boot@99"));
+        assert!(
+            !r.resume_if_instance_for_startup(addr, Some("boot@99"), true),
+            "unverified /info/all identity must not clear prior-boot drain via startup resume"
+        );
+        assert!(r.is_draining(addr));
+
+        // Even if a direct observation somehow carries an older timestamp (`11 < 42`),
+        // sync `resume_if_instance_for_startup` rejects the older boot.
+        r.record_observed_instance(addr, "boot@11");
+        assert!(!r.resume_if_instance_for_startup(addr, Some("boot@11"), true));
+        assert!(r.is_draining(addr));
+
+        // Direct observation of genuine replacement `boot@99` clears `boot@42`.
+        r.record_observed_instance(addr, "boot@99");
+        assert!(r.resume_if_instance_for_startup(addr, Some("boot@99"), true));
+        assert!(!r.is_draining(addr));
+
+        srv.abort();
+        Ok(())
+    }
+
+    async fn run_probe_across_barrier<G, FutG>(
+        label: &str,
+        entered_probe: &tokio::sync::Notify,
+        release_probe: &tokio::sync::Notify,
+        probe_fut: impl Future<Output = ()> + Send + 'static,
+        while_paused: G,
+    ) -> io::Result<()>
+    where
+        G: FnOnce() -> FutG,
+        FutG: Future<Output = io::Result<()>>,
+    {
+        struct Guard<'a> {
+            release: &'a tokio::sync::Notify,
+            handle: Option<tokio::task::JoinHandle<()>>,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.release.notify_waiters();
+                if let Some(h) = self.handle.take() {
+                    h.abort();
+                }
+            }
+        }
+
+        const PHASE_TIMEOUT: Duration = Duration::from_secs(3);
+        let entered_wait = entered_probe.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
+
+        let mut guard = Guard {
+            release: release_probe,
+            handle: Some(tokio::spawn(probe_fut)),
+        };
+
+        let entered = timeout(PHASE_TIMEOUT, async {
+            let Some(handle) = guard.handle.as_mut() else {
+                unreachable!("handle always initialized");
+            };
+            tokio::select! {
+                biased;
+                res = handle => Err(res),
+                () = &mut entered_wait => Ok(()),
+            }
+        })
+        .await;
+
+        match entered {
+            Ok(Ok(())) => {}
+            Ok(Err(early)) => {
+                guard.handle = None;
+                release_probe.notify_waiters();
+                early.map_err(io::Error::other)?;
+                return Err(io::Error::other(format!(
+                    "{label}: probe task finished early before reaching /info barrier"
+                )));
+            }
+            Err(_) => {
+                release_probe.notify_waiters();
+                if let Some(h) = guard.handle.take() {
+                    h.abort();
+                    let _ = h.await;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{label}: timed out waiting for /info barrier"),
+                ));
+            }
+        }
+
+        let mid = timeout(PHASE_TIMEOUT, while_paused()).await;
+        release_probe.notify_waiters();
+        match mid {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if let Some(h) = guard.handle.take() {
+                    h.abort();
+                    let _ = h.await;
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                if let Some(h) = guard.handle.take() {
+                    h.abort();
+                    let _ = h.await;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{label}: timed out during paused action"),
+                ));
+            }
+        }
+
+        let Some(mut handle) = guard.handle.take() else {
+            unreachable!("handle still present");
+        };
+        match timeout(PHASE_TIMEOUT, &mut handle).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(io::Error::other(format!("{label}: probe join error: {e}"))),
+            Err(_) => {
+                release_probe.notify_waiters();
+                handle.abort();
+                let _ = handle.await;
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{label}: timed out waiting for probe completion"),
+                ))
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stale_inflight_health_probe_never_clears_newer_drain_or_regresses_instance_id()
+    -> io::Result<()> {
+        // I1: Reproduces all three stale in-flight health probe interleavings:
+        // (a) resume + topology omission + new `boot@42` drain,
+        // (b) `ManualOnly` -> `boot@42` rebind without resume,
+        // (c) initial discovery without identity -> resume -> new `boot@42` drain,
+        // plus (d) genuine replacement probe under the SAME drain_gen still auto-clears,
+        // and (e) monotonic `obs_floors` prevents pre-omission probe from polluting `ds.instances`.
+        let info_boot = Arc::new(Mutex::new(("boot".to_owned(), 11_u64)));
+        let next_boot_after_first = Arc::new(Mutex::new(("boot".to_owned(), 42_u64)));
+        let pause_first_info = Arc::new(AtomicBool::new(false));
+        let info_hits = Arc::new(AtomicU64::new(0));
+        let entered_probe = Arc::new(tokio::sync::Notify::new());
+        let release_probe = Arc::new(tokio::sync::Notify::new());
+
+        let boot_srv = Arc::clone(&info_boot);
+        let next_srv = Arc::clone(&next_boot_after_first);
+        let pause_srv = Arc::clone(&pause_first_info);
+        let hits_srv = Arc::clone(&info_hits);
+        let entered_srv = Arc::clone(&entered_probe);
+        let release_srv = Arc::clone(&release_probe);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let status_addr = listener.local_addr()?.to_string();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let boot = Arc::clone(&boot_srv);
+                let next_boot = Arc::clone(&next_srv);
+                let pause = Arc::clone(&pause_srv);
+                let hits = Arc::clone(&hits_srv);
+                let entered = Arc::clone(&entered_srv);
+                let release = Arc::clone(&release_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/info" {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if pause.swap(false, Ordering::SeqCst) {
+                            let (ddl, ts) = boot
+                                .lock()
+                                .map_or_else(|_| ("boot".to_owned(), 11), |g| g.clone());
+                            let released = release.notified();
+                            tokio::pin!(released);
+                            released.as_mut().enable();
+                            entered.notify_one();
+                            released.await;
+                            format!(r#"{{"ddl_id":"{ddl}","start_timestamp":{ts}}}"#)
+                        } else {
+                            let (ddl, ts) = next_boot
+                                .lock()
+                                .map_or_else(|_| ("boot".to_owned(), 42), |g| g.clone());
+                            format!(r#"{{"ddl_id":"{ddl}","start_timestamp":{ts}}}"#)
+                        }
+                    } else {
+                        "{}".to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let addr = "127.0.0.1:4000";
+        let peer = Backend {
+            sql_addr: "127.0.0.1:4001".to_owned(),
+            status_addr: String::new(),
+            store_id: 2,
+        };
+        let target_backend = Backend {
+            sql_addr: addr.to_owned(),
+            status_addr: status_addr.clone(),
+            store_id: 1,
+        };
+
+        // Case (a): resume + topology omission + new `boot@42` drain while old `boot@11` probe in flight.
+        let r = Router::new(vec![], vec![]);
+        r.set_backends_with_gen(
+            vec![target_backend.clone(), peer.clone()],
+            &[(addr.to_owned(), "boot@11".to_owned())],
+            r.next_topology_gen(),
+        );
+        r.drain(addr);
+        pause_first_info.store(true, Ordering::SeqCst);
+        let r_probe = Arc::clone(&r);
+        run_probe_across_barrier(
+            "I1 case (a) omission",
+            &entered_probe,
+            &release_probe,
+            async move { r_probe.probe_backends().await },
+            || async {
+                r.resume(addr);
+                // Omission drops `addr` from topology and clears its non-direct `ds.instances` entry.
+                r.set_backends(vec![peer.clone()]);
+                assert_eq!(r.observed_instance(addr), None);
+                assert!(r.drain_if_instance(addr, Some("boot@42")));
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(
+            r.is_draining(addr),
+            "stale boot@11 probe after omission cleared boot@42 drain"
+        );
+        assert_eq!(
+            r.observed_instance(addr),
+            None,
+            "stale boot@11 probe polluted omitted backend's observed_instance"
+        );
+        r.set_backends_with_gen(
+            vec![target_backend.clone(), peer.clone()],
+            &[(addr.to_owned(), "boot@42".to_owned())],
+            r.next_topology_gen(),
+        );
+        let snap = r
+            .backends_json()
+            .as_array()
+            .and_then(|arr| arr.iter().find(|v| v["addr"] == addr))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(snap["registered"], true);
+        assert_eq!(snap["healthy"], true);
+        assert_eq!(snap["draining"], true);
+        assert_eq!(snap["drain_requested"], true);
+        assert_eq!(snap["drain_instance"], "boot@42");
+        assert_eq!(snap["instance_id"], "boot@42");
+
+        // Case (b): `ManualOnly` -> `boot@42` rebind WITHOUT any `resume`, initial discovery had no identity.
+        let r_b = Router::new(vec![], vec![]);
+        r_b.set_backends(vec![target_backend.clone()]);
+        assert_eq!(r_b.observed_instance(addr), None);
+        assert_eq!(
+            r_b.drain_if_instance_with_manual(addr, None, true),
+            DrainResult::Drained
+        );
+        let hits_before_b = info_hits.load(Ordering::SeqCst);
+        pause_first_info.store(true, Ordering::SeqCst);
+        let r_probe = Arc::clone(&r_b);
+        run_probe_across_barrier(
+            "I1 case (b) ManualOnly->Instance without resume",
+            &entered_probe,
+            &release_probe,
+            async move { r_probe.probe_backends().await },
+            || async {
+                let plan = r_b.plan_instance_drain(addr, "boot@42");
+                let InstanceDrainPlan::VerifyRebind(guard) = plan else {
+                    return Err(io::Error::other(format!(
+                        "expected VerifyRebind, got {plan:?}"
+                    )));
+                };
+                assert_eq!(
+                    r_b.verify_and_rebind_instance_drain(addr, "boot@42", guard)
+                        .await,
+                    DrainResult::Drained
+                );
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(r_b.is_draining(addr), "stale boot@11 probe cleared boot@42");
+        assert_eq!(r_b.observed_instance(addr).as_deref(), Some("boot@42"));
+        assert_eq!(r_b.backends_json()[0]["drain_instance"], "boot@42");
+        assert!(
+            info_hits.load(Ordering::SeqCst) >= hits_before_b + 3,
+            "expected stale probe + direct rebind + immediate bounded re-probe"
+        );
+
+        // Case (c): initial discovery without identity -> resume -> direct `boot@42` drain
+        //           WITHOUT updating `ds.instances` (simulating transient `/info` unavailability
+        //           during drain); stale `boot@11` probe MUST NOT clear `boot@42` or set `boot@11`,
+        //           AND immediate bounded re-probe converges `instance_id` to `boot@42`!
+        let r_c = Router::new(vec![], vec![]);
+        r_c.set_backends(vec![target_backend.clone()]);
+        r_c.drain(addr);
+        let hits_before_c = info_hits.load(Ordering::SeqCst);
+        pause_first_info.store(true, Ordering::SeqCst);
+        let r_probe = Arc::clone(&r_c);
+        run_probe_across_barrier(
+            "I1 case (c) empty discovery + immediate re-probe",
+            &entered_probe,
+            &release_probe,
+            async move { r_probe.probe_backends().await },
+            || async {
+                r_c.resume(addr);
+                assert!(r_c.drain_if_instance(addr, Some("boot@42")));
+                assert_eq!(r_c.observed_instance(addr), None);
+                Ok(())
+            },
+        )
+        .await?;
+        assert!(
+            r_c.is_draining(addr),
+            "stale boot@11 probe cleared boot@42 drain"
+        );
+        assert_eq!(
+            r_c.observed_instance(addr).as_deref(),
+            Some("boot@42"),
+            "immediate bounded re-probe did not converge instance_id to boot@42"
+        );
+        assert_eq!(r_c.backends_json()[0]["drain_instance"], "boot@42");
+        assert_eq!(
+            info_hits.load(Ordering::SeqCst),
+            hits_before_c + 2,
+            "expected 1 stale probe + 1 immediate bounded re-probe"
+        );
+
+        // Case (d): genuine replacement probe started under the SAME `drain_gen` STILL auto-clears!
+        if let Ok(mut g) = next_boot_after_first.lock() {
+            *g = ("boot".to_owned(), 99);
+        }
+        r_c.probe_backends().await;
+        assert!(
+            !r_c.is_draining(addr),
+            "genuine replacement boot@99 started under same drain_gen failed to auto-clear boot@42"
+        );
+        assert_eq!(r_c.observed_instance(addr).as_deref(), Some("boot@99"));
+
+        // Case (e): monotonic `obs_floors` blocks a pre-omission probe (`obs_gen < omission_gen`)
+        //           even when NO drain was active (`snap_api_gen == cur_api_gen == None`)!
+        let r_e = Router::new(vec![], vec![]);
+        r_e.set_backends_with_gen(
+            vec![target_backend.clone(), peer.clone()],
+            &[(addr.to_owned(), "boot@11".to_owned())],
+            r_e.next_topology_gen(),
+        );
+        let (_, snap_gen, stale_obs_gen) = r_e.snapshot_probe_start(addr);
+        assert_eq!(snap_gen, None);
+        // Omission bumps per-address floor and removes non-direct `boot@11`.
+        r_e.set_backends(vec![peer]);
+        assert_eq!(r_e.observed_instance(addr), None);
+        // Pre-omission probe result MUST be rejected by `obs_floors`.
+        let _ = r_e.apply_probe_outcome_with_gen_and_store(
+            addr,
+            true,
+            Some("boot@11"),
+            None,
+            stale_obs_gen,
+            ProbeDrainSnap::AtStart(snap_gen),
+        );
+        assert_eq!(
+            r_e.observed_instance(addr),
+            None,
+            "pre-omission probe regressed ds.instances after omission"
+        );
+
+        srv.abort();
         Ok(())
     }
 }
