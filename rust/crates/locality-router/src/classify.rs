@@ -137,8 +137,10 @@ impl Kill {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
-    Word(String),   // bare identifier or keyword, lower-cased
-    Quoted(String), // `quoted` identifier
+    Word(String),    // bare identifier or keyword, lower-cased
+    Quoted(String),  // `quoted` identifier
+    DQuoted(String), // simple UTF-8 "..." (non-empty, <= 255 bytes, no escapes), lower-cased
+    DQuotedComplex,  // closed "..." with escapes, > 255 bytes, or invalid UTF-8
     Uint(u64),
     Str,
     StrBytes(Vec<u8>),
@@ -185,26 +187,47 @@ fn tokenize(sql: &[u8], limit: usize) -> (Vec<Tok>, Scan) {
             }
             i += 2;
         } else if c == b'`' {
-            let start = i + 1;
-            i = start;
-            while i < sql.len() && sql[i] != b'`' {
+            i += 1;
+            let start = i;
+            let mut buf: Option<Vec<u8>> = None;
+            let mut closed = false;
+            while i < sql.len() {
+                if sql[i] == b'`' {
+                    if sql.get(i + 1) == Some(&b'`') {
+                        scan.uncertain = true;
+                        let out_buf = buf.get_or_insert_with(|| sql[start..i].to_vec());
+                        out_buf.push(b'`');
+                        i += 2;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                if let Some(out_buf) = &mut buf {
+                    out_buf.push(sql[i]);
+                }
                 i += 1;
             }
-            out.push(Tok::Quoted(
-                String::from_utf8_lossy(&sql[start..i.min(sql.len())]).to_lowercase(),
-            ));
-            i += 1;
+            if !closed {
+                scan.uncertain = true;
+            }
+            let raw = buf.as_deref().unwrap_or(&sql[start..i]);
+            out.push(Tok::Quoted(String::from_utf8_lossy(raw).to_lowercase()));
+            if closed {
+                i += 1;
+            }
         } else if c == b'\'' || c == b'"' {
             i += 1;
             let start = i;
-            let mut simple = c == b'\'';
+            let mut simple = true;
+            let mut closed = false;
             while i < sql.len() {
                 if sql[i] == b'\\' {
                     // In NO_BACKSLASH_ESCAPES the quote ends the literal and
                     // the apparent remainder may actually be another statement.
                     scan.uncertain |= sql.get(i + 1) == Some(&c);
                     simple = false;
-                    i += 2;
+                    i = (i + 2).min(sql.len());
                     continue;
                 }
                 if sql[i] == c {
@@ -213,20 +236,39 @@ fn tokenize(sql: &[u8], limit: usize) -> (Vec<Tok>, Scan) {
                         i += 2;
                         continue;
                     }
+                    closed = true;
                     break;
                 }
                 i += 1;
             }
-            if (simple || i == start)
-                && i < sql.len()
-                && i - start <= 255
-                && std::str::from_utf8(&sql[start..i]).is_ok()
-            {
-                out.push(Tok::StrBytes(sql[start..i].to_vec()));
+            scan.uncertain |= !closed;
+            if closed && i == start {
+                out.push(Tok::StrBytes(Vec::new()));
+            } else if c == b'\'' {
+                if closed
+                    && simple
+                    && i - start <= 255
+                    && std::str::from_utf8(&sql[start..i]).is_ok()
+                {
+                    out.push(Tok::StrBytes(sql[start..i].to_vec()));
+                } else {
+                    out.push(Tok::Str);
+                }
+            } else if closed {
+                if simple
+                    && i - start <= 255
+                    && let Ok(s) = std::str::from_utf8(&sql[start..i])
+                {
+                    out.push(Tok::DQuoted(s.to_lowercase()));
+                } else {
+                    out.push(Tok::DQuotedComplex);
+                }
             } else {
                 out.push(Tok::Str);
             }
-            i += 1;
+            if closed {
+                i += 1;
+            }
         } else if c.is_ascii_digit() {
             let start = i;
             while i < sql.len() && (sql[i].is_ascii_alphanumeric() || sql[i] == b'.') {
@@ -263,15 +305,70 @@ fn tokenize(sql: &[u8], limit: usize) -> (Vec<Tok>, Scan) {
             {
                 i += 1;
             }
-            out.push(Tok::Var(
-                String::from_utf8_lossy(&sql[start..i]).to_lowercase(),
-            ));
+            let mut name = String::from_utf8_lossy(&sql[start..i]).to_lowercase();
+            // `TiDB`'s lexer (`startWithAt`) reads `@@[global.|session.|local.]`
+            // or `@` followed by a backquoted, single- or double-quoted name as
+            // one variable: `@@session.`warning_count``, `@@'error_count'`.
+            if matches!(sql.get(i), Some(b'`' | b'\'' | b'"'))
+                && (name == "@" || name == "@@" || (name.starts_with("@@") && name.ends_with('.')))
+            {
+                let q = sql[i];
+                let body = i + 1;
+                let mut j = body;
+                let mut escaped = false;
+                while j < sql.len() {
+                    if q != b'`' && sql[j] == b'\\' {
+                        escaped = true;
+                        scan.uncertain = true;
+                        j = (j + 2).min(sql.len());
+                        continue;
+                    }
+                    if sql[j] == q {
+                        if sql.get(j + 1) == Some(&q) {
+                            escaped = true;
+                            scan.uncertain = true;
+                            j += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < sql.len() {
+                    if !escaped {
+                        name.push_str(&String::from_utf8_lossy(&sql[body..j]).to_lowercase());
+                    }
+                    i = j + 1;
+                    if sql.get(i) == Some(&q) {
+                        scan.uncertain = true;
+                    }
+                } else {
+                    scan.uncertain = true;
+                    i = sql.len();
+                }
+            }
+            out.push(Tok::Var(name));
         } else {
             out.push(Tok::Punct(c));
             i += 1;
         }
     }
     scan.uncertain |= i < sql.len();
+    if !scan.uncertain {
+        let has_set = out.iter().any(|t| matches!(t, Tok::Word(w) if w == "set"));
+        for (idx, tok) in out.iter().enumerate() {
+            if *tok == Tok::DQuotedComplex {
+                let followed_by_paren = out.get(idx + 1) == Some(&Tok::Punct(b'('));
+                let preceded_by_var_or_dot =
+                    idx > 0 && matches!(out.get(idx - 1), Some(Tok::Punct(b'.') | Tok::Var(_)));
+                let set_lhs = has_set && out.get(idx + 1) == Some(&Tok::Punct(b'='));
+                if followed_by_paren || preceded_by_var_or_dot || set_lhs {
+                    scan.uncertain = true;
+                    break;
+                }
+            }
+        }
+    }
     (out, scan)
 }
 
@@ -287,6 +384,55 @@ fn ident(t: Option<&Tok>) -> Option<&str> {
         Some(Tok::Word(w) | Tok::Quoted(w)) => Some(w),
         _ => None,
     }
+}
+
+fn ident_or_dquoted(t: Option<&Tok>) -> Option<&str> {
+    match t {
+        Some(Tok::Word(w) | Tok::Quoted(w) | Tok::DQuoted(w)) => Some(w),
+        _ => None,
+    }
+}
+
+/// Matches a bare or backtick-quoted identifier anywhere, or a simple
+/// double-quoted identifier when called as a function (`"fn"(...)` under
+/// `ANSI_QUOTES`) so string literals in `WHERE col = "row_count"` stay clean.
+fn fn_or_ident(toks: &[Tok], idx: usize) -> Option<&str> {
+    match toks.get(idx) {
+        Some(Tok::Word(w) | Tok::Quoted(w)) => Some(w),
+        Some(Tok::DQuoted(w)) if toks.get(idx + 1) == Some(&Tok::Punct(b'(')) => Some(w),
+        _ => None,
+    }
+}
+
+fn any_sysvar_ident(t: Option<&Tok>) -> Option<std::borrow::Cow<'_, str>> {
+    match t {
+        Some(Tok::Word(w) | Tok::Quoted(w) | Tok::DQuoted(w)) => {
+            Some(std::borrow::Cow::Borrowed(w.as_str()))
+        }
+        Some(Tok::StrBytes(b)) => std::str::from_utf8(b)
+            .ok()
+            .map(|s| std::borrow::Cow::Owned(s.to_lowercase())),
+        _ => None,
+    }
+}
+
+fn sysvar_at(toks: &[Tok], idx: usize) -> Option<std::borrow::Cow<'_, str>> {
+    let Some(Tok::Var(v)) = toks.get(idx) else {
+        return None;
+    };
+    if !v.starts_with("@@") {
+        return None;
+    }
+    if toks.get(idx + 1) == Some(&Tok::Punct(b'.')) {
+        return any_sysvar_ident(toks.get(idx + 2));
+    }
+    if v == "@@" || v.ends_with('.') {
+        if v == "@@" && toks.get(idx + 2) == Some(&Tok::Punct(b'.')) {
+            return any_sysvar_ident(toks.get(idx + 3));
+        }
+        return any_sysvar_ident(toks.get(idx + 1));
+    }
+    Some(std::borrow::Cow::Borrowed(var_name(v)))
 }
 
 /// Reads `[db.]table` at `*i`.
@@ -965,7 +1111,7 @@ fn set_stmt_one_shot_effect(stmt: &[Tok]) -> OneShotEffect {
         let sysvar = if global_scope {
             None
         } else if matches!(word(lhs.first()), Some("session" | "local")) {
-            ident(lhs.get(1))
+            ident_or_dquoted(lhs.get(1))
         } else if let Some(Tok::Var(v)) = lhs.first() {
             v.strip_prefix("@@").and_then(|rest| {
                 (!rest.starts_with("global.") && !rest.starts_with("persist.")).then(|| {
@@ -975,7 +1121,7 @@ fn set_stmt_one_shot_effect(stmt: &[Tok]) -> OneShotEffect {
                 })
             })
         } else {
-            ident(lhs.first())
+            ident_or_dquoted(lhs.first())
         };
         if let Some(name) = sysvar
             && is_one_shot_sysvar(name)
@@ -1029,7 +1175,7 @@ fn stmt_one_shot_effect(stmt: &[Tok]) -> OneShotEffect {
             Some("load") if word(stmt.get(1)) == Some("data") => {
                 return OneShotEffect::Consume;
             }
-            Some("execute") if ident(stmt.get(1)).is_some() => {
+            Some("execute") if ident_or_dquoted(stmt.get(1)).is_some() => {
                 return OneShotEffect::Consume;
             }
             Some("explain" | "do") => {
@@ -1112,6 +1258,38 @@ fn batch_use_db(toks: &[Tok]) -> Option<String> {
     None
 }
 
+/// Name of a variable token without `@`/`@@` and an optional
+/// `global.`/`session.`/`local.` scope, lower-cased.
+fn var_name(v: &str) -> &str {
+    let rest = v.trim_start_matches('@');
+    ["global.", "session.", "local."]
+        .iter()
+        .find_map(|scope| rest.strip_prefix(scope))
+        .unwrap_or(rest)
+}
+
+/// Read-only session variables describing the previous statement on this
+/// connection (`TiDB` `sysvar.go`): warnings, errors, plan cache, binding,
+/// allocator use, last query and plan replayer token.
+fn reads_prev_stmt_var(name: &str) -> bool {
+    matches!(name, "warning_count" | "error_count")
+        || name.starts_with("last_plan_from_")
+        || name.starts_with("last_sql_")
+        || matches!(
+            name,
+            "tidb_last_query_info" | "tidb_last_plan_replayer_token"
+        )
+}
+
+/// Variables that survive later statements of the same command (last
+/// transaction, last DDL, the router's `FOUND_ROWS()` carrier).
+fn reads_prev_txn_var(name: &str) -> bool {
+    matches!(
+        name,
+        "tidb_last_txn_info" | "tidb_last_ddl_info" | "tidb_one_found_rows"
+    ) || (name.starts_with("tidb_last_") && !reads_prev_stmt_var(name))
+}
+
 /// Classifies one SQL command.
 #[allow(clippy::too_many_lines)] // One arm per statement kind.
 pub fn classify(sql: &[u8]) -> Classified {
@@ -1119,18 +1297,27 @@ pub fn classify(sql: &[u8]) -> Classified {
     let has_var = toks.iter().any(|t| matches!(t, Tok::Var(_)));
     let mentions = |names: &[&str]| {
         toks.iter()
-            .any(|t| matches!(t, Tok::Word(w) if names.contains(&w.as_str())))
+            .any(|t| ident(Some(t)).is_some_and(|w| names.contains(&w)))
     };
-    let session_fn = mentions(&[
-        "last_insert_id",
-        "found_rows",
-        "row_count",
-        "get_lock",
-        "release_lock",
-        "release_all_locks",
-        "nextval",
-        "setval",
-    ]);
+    let calls_or_mentions = |slice: &[Tok], names: &[&str]| {
+        (0..slice.len()).any(|idx| fn_or_ident(slice, idx).is_some_and(|w| names.contains(&w)))
+    };
+    let any_sysvar = |slice: &[Tok], pred: fn(&str) -> bool| {
+        (0..slice.len()).any(|idx| sysvar_at(slice, idx).is_some_and(|name| pred(&name)))
+    };
+    let session_fn = calls_or_mentions(
+        &toks,
+        &[
+            "last_insert_id",
+            "found_rows",
+            "row_count",
+            "get_lock",
+            "release_lock",
+            "release_all_locks",
+            "nextval",
+            "setval",
+        ],
+    );
     // A multi-statement query: only the first statement is classified, so
     // assume the others change session state.
     let separator = toks.iter().position(|t| *t == Tok::Punct(b';'));
@@ -1156,16 +1343,26 @@ pub fn classify(sql: &[u8]) -> Classified {
     // depends on the prior command.
     // Unparsed SQL may hide a previous-result reader or a second statement.
     // Keep the whole command on this connection in either case.
-    let prev_dependent = scan.uncertain || mentions(&["found_rows", "tidb_one_found_rows"])
-        || toks.iter().any(|t| matches!(t, Tok::Var(v) if v.ends_with("tidb_one_found_rows")))
-        || first_stmt
-            .iter()
-            .any(|t| matches!(t, Tok::Word(w) if w == "row_count"))
-        || first_stmt.iter().any(|t| {
-            matches!(t, Tok::Var(v) if v.ends_with("warning_count") || v.ends_with("error_count"))
-        })
+    // Variables that report an earlier command's outcome (`TiDB` keeps them
+    // per connection and resets most of them on every statement) are matched
+    // by name after removing the `@@` scope, whatever quoting the client used.
+    let sets_found_rows = toks.split(|t| *t == Tok::Punct(b';')).any(|st| {
+        word(st.first()) == Some("set")
+            && st
+                .iter()
+                .any(|t| ident_or_dquoted(Some(t)) == Some("tidb_one_found_rows"))
+    });
+    let prev_dependent = scan.uncertain
+        || calls_or_mentions(&toks, &["found_rows", "tidb_one_found_rows"])
+        || sets_found_rows
+        || any_sysvar(&toks, reads_prev_txn_var)
+        || calls_or_mentions(first_stmt, &["row_count"])
+        || any_sysvar(first_stmt, reads_prev_stmt_var)
         || (word(first_stmt.first()) == Some("show")
-            && matches!(word(first_stmt.get(1)), Some("warnings" | "errors" | "count")));
+            && matches!(
+                word(first_stmt.get(1)),
+                Some("warnings" | "errors" | "count")
+            ));
     let may_change_parse_context = scan.uncertain || batch_may_change_parse_context(&toks);
     let mut c = Classified {
         kind: Kind::Other,
@@ -1774,6 +1971,71 @@ mod tests {
     }
 
     #[test]
+    fn previous_statement_variables_any_spelling() {
+        // Round-2 audit P0: plan flags and quoted warning variables escaped
+        // the guard, so a normal move read the target's own previous result.
+        for sql in [
+            "UPDATE t2 SET v=@@port,ref=@@last_plan_from_cache WHERE id=1",
+            "UPDATE t2 SET ref=@@SESSION.Last_Plan_From_Binding WHERE id=1",
+            "UPDATE t2 SET v=@@port, ref=@@session.`warning_count` WHERE id=22000001",
+            "UPDATE t2 SET v=@@port, ref=@@`warning_count` WHERE id=22000001",
+            "UPDATE t2 SET ref=@@local.'error_count' WHERE id=1",
+            "UPDATE t2 SET ref=@@\"last_plan_from_cache\" WHERE id=1",
+            "SELECT @@global.`last_plan_from_binding`",
+            "SELECT @@last_sql_use_alloc",
+            "SELECT @@tidb_last_query_info",
+            "SELECT @@tidb_last_plan_replayer_token",
+            "SELECT @@tidb_last_txn_info",
+            "SELECT 1; SELECT @@tidb_last_ddl_info",
+            "SELECT 1; SELECT @@session.`tidb_last_txn_info`",
+            "SELECT @@'warning_count'",
+            r#"SELECT @@"last_plan_from_cache""#,
+        ] {
+            let (_, scan) = tokenize(sql.as_bytes(), usize::MAX);
+            assert!(!scan.uncertain, "unexpected uncertainty for {sql}");
+            assert!(classify(sql.as_bytes()).prev_dependent, "{sql}");
+        }
+        for sql in [
+            // Unterminated, backslash-escaped, or doubled-quote variable names
+            // cannot be proven safe across SQL modes and must stay on `cur`.
+            "SELECT @@`warning_count",
+            "SELECT @@'warning_count",
+            r#"SELECT @@"warning_count"#,
+            r"SELECT @@'w\",
+            "SELECT @@`warn``ing_count`",
+            "SELECT @@'warn''ing_count'",
+            r#"SELECT @@"warn""ing_count""#,
+            r"SELECT @@'w\arning_count'",
+            r"SELECT @@session.'\warning_count'",
+            r#"SELECT @@"l\ast_plan_from_cache""#,
+            r"SELECT @@local.'\error_count'",
+            r"UPDATE t2 SET v=@@port, msg=@'a\';\'b', ref=ROW_COUNT() WHERE id=1",
+            r"UPDATE t2 SET v=@@port, msg=@'a\';\'b', ref=@@warning_count WHERE id=1",
+            r"UPDATE t2 SET v=@@port, msg=@'a'';''b', ref=@@last_plan_from_cache WHERE id=1",
+            r#"UPDATE t2 SET v=@@port, msg=@"a\";\"b", ref=ROW_COUNT() WHERE id=1"#,
+            r#"UPDATE t2 SET v=@@port, msg=@"a"";""b", ref=@@error_count WHERE id=1"#,
+        ] {
+            let (_, scan) = tokenize(sql.as_bytes(), usize::MAX);
+            assert!(scan.uncertain, "expected scan.uncertain for {sql}");
+            assert!(classify(sql.as_bytes()).prev_dependent, "{sql}");
+        }
+        for sql in [
+            "SELECT @@port",
+            "SELECT @@session.`autocommit`",
+            "SELECT @'my_var', @\"w\"",
+            r"SELECT @@`back\slash`",
+            "UPDATE t2 SET v=@@port WHERE id=1",
+            // Later statements read the earlier statement on the same connection.
+            "SELECT 1; SELECT @@warning_count",
+            "SELECT 1; SELECT @@'warning_count'",
+        ] {
+            let (_, scan) = tokenize(sql.as_bytes(), usize::MAX);
+            assert!(!scan.uncertain, "unexpected uncertainty for {sql}");
+            assert!(!classify(sql.as_bytes()).prev_dependent, "{sql}");
+        }
+    }
+
+    #[test]
     fn kill_statements() {
         let k = |sql: &[u8]| classify(sql).kill;
         assert_eq!(
@@ -2049,6 +2311,124 @@ mod tests {
         ] {
             let c = classify(sql.as_bytes());
             assert!(c.may_change_parse_context, "{sql}");
+        }
+    }
+
+    #[test]
+    fn backtick_quoted_session_functions_and_edge_backticks() {
+        for sql in [
+            "SELECT `ROW_COUNT`()",
+            "UPDATE t1 SET v = `RoW_cOuNt`() WHERE id = 1",
+            "SELECT `FOUND_ROWS`() FROM t1",
+            "UPDATE t1 SET v = 1; SELECT `FoUnD_rOwS`()",
+            "SELECT `a``b` FROM t1",
+            "SELECT `a``; SELECT ROW_COUNT()` FROM t1",
+            "SELECT `unterminated FROM t1",
+        ] {
+            let c = classify(sql.as_bytes());
+            assert!(c.prev_dependent, "expected prev_dependent for {sql}");
+        }
+        for sql in [
+            "SELECT `LAST_INSERT_ID`() FROM t1",
+            "SELECT `GET_LOCK`('k', 0) FROM t1",
+            "SELECT `SETVAL`(seq, 10) FROM t1",
+        ] {
+            let c = classify(sql.as_bytes());
+            assert!(c.dirty, "expected dirty for {sql}");
+        }
+        // Normal backtick-quoted table and column names remain routable.
+        let normal = classify(b"SELECT `id` FROM `t1` WHERE `id` = 7");
+        assert!(!normal.prev_dependent);
+        assert!(!normal.dirty);
+        assert_eq!(normal.table, t(None, "t1"));
+    }
+
+    #[test]
+    fn ansi_double_quoted_functions_sysvars_and_unterminated_quotes() {
+        // 1. ANSI_QUOTES double-quoted previous-result functions and sysvars.
+        for sql in [
+            r#"SELECT "ROW_COUNT"()"#,
+            r#"UPDATE t1 SET v = "RoW_cOuNt"() WHERE id = 1"#,
+            r#"SELECT "FOUND_ROWS"() FROM t1"#,
+            r#"UPDATE t1 SET v = 1; SELECT "FoUnD_rOwS"()"#,
+            r#"SELECT "TIDB_ONE_FOUND_ROWS"()"#,
+            r#"SET "tidb_one_found_rows" = 5"#,
+            r#"SELECT @@"error_count""#,
+            r#"SELECT @@"warning_count""#,
+            r#"SELECT @@session."error_count""#,
+            r#"SELECT @@ "error_count""#,
+            r#"SELECT @@"session"."warning_count""#,
+            r#"SELECT "ROW""_COUNT"()"#,
+            r#"SELECT "ROW"_COUNT"()"#,
+            r#"SELECT @@ "warn""ing_count""#,
+        ] {
+            let c = classify(sql.as_bytes());
+            assert!(c.prev_dependent, "expected prev_dependent for {sql}");
+            assert!(
+                c.dirty || sql == r#"SELECT "TIDB_ONE_FOUND_ROWS"()"#,
+                "expected dirty for {sql}"
+            );
+        }
+
+        // 2. ANSI_QUOTES double-quoted stateful session functions mark dirty.
+        for sql in [
+            r#"SELECT "LAST_INSERT_ID"() FROM t1"#,
+            r#"SELECT "LAST_INSERT_ID"(42) FROM t1"#,
+            r#"SELECT "GET_LOCK"('k', 1) FROM t1"#,
+            r#"SELECT "RELEASE_LOCK"('k') FROM t1"#,
+            r#"SELECT "RELEASE_ALL_LOCKS"() FROM t1"#,
+            r#"SELECT "NEXTVAL"(s) FROM t1"#,
+            r#"SELECT "SETVAL"(s, 10) FROM t1"#,
+        ] {
+            let c = classify(sql.as_bytes());
+            assert!(c.dirty, "expected dirty for {sql}");
+            assert!(!c.prev_dependent, "unexpected prev_dependent for {sql}");
+        }
+
+        // 3. Unterminated single- and double-quoted literals MUST set scan.uncertain
+        //    and fail closed (prev_dependent, dirty, may_change_parse_context, may_prepare).
+        for sql in [
+            "SELECT 'abc",
+            r#"SELECT "abc"#,
+            "SELECT * FROM t WHERE name = 'unterminated",
+            r#"SELECT * FROM t WHERE name = "unterminated"#,
+            r"SELECT 'abc\",
+            r#"SELECT "abc\"#,
+        ] {
+            let (_, scan) = tokenize(sql.as_bytes(), 4096);
+            assert!(scan.uncertain, "expected scan.uncertain for {sql}");
+            let c = classify(sql.as_bytes());
+            assert!(c.prev_dependent, "expected prev_dependent for {sql}");
+            assert!(c.dirty, "expected dirty for {sql}");
+            assert!(
+                c.may_change_parse_context,
+                "expected may_change_parse_context for {sql}"
+            );
+            assert!(c.may_prepare, "expected may_prepare for {sql}");
+        }
+
+        // 4. Double-quoted string literals NOT followed by `(` (including escaped
+        //    `""` strings and strings matching function names like `"row_count"`)
+        //    remain clean routable SELECT reads.
+        for sql in [
+            r#"SELECT * FROM t WHERE name = "foo""#,
+            r#"SELECT * FROM t WHERE name = "row_count""#,
+            r#"SELECT * FROM t WHERE name = "found_rows""#,
+            r#"SELECT * FROM t WHERE name = "tidb_one_found_rows""#,
+            r#"SELECT * FROM t WHERE name = "last_insert_id""#,
+            r#"SELECT * FROM t WHERE name = "get_lock""#,
+            r#"SELECT * FROM t WHERE name = "nextval""#,
+            r#"SELECT * FROM t WHERE v = "a""b""#,
+        ] {
+            let (_, scan) = tokenize(sql.as_bytes(), 4096);
+            assert!(!scan.uncertain, "unexpected scan.uncertain for {sql}");
+            let c = classify(sql.as_bytes());
+            assert_eq!(c.kind, Kind::Select, "{sql}");
+            assert_eq!(c.table, t(None, "t"), "{sql}");
+            assert!(!c.prev_dependent, "unexpected prev_dependent for {sql}");
+            assert!(!c.may_prepare, "unexpected may_prepare for {sql}");
+            assert!(!c.multi, "unexpected multi for {sql}");
+            assert!(!c.dirty, "unexpected dirty for {sql}");
         }
     }
 }

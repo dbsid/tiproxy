@@ -125,10 +125,20 @@ impl Session {
             .get("warnings")
             .and_then(Json::as_array)
             .is_some_and(|w| !w.is_empty());
+        let in_plan_cache = obj
+            .get("in-plan-cache")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
+        let in_binding = obj
+            .get("in-binding")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
         // Status zero (e.g. AUTOCOMMIT=0) is omitted from the JSON.
         if pre_fr == 1
             && obj.get("affected-rows").and_then(Json::as_i64).unwrap_or(0) == 0
             && !has_warnings
+            && !in_plan_cache
+            && !in_binding
         {
             self.backends[i].found_rows = Some(1);
             return Ok(());
@@ -157,6 +167,51 @@ impl Session {
         b.status = super::idle_ok_status(&reply)
             .ok_or_else(|| other(format!("unable to restore result metadata on {}", b.addr)))?;
         b.found_rows = Some(want);
+        Ok(())
+    }
+
+    /// Reads target `i`'s authoritative `prepared-stmt-id` handle counter and
+    /// applies the full previous-statement result metadata captured from the
+    /// draining source LAST, confirming an idle `OK` reply.
+    pub(super) async fn apply_drain_result_metadata(
+        &mut self,
+        i: usize,
+        effective_meta: &Json,
+        effective_fr: u64,
+        effective_lii: u64,
+    ) -> io::Result<Vec<u8>> {
+        let (target_raw, _) = self.show_session_states(i).await?;
+        self.router
+            .counters
+            .switch_round_trips
+            .fetch_add(1, Ordering::Relaxed);
+        let target_states: Json = serde_json::from_str(&target_raw)
+            .map_err(|e| other(format!("bad target session states: {e}")))?;
+        let target_stmt_id = target_states
+            .get("prepared-stmt-id")
+            .and_then(Json::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let pkt = drain_result_metadata_packet(effective_meta, target_stmt_id, &target_states)
+            .ok_or_else(|| other("missing drain result metadata"))?;
+        self.router
+            .counters
+            .switch_round_trips
+            .fetch_add(1, Ordering::Relaxed);
+        self.apply_found_rows(i, &pkt, effective_fr).await?;
+        self.backends[i].lii = Some(effective_lii);
+        Ok(pkt)
+    }
+
+    pub(super) async fn reapply_drain_metadata_packet(
+        &mut self,
+        i: usize,
+        pkt: &[u8],
+        effective_fr: u64,
+        effective_lii: u64,
+    ) -> io::Result<()> {
+        self.apply_found_rows(i, pkt, effective_fr).await?;
+        self.backends[i].lii = Some(effective_lii);
         Ok(())
     }
 
@@ -325,8 +380,51 @@ impl Session {
     }
 }
 
+fn drain_result_metadata_packet(
+    source_states: &Json,
+    target_prepared_stmt_id: u32,
+    target_states: &Json,
+) -> Option<Vec<u8>> {
+    let mut merged = source_states.clone();
+    let obj = merged.as_object_mut()?;
+    obj.insert(
+        "prepared-stmt-id".to_owned(),
+        Json::from(target_prepared_stmt_id),
+    );
+    if !obj.contains_key("current-db") {
+        obj.insert("current-db".to_owned(), Json::String(String::new()));
+    }
+    // In TiDB `SessionVars.DecodeSessionStates`, `LastQueryInfo` and
+    // `LastDDLInfo` are pointer fields only overwritten when non-nil; zero-fill
+    // them if omitted on the source while non-empty on a warm target.
+    if !obj.contains_key("query-info") && target_states.get("query-info").is_some() {
+        obj.insert(
+            "query-info".to_owned(),
+            serde_json::json!({
+                "txn_scope": "",
+                "start_ts": 0,
+                "for_update_ts": 0,
+                "ru_consumption": 0,
+                "ru_v2_consumption": 0
+            }),
+        );
+    }
+    if !obj.contains_key("ddl-info") && target_states.get("ddl-info").is_some() {
+        obj.insert(
+            "ddl-info".to_owned(),
+            serde_json::json!({
+                "query": "",
+                "seq_num": 0
+            }),
+        );
+    }
+    metadata_only_states_packet(&mut merged, false)
+}
+
 fn metadata_only_states_packet(states: &mut Json, clear_db: bool) -> Option<Vec<u8>> {
     let obj = states.as_object_mut()?;
+    obj.entry("prepared-stmt-id".to_owned())
+        .or_insert_with(|| Json::from(0u32));
     let no_escapes = obj.get("status").and_then(Json::as_u64).unwrap_or_default()
         & u64::from(status::NO_BACKSLASH_ESCAPES)
         != 0;
