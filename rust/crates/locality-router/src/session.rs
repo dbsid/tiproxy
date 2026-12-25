@@ -42,11 +42,11 @@
 //!   then `COM_RESET_CONNECTION` + `SET SESSION_STATES` on the target (two
 //!   round trips, no new TCP connection).
 //! * **`LAST_INSERT_ID()`** is reported by tracking in the OK packet; a
-//!   connection that is behind gets `DO LAST_INSERT_ID(n)` in the same write
-//!   as the next statement (no extra round trip).
+//!   connection that is behind confirms `DO LAST_INSERT_ID(n)` before the next
+//!   business command is sent (zero extra round trips when values already match).
 //! * **`FOUND_ROWS()`** survives DML, errors and transaction boundaries. A
-//!   connection that holds another value gets
-//!   `SET SESSION tidb_one_found_rows = n` in the same write as the next
+//!   connection that holds another value confirms
+//!   `SET SESSION tidb_one_found_rows = n` before the next
 //!   command that may read it or whose effect on it the router cannot track
 //!   (see `may_read_found_rows`). `TiDB` passes `ROW_COUNT()` and the warnings
 //!   of the statement before such a SET to the next statement, so the client
@@ -85,7 +85,9 @@ use std::time::{Duration, Instant};
 use serde_json::Value as Json;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
+#[cfg(test)]
 use tokio::time::timeout;
+use tokio::time::{Instant as TokioInstant, timeout_at};
 
 use crate::classify::{self, Classified, Kill, Kind, Value};
 use crate::kill::{self, SessionHandle};
@@ -96,6 +98,30 @@ use crate::wire::{self, HandshakeResponse, PacketConn, PacketKind, cap, cmd, sta
 /// (`tcp_syn_retries`); a 3 s timeout expired exactly when the third SYN went
 /// out, so two lost SYNs failed the dial. 5 s lets the third SYN complete.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum wait for one internal setup or catch-up command exchange before
+/// isolating the unresponsive backend connection.
+const INTERNAL_CMD_TIMEOUT: Duration = DIAL_TIMEOUT;
+/// Maximum `0xfe` auth-switch rounds permitted during session-token dial.
+const MAX_TOKEN_AUTH_SWITCHES: usize = 2;
+/// Upper bound on columns returned by `SHOW SESSION_STATES` (`TiDB` returns 2).
+const MAX_SESSION_STATES_COLS: u64 = 8;
+
+#[cfg(test)]
+static MOCK_ADDR_INTERNAL_TIMEOUT_MS: std::sync::Mutex<Vec<(String, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn internal_cmd_timeout_for(addr: &str) -> Duration {
+    #[cfg(not(test))]
+    let _ = addr;
+    #[cfg(test)]
+    if let Ok(list) = MOCK_ADDR_INTERNAL_TIMEOUT_MS.lock()
+        && let Some((_, ms)) = list.iter().rev().find(|(a, _)| a == addr)
+        && *ms > 0
+    {
+        return Duration::from_millis(*ms);
+    }
+    INTERNAL_CMD_TIMEOUT
+}
 const CLASSIFY_CACHE_LIMIT: usize = 512;
 const MAX_PIPELINE_PACKETS: usize = 32;
 const MAX_PIPELINE_BYTES: usize = 32 * 1024;
@@ -300,12 +326,24 @@ fn may_read_found_rows(c: Option<&Classified>) -> bool {
     c.is_none_or(|c| c.prev_dependent || c.may_prepare || c.multi || c.kind == Kind::Other)
 }
 
-/// What a catch-up command brings up to date (see `Session::take_catch_up`).
+/// What a catch-up command brings up to date (see `Session::build_catch_up`).
+/// Connection state advances only after `Session::confirm_catch_up` validates
+/// that specific item's complete response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CatchUp {
-    LastInsertId,
-    FoundRows,
-    SetOption,
+    LastInsertId(u64),
+    FoundRows(u64),
+    SetOption(u64),
+}
+
+impl CatchUp {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::LastInsertId(_) => "LAST_INSERT_ID()",
+            Self::FoundRows(_) => "FOUND_ROWS()",
+            Self::SetOption(_) => "COM_SET_OPTION",
+        }
+    }
 }
 
 /// Only a target failure permits falling back to the current connection.
@@ -378,11 +416,82 @@ fn other(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
-async fn dial(addr: &str) -> io::Result<PacketConn> {
-    let s = timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
+fn timed_out(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, msg.into())
+}
+
+pub(super) fn internal_deadline(addr: &str) -> TokioInstant {
+    TokioInstant::now() + internal_cmd_timeout_for(addr)
+}
+
+pub(super) async fn read_internal_at(
+    conn: &mut PacketConn,
+    addr: &str,
+    what: &str,
+    deadline: TokioInstant,
+) -> io::Result<Vec<u8>> {
+    timeout_at(deadline, conn.read())
         .await
-        .map_err(|_| other(format!("dial {addr} timed out")))??;
+        .map_err(|_| timed_out(format!("timed out waiting for {what} on {addr}")))?
+}
+
+async fn write_internal_at(
+    conn: &mut PacketConn,
+    addr: &str,
+    what: &str,
+    payload: &[u8],
+    deadline: TokioInstant,
+) -> io::Result<()> {
+    timeout_at(deadline, conn.write(payload))
+        .await
+        .map_err(|_| timed_out(format!("timed out writing {what} on {addr}")))?
+}
+
+async fn flush_internal_at(
+    conn: &mut PacketConn,
+    addr: &str,
+    what: &str,
+    deadline: TokioInstant,
+) -> io::Result<()> {
+    timeout_at(deadline, conn.flush())
+        .await
+        .map_err(|_| timed_out(format!("timed out flushing {what} on {addr}")))?
+}
+
+pub(super) async fn send_internal_at(
+    conn: &mut PacketConn,
+    addr: &str,
+    what: &str,
+    payload: &[u8],
+    deadline: TokioInstant,
+) -> io::Result<()> {
+    timeout_at(deadline, conn.send(payload))
+        .await
+        .map_err(|_| timed_out(format!("timed out sending {what} on {addr}")))?
+}
+
+async fn read_internal(conn: &mut PacketConn, addr: &str, what: &str) -> io::Result<Vec<u8>> {
+    read_internal_at(conn, addr, what, internal_deadline(addr)).await
+}
+
+async fn send_internal(
+    conn: &mut PacketConn,
+    addr: &str,
+    what: &str,
+    payload: &[u8],
+) -> io::Result<()> {
+    send_internal_at(conn, addr, what, payload, internal_deadline(addr)).await
+}
+
+async fn dial_at(addr: &str, deadline: TokioInstant) -> io::Result<PacketConn> {
+    let s = timeout_at(deadline, TcpStream::connect(addr))
+        .await
+        .map_err(|_| timed_out(format!("dial {addr} timed out")))??;
     Ok(PacketConn::new(s))
+}
+
+async fn dial(addr: &str) -> io::Result<PacketConn> {
+    dial_at(addr, TokioInstant::now() + DIAL_TIMEOUT).await
 }
 
 /// Dials `first` for a new session and reads its greeting. Nothing has been
@@ -398,7 +507,7 @@ async fn dial_for_session(
     loop {
         let res = async {
             let mut conn = dial(&addr).await?;
-            let greeting = conn.read().await?;
+            let greeting = read_internal(&mut conn, &addr, "backend greeting").await?;
             Ok::<_, io::Error>((conn, greeting))
         }
         .await;
@@ -486,11 +595,30 @@ async fn read_login(
 /// Send credentials only after establishing the configured transport. This
 /// path is shared by initial login and every session-token migration.
 async fn send_login(
+    backend: PacketConn,
+    addr: &str,
+    server_caps: u32,
+    response: Vec<u8>,
+    backend_tls: Option<&Arc<rustls::ClientConfig>>,
+) -> io::Result<PacketConn> {
+    send_login_at(
+        backend,
+        addr,
+        server_caps,
+        response,
+        backend_tls,
+        internal_deadline(addr),
+    )
+    .await
+}
+
+async fn send_login_at(
     mut backend: PacketConn,
     addr: &str,
     server_caps: u32,
     mut response: Vec<u8>,
     backend_tls: Option<&Arc<rustls::ClientConfig>>,
+    deadline: TokioInstant,
 ) -> io::Result<PacketConn> {
     let header = response
         .get_mut(..32)
@@ -503,12 +631,21 @@ async fn send_login(
             return Err(other(format!("TLS required but not offered by {addr}")));
         }
         header[..4].copy_from_slice(&(caps | cap::SSL).to_le_bytes());
-        backend.send(header).await?;
-        backend = backend.connect_tls(addr, config).await?;
+        send_internal_at(&mut backend, addr, "TLS upgrade header", header, deadline).await?;
+        backend = timeout_at(deadline, backend.connect_tls(addr, config))
+            .await
+            .map_err(|_| timed_out(format!("timed out negotiating TLS on {addr}")))??;
     } else {
         header[..4].copy_from_slice(&caps.to_le_bytes());
     }
-    backend.send(&response).await?;
+    send_internal_at(
+        &mut backend,
+        addr,
+        "handshake response",
+        &response,
+        deadline,
+    )
+    .await?;
     Ok(backend)
 }
 
@@ -551,7 +688,7 @@ impl Session {
         // Each side tracks its own sequence: only one side may have sent
         // an SSLRequest. This remains true across auth switch and fast auth.
         let st = loop {
-            let p = backend.read().await?;
+            let p = read_internal(&mut backend, &backend_addr, "backend handshake").await?;
             client.send(&p).await?;
             match p.first() {
                 Some(0x00) => break wire::ok_status(&p).unwrap_or(status::AUTOCOMMIT),
@@ -559,7 +696,8 @@ impl Session {
                 Some(0x01) if p.get(1) == Some(&0x03) => {} // fast auth OK, server continues
                 _ => {
                     let reply = client.read().await?;
-                    backend.send(&reply).await?;
+                    send_internal(&mut backend, &backend_addr, "handshake auth reply", &reply)
+                        .await?;
                 }
             }
         };
@@ -638,6 +776,7 @@ impl Session {
         attempts.push((query_packet(group.as_bytes()), false));
         attempts.push((ENABLE_TRACKING.to_vec(), false));
         let b = &mut self.backends[i];
+        let deadline = internal_deadline(&b.addr);
         b.tracking = false;
         b.handoff = false;
         b.found_rows_var = false;
@@ -645,21 +784,47 @@ impl Session {
         for (pkt, handoff) in attempts {
             b.conn.reset_seq();
             if probe {
-                b.conn.write(&pkt).await?;
+                write_internal_at(
+                    &mut b.conn,
+                    &b.addr,
+                    "session tracking setup",
+                    &pkt,
+                    deadline,
+                )
+                .await?;
                 b.conn.reset_seq();
-                b.conn.send(&query_packet(FOUND_ROWS_PROBE)).await?;
+                send_internal_at(
+                    &mut b.conn,
+                    &b.addr,
+                    "tidb_one_found_rows probe",
+                    &query_packet(FOUND_ROWS_PROBE),
+                    deadline,
+                )
+                .await?;
             } else {
-                b.conn.send(&pkt).await?;
+                send_internal_at(
+                    &mut b.conn,
+                    &b.addr,
+                    "session tracking setup",
+                    &pkt,
+                    deadline,
+                )
+                .await?;
             }
-            let p = b.conn.read().await?;
+            let p =
+                read_internal_at(&mut b.conn, &b.addr, "session tracking setup", deadline).await?;
             if probe {
                 probe = false;
-                b.found_rows_var = wire::kind(&b.conn.read().await?) == PacketKind::Ok;
+                let fp =
+                    read_internal_at(&mut b.conn, &b.addr, "tidb_one_found_rows probe", deadline)
+                        .await?;
+                b.found_rows_var =
+                    probe_ok_status(&fp, &b.addr, "tidb_one_found_rows probe")?.is_some();
             }
-            if wire::kind(&p) == PacketKind::Ok {
+            if let Some(st) = probe_ok_status(&p, &b.addr, "session tracking setup")? {
                 b.tracking = true;
                 b.handoff = handoff;
-                b.status = wire::ok_status(&p).unwrap_or(b.status) & !status::TIDB_ONE_MASK;
+                b.status = st;
                 break;
             }
         }
@@ -761,14 +926,28 @@ impl Session {
         for b in &mut self.backends {
             if b.conn.is_idle_open() {
                 b.conn.reset_seq();
-                let _ = b.conn.send(&[cmd::QUIT]).await;
+                let _ = send_internal(&mut b.conn, &b.addr, "COM_QUIT", &[cmd::QUIT]).await;
             }
         }
         result
     }
 
     async fn on_other(&mut self, pkt: &[u8], command: u8) -> io::Result<()> {
-        self.forward(pkt).await?;
+        match command {
+            // Client is directly replacing the connection option, or pinging.
+            cmd::SET_OPTION | cmd::PING => self.forward(pkt).await?,
+            // Resetting drops session variables/LII/FOUND_ROWS, while keeping
+            // connection capabilities (`COM_SET_OPTION`).
+            cmd::RESET_CONNECTION => {
+                let items = self.build_catch_up(self.cur, false, false, true);
+                if !items.is_empty() {
+                    self.confirm_catch_up(self.cur, &items).await?;
+                }
+                self.forward(pkt).await?;
+            }
+            cmd::INIT_DB | cmd::STATISTICS => self.send_with_catch_up(pkt, false).await?,
+            _ => self.send_with_catch_up(pkt, true).await?,
+        }
         let ok = match command {
             cmd::FIELD_LIST => {
                 self.found_rows = None;
@@ -908,7 +1087,8 @@ impl Session {
         // Refresh a warm target before releasing `cur_addr` so its server-side
         // `wait_timeout` is reset to now and a target that already closed is
         // redialed while `cur_addr` still holds the session state.
-        self.switch_to_inner(Some(target), false, true).await?;
+        self.switch_to_inner(Some(target), false, true, None)
+            .await?;
         if self.backends[self.cur].addr != cur_addr
             && let Some(old) = self.backends.iter().position(|b| b.addr == cur_addr)
         {
@@ -938,13 +1118,21 @@ impl Session {
         };
         if graceful && b.conn.is_idle_open() {
             b.conn.reset_seq();
-            let _ = b.conn.send(&[cmd::QUIT]).await;
+            let _ = send_internal(&mut b.conn, &b.addr, "COM_QUIT", &[cmd::QUIT]).await;
         }
     }
 
-    /// Moves the session to `addr` if it is not already there and may move.
-    async fn switch_to(&mut self, addr: Option<String>, prev_dependent: bool) -> io::Result<()> {
-        self.switch_to_inner(addr, prev_dependent, false).await
+    /// Moves the session to `addr` if it is not already there and may move,
+    /// confirming any catch-up required for the upcoming command before
+    /// committing the switch.
+    async fn switch_to(
+        &mut self,
+        addr: Option<String>,
+        prev_dependent: bool,
+        reads_found_rows: bool,
+    ) -> io::Result<()> {
+        self.switch_to_inner(addr, prev_dependent, false, Some(reads_found_rows))
+            .await
     }
 
     async fn switch_to_inner(
@@ -952,6 +1140,7 @@ impl Session {
         addr: Option<String>,
         prev_dependent: bool,
         refresh_warm: bool,
+        confirm_reads_found_rows: Option<bool>,
     ) -> io::Result<()> {
         let Some(addr) = addr else { return Ok(()) };
         if self.backends[self.cur].addr == addr {
@@ -975,7 +1164,29 @@ impl Session {
         let start = Instant::now();
         match self.sync_to(&addr, refresh_warm).await {
             Ok(None) => self.skip_prepare_move(),
-            Ok(Some((i, kind))) => {
+            Ok(Some((i, kind, source_probe))) => {
+                if let Some(reads_fr) = confirm_reads_found_rows {
+                    let items = self.pending_catch_up(i, reads_fr);
+                    if !items.is_empty()
+                        && let Err(e) = self.confirm_catch_up(i, &items).await
+                    {
+                        self.retire_backend(i, false).await;
+                        if let Some(mut cur_probe) = source_probe {
+                            self.restore_probe_results_on(self.cur, &mut cur_probe)
+                                .await?;
+                        }
+                        eprintln!(
+                            "locality-router: switch to {addr} failed during catch-up, staying on {}: {e}",
+                            self.backends[self.cur].addr
+                        );
+                        self.router
+                            .counters
+                            .switch_failed
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.back_off(&addr);
+                        return Ok(());
+                    }
+                }
                 self.backoff.remove(&addr);
                 // Read `self.cur` after `sync_to` in case retiring a dead slot
                 // before `self.cur` shifted its index.
@@ -1054,18 +1265,20 @@ impl Session {
         &mut self,
         addr: &str,
         refresh_warm: bool,
-    ) -> Result<Option<(usize, SwitchKind)>, SwitchError> {
+    ) -> Result<Option<(usize, SwitchKind, Option<Json>)>, SwitchError> {
         if self.stmts.values().any(|st| st.context.is_none()) {
             return Ok(None);
         }
-        if let Some(r) = self
+        if let Some((i, kind)) = self
             .warm_target(addr, refresh_warm)
             .await
             .map_err(SwitchError::Target)?
         {
-            return Ok(Some(r));
+            return Ok(Some((i, kind, None)));
         }
-        self.migrate_to(addr).await
+        self.migrate_to(addr)
+            .await
+            .map(|opt| opt.map(|(i, kind, probe)| (i, kind, Some(probe))))
     }
 
     /// A server with `tidb_one_found_rows` gets the count with the next
@@ -1198,6 +1411,7 @@ impl Session {
         let deprecate_eof = self.deprecate_eof();
         let stmts = &self.stmts;
         let b = &mut self.backends[i];
+        let deadline = internal_deadline(&b.addr);
         let mut all = true;
         for chunk in ids.chunks(PREPARE_BATCH_LIMIT) {
             for id in chunk {
@@ -1205,11 +1419,13 @@ impl Session {
                 pkt.push(cmd::STMT_PREPARE);
                 pkt.extend_from_slice(&stmts[id].sql);
                 b.conn.reset_seq();
-                b.conn.write(&pkt).await?;
+                write_internal_at(&mut b.conn, &b.addr, "COM_STMT_PREPARE", &pkt, deadline).await?;
             }
-            b.conn.flush().await?;
+            flush_internal_at(&mut b.conn, &b.addr, "COM_STMT_PREPARE batch", deadline).await?;
             for id in chunk {
-                let first = b.conn.read().await?;
+                let first =
+                    read_internal_at(&mut b.conn, &b.addr, "COM_STMT_PREPARE reply", deadline)
+                        .await?;
                 if wire::kind(&first) != PacketKind::Ok || first.len() < 9 {
                     eprintln!(
                         "locality-router: prepare on {} failed: {}",
@@ -1224,17 +1440,29 @@ impl Session {
                 let nparams = usize::from(u16::from_le_bytes([first[7], first[8]]));
                 for n in [nparams, ncols] {
                     for _ in 0..n {
-                        b.conn.read().await?;
+                        read_internal_at(
+                            &mut b.conn,
+                            &b.addr,
+                            "COM_STMT_PREPARE metadata",
+                            deadline,
+                        )
+                        .await?;
                     }
                     if n > 0 && !deprecate_eof {
-                        b.conn.read().await?;
+                        read_internal_at(&mut b.conn, &b.addr, "COM_STMT_PREPARE EOF", deadline)
+                            .await?;
                     }
                 }
                 if nparams != stmts[id].num_params || ncols != stmts[id].num_columns {
                     b.conn.reset_seq();
-                    b.conn
-                        .send(&stmt_packet_for(cmd::STMT_CLOSE, backend_id))
-                        .await?;
+                    send_internal_at(
+                        &mut b.conn,
+                        &b.addr,
+                        "COM_STMT_CLOSE",
+                        &stmt_packet_for(cmd::STMT_CLOSE, backend_id),
+                        deadline,
+                    )
+                    .await?;
                     all = false;
                     continue;
                 }
@@ -1249,7 +1477,10 @@ impl Session {
     /// `COM_RESET_CONNECTION` + `SET SESSION_STATES` on an open connection or
     /// a new authenticated one.
     #[allow(clippy::too_many_lines)]
-    async fn migrate_to(&mut self, addr: &str) -> Result<Option<(usize, SwitchKind)>, SwitchError> {
+    async fn migrate_to(
+        &mut self,
+        addr: &str,
+    ) -> Result<Option<(usize, SwitchKind, Json)>, SwitchError> {
         let existing = self.backends.iter().position(|b| b.addr == addr);
         let tracking = self.backends[self.cur].tracking;
         let handoff = self.backends[self.cur].handoff;
@@ -1386,26 +1617,28 @@ impl Session {
                 .prepare_restore_ok
                 .fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Some((i, kind)))
+        Ok(Some((i, kind, cur_probe)))
     }
 
     /// Sends `COM_PING` to idle connection `i` and checks for an `OK` reply,
     /// resetting its server-side `wait_timeout` and confirming it can serve.
     async fn ping_backend(&mut self, i: usize) -> bool {
         let b = &mut self.backends[i];
+        let deadline = internal_deadline(&b.addr);
         b.conn.reset_seq();
-        if b.conn.send(&[cmd::PING]).await.is_err() {
+        if send_internal_at(&mut b.conn, &b.addr, "COM_PING", &[cmd::PING], deadline)
+            .await
+            .is_err()
+        {
             return false;
         }
-        let Ok(p) = b.conn.read().await else {
+        let Ok(p) = read_internal_at(&mut b.conn, &b.addr, "COM_PING reply", deadline).await else {
             return false;
         };
-        if wire::kind(&p) != PacketKind::Ok {
+        let Some(s) = idle_ok_status(&p) else {
             return false;
-        }
-        if let Some(s) = wire::ok_status(&p) {
-            self.backends[i].status = s & !status::TIDB_ONE_MASK;
-        }
+        };
+        self.backends[i].status = s;
         true
     }
 
@@ -1435,39 +1668,45 @@ impl Session {
             .filter(|&want| !b.found_rows_var && b.found_rows != Some(want))
     }
 
-    /// Builds the commands that bring the current
-    /// connection up to date (see `catch_up_needed`), and records them as
-    /// applied there. They are computed when something is about to be sent
-    /// to `cur`, never when a switch happens: a catch-up queued for one
-    /// connection must not reach another one after a later switch, be lost
-    /// when a switch fails, or be replayed after the client changed the same
-    /// value (`COM_SET_OPTION`, `COM_RESET_CONNECTION`, `COM_CHANGE_USER`).
-    fn take_catch_up(&mut self, reads_found_rows: bool) -> Vec<(CatchUp, Vec<u8>)> {
-        let cur = self.cur;
+    /// Builds pending catch-up commands for connection `i` without mutating
+    /// `BackendConn`: `lii`, `found_rows`, and `option_synced` advance only
+    /// after `confirm_catch_up` reads and validates each item's full reply.
+    fn build_catch_up(
+        &self,
+        i: usize,
+        reads_found_rows: bool,
+        include_session_vals: bool,
+        include_set_option: bool,
+    ) -> Vec<(CatchUp, Vec<u8>)> {
+        let b = &self.backends[i];
         let mut items = Vec::new();
-        if self.backends[cur].tracking
-            && let Some(v) = self.lii
-            && self.backends[cur].lii != Some(v)
-        {
-            let sql = format!("DO LAST_INSERT_ID({v})");
-            items.push((CatchUp::LastInsertId, query_packet(sql.as_bytes())));
-            self.backends[cur].lii = Some(v);
+        if include_session_vals {
+            if b.tracking
+                && let Some(v) = self.lii
+                && b.lii != Some(v)
+            {
+                let sql = format!("DO LAST_INSERT_ID({v})");
+                items.push((CatchUp::LastInsertId(v), query_packet(sql.as_bytes())));
+            }
+            if reads_found_rows
+                && self.found_rows_owed(i)
+                && let Some(v) = self.found_rows
+            {
+                let sql = format!("SET SESSION tidb_one_found_rows = {v}");
+                items.push((CatchUp::FoundRows(v), query_packet(sql.as_bytes())));
+            }
         }
-        if reads_found_rows
-            && self.found_rows_owed(cur)
-            && let Some(v) = self.found_rows
+        if include_set_option
+            && let Some(opt) = &self.set_option
+            && b.option_synced < self.option_version
         {
-            let sql = format!("SET SESSION tidb_one_found_rows = {v}");
-            items.push((CatchUp::FoundRows, query_packet(sql.as_bytes())));
-            self.backends[cur].found_rows = Some(v);
-        }
-        if let Some(opt) = &self.set_option
-            && self.backends[cur].option_synced < self.option_version
-        {
-            items.push((CatchUp::SetOption, opt.clone()));
-            self.backends[cur].option_synced = self.option_version;
+            items.push((CatchUp::SetOption(self.option_version), opt.clone()));
         }
         items
+    }
+
+    fn pending_catch_up(&self, i: usize, reads_found_rows: bool) -> Vec<(CatchUp, Vec<u8>)> {
+        self.build_catch_up(i, reads_found_rows, true, true)
     }
 
     /// Re-synchronizes the open connection `i`: `COM_RESET_CONNECTION`,
@@ -1481,12 +1720,35 @@ impl Session {
     ) -> io::Result<Apply> {
         let probe_fr = self.backends[self.cur].tracking;
         let b = &mut self.backends[i];
+        let deadline = internal_deadline(&b.addr);
         b.conn.reset_seq();
-        b.conn.write(&[cmd::RESET_CONNECTION]).await?;
-        write_states_and_handoff_probe(&mut b.conn, states, want_handoff, probe_fr).await?;
-        let reset = b.conn.read().await?;
-        let (applied, handoff_ok, fr_ok) =
-            read_states_and_handoff_probe(&mut b.conn, want_handoff, probe_fr).await?;
+        write_internal_at(
+            &mut b.conn,
+            &b.addr,
+            "COM_RESET_CONNECTION",
+            &[cmd::RESET_CONNECTION],
+            deadline,
+        )
+        .await?;
+        write_states_and_handoff_probe_at(
+            &mut b.conn,
+            &b.addr,
+            states,
+            want_handoff,
+            probe_fr,
+            deadline,
+        )
+        .await?;
+        let reset =
+            read_internal_at(&mut b.conn, &b.addr, "COM_RESET_CONNECTION reply", deadline).await?;
+        let (applied, handoff_ok, fr_ok) = read_states_and_handoff_probe_at(
+            &mut b.conn,
+            &b.addr,
+            want_handoff,
+            probe_fr,
+            deadline,
+        )
+        .await?;
         b.found_rows_var = fr_ok;
         if idle_ok_status(&reset).is_none() {
             return Ok(Apply::ResetRefused);
@@ -1510,23 +1772,45 @@ impl Session {
         want_handoff: bool,
     ) -> io::Result<(usize, bool)> {
         let token = token.ok_or_else(|| other("no session token for a new connection"))?;
-        let mut conn = dial(addr).await?;
-        let greeting = conn.read().await?;
+        let deadline = internal_deadline(addr);
+        let mut conn = dial_at(addr, deadline).await?;
+        let greeting = read_internal_at(&mut conn, addr, "backend greeting", deadline).await?;
         let g = wire::Greeting::parse(&greeting).ok_or_else(|| other("bad greeting"))?;
         let caps = self.caps & g.capabilities;
         let db = self.db.as_ref().map(|d| d.as_bytes().to_vec());
         let resp = self
             .hs
             .encode(caps, "tidb_session_token", token, db.as_deref());
-        let mut conn =
-            send_login(conn, addr, g.capabilities, resp, self.backend_tls.as_ref()).await?;
+        let mut conn = send_login_at(
+            conn,
+            addr,
+            g.capabilities,
+            resp,
+            self.backend_tls.as_ref(),
+            deadline,
+        )
+        .await?;
+        let mut auth_switches = 0usize;
         loop {
-            let p = conn.read().await?;
+            let p = read_internal_at(&mut conn, addr, "session token auth reply", deadline).await?;
             match p.first() {
                 Some(0x00) => break,
                 Some(0xfe) => {
+                    auth_switches += 1;
+                    if auth_switches > MAX_TOKEN_AUTH_SWITCHES {
+                        return Err(other(format!(
+                            "too many session token auth switches from {addr}"
+                        )));
+                    }
                     // Auth switch: answer with the token again.
-                    conn.send(token).await?;
+                    send_internal_at(
+                        &mut conn,
+                        addr,
+                        "session token auth switch reply",
+                        token,
+                        deadline,
+                    )
+                    .await?;
                 }
                 _ => {
                     return Err(other(format!(
@@ -1537,9 +1821,18 @@ impl Session {
             }
         }
         let probe_fr = self.backends[self.cur].tracking;
-        write_states_and_handoff_probe(&mut conn, states, want_handoff, probe_fr).await?;
+        write_states_and_handoff_probe_at(
+            &mut conn,
+            addr,
+            states,
+            want_handoff,
+            probe_fr,
+            deadline,
+        )
+        .await?;
         let (p, handoff_ok, fr_ok) =
-            read_states_and_handoff_probe(&mut conn, want_handoff, probe_fr).await?;
+            read_states_and_handoff_probe_at(&mut conn, addr, want_handoff, probe_fr, deadline)
+                .await?;
         if wire::kind(&p) != PacketKind::Ok {
             return Err(other(format!(
                 "SET SESSION_STATES on {addr}: {}",
@@ -1563,10 +1856,19 @@ impl Session {
     /// The second column is NULL on servers without session signing certificates.
     async fn show_session_states(&mut self, i: usize) -> io::Result<(String, Option<Vec<u8>>)> {
         let deprecate_eof = self.deprecate_eof();
-        let b = &mut self.backends[i].conn;
-        b.reset_seq();
-        b.send(b"\x03SHOW SESSION_STATES").await?;
-        let first = b.read().await?;
+        let b = &mut self.backends[i];
+        let deadline = internal_deadline(&b.addr);
+        b.conn.reset_seq();
+        send_internal_at(
+            &mut b.conn,
+            &b.addr,
+            "SHOW SESSION_STATES",
+            b"\x03SHOW SESSION_STATES",
+            deadline,
+        )
+        .await?;
+        let first =
+            read_internal_at(&mut b.conn, &b.addr, "SHOW SESSION_STATES header", deadline).await?;
         if wire::kind(&first) == PacketKind::Err {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1575,15 +1877,28 @@ impl Session {
         }
         let mut pos = 0;
         let ncols = wire::lenenc_int(&first, &mut pos).unwrap_or(0);
+        if ncols == 0 || ncols > MAX_SESSION_STATES_COLS {
+            return Err(other(format!(
+                "invalid SHOW SESSION_STATES column count {ncols} on {}",
+                b.addr
+            )));
+        }
         for _ in 0..ncols {
-            b.read().await?;
+            read_internal_at(&mut b.conn, &b.addr, "SHOW SESSION_STATES column", deadline).await?;
         }
         if !deprecate_eof {
-            b.read().await?;
+            read_internal_at(
+                &mut b.conn,
+                &b.addr,
+                "SHOW SESSION_STATES column EOF",
+                deadline,
+            )
+            .await?;
         }
         let mut row = None;
         loop {
-            let p = b.read().await?;
+            let p =
+                read_internal_at(&mut b.conn, &b.addr, "SHOW SESSION_STATES row", deadline).await?;
             match wire::kind(&p) {
                 PacketKind::Eof => break,
                 PacketKind::Err => {
@@ -1614,6 +1929,7 @@ impl Session {
         {
             return self.hand_off(addr, h, pkt, &c, None).await;
         }
+        let reads_fr = may_read_found_rows(Some(&c));
         if self.at_boundary() {
             let (addr, _) = self.route(&c, self.db.as_deref(), None);
             if addr.is_some() {
@@ -1622,10 +1938,9 @@ impl Session {
                     .txn_routed
                     .fetch_add(1, Ordering::Relaxed);
             }
-            self.switch_to(addr, c.prev_dependent).await?;
+            self.switch_to(addr, c.prev_dependent, reads_fr).await?;
         }
-        self.send_with_catch_up(pkt, may_read_found_rows(Some(&c)))
-            .await?;
+        self.send_with_catch_up(pkt, reads_fr).await?;
         self.relay_statement(false, &c, false).await?;
         Ok(())
     }
@@ -1687,67 +2002,103 @@ impl Session {
         .await
     }
 
-    /// Send catch-up commands in one write with the client command. For
-    /// verification, compare states after catch-up and before execution.
+    /// Confirms any pending catch-up commands before writing `pkt`. When no
+    /// catch-up is owed, `pkt` is sent directly in a single write (0 extra RTT).
     async fn send_with_catch_up(&mut self, pkt: &[u8], reads_found_rows: bool) -> io::Result<()> {
-        let items = self.take_catch_up(reads_found_rows);
-        let cur = self.cur;
-        let b = &mut self.backends[cur].conn;
-        for (_, item) in &items {
-            b.reset_seq();
-            b.write(item).await?;
+        let items = self.pending_catch_up(self.cur, reads_found_rows);
+        if !items.is_empty() {
+            self.confirm_catch_up(self.cur, &items).await?;
         }
-        let verify = self.verify_from.take();
-        if verify.is_none() {
-            b.reset_seq();
-            b.send(pkt).await?;
-        } else if !items.is_empty() {
-            b.flush().await?;
-        }
-        self.read_catch_up(cur, &items).await?;
-        if let Some(from) = verify {
+        if let Some(from) = self.verify_from.take() {
             self.verify(from).await?;
-            self.forward(pkt).await?;
         }
-        Ok(())
+        self.forward(pkt).await
     }
 
-    /// Reads the replies to the catch-up commands `items` sent to connection
-    /// `cur`.
-    async fn read_catch_up(&mut self, cur: usize, items: &[(CatchUp, Vec<u8>)]) -> io::Result<()> {
+    /// Coalesces `items` into one TCP flush on connection `i`, then reads and
+    /// strictly validates every catch-up reply before advancing `BackendConn`
+    /// state or allowing any business packet onto `i`.
+    async fn confirm_catch_up(&mut self, i: usize, items: &[(CatchUp, Vec<u8>)]) -> io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let was_in_trans = self.backends[i].in_trans();
         let deprecate_eof = self.deprecate_eof();
+        let deadline = internal_deadline(&self.backends[i].addr);
+        {
+            let b = &mut self.backends[i];
+            for (what, item) in items {
+                b.conn.reset_seq();
+                write_internal_at(&mut b.conn, &b.addr, what.label(), item, deadline).await?;
+            }
+            flush_internal_at(&mut b.conn, &b.addr, "catch-up commands", deadline).await?;
+        }
+        self.router
+            .counters
+            .switch_round_trips
+            .fetch_add(1, Ordering::Relaxed);
         for (what, _) in items {
-            let p = self.backends[cur].conn.read().await?;
-            match wire::kind(&p) {
-                PacketKind::Ok | PacketKind::Eof => {
-                    let ok_form = wire::kind(&p) == PacketKind::Ok || deprecate_eof;
-                    let s = if ok_form {
-                        wire::ok_status(&p)
+            let p = timeout_at(deadline, self.backends[i].conn.read())
+                .await
+                .map_err(|_| {
+                    timed_out(format!(
+                        "{} catch-up timed out on {}",
+                        what.label(),
+                        self.backends[i].addr
+                    ))
+                })?
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "{} catch-up failed on {}: {e}",
+                            what.label(),
+                            self.backends[i].addr
+                        ),
+                    )
+                })?;
+            let raw_status = match (*what, wire::kind(&p)) {
+                (CatchUp::LastInsertId(_) | CatchUp::FoundRows(_), PacketKind::Ok) => {
+                    wire::ok_status_strict(&p)
+                }
+                (CatchUp::SetOption(_), PacketKind::Ok) if deprecate_eof => {
+                    wire::ok_status_strict(&p)
+                }
+                (CatchUp::SetOption(_), PacketKind::Eof) => {
+                    if deprecate_eof {
+                        wire::ok_status_strict(&p)
                     } else {
-                        wire::eof_status(&p, false)
-                    };
-                    if let Some(s) = s {
-                        self.backends[cur].status = s & !status::TIDB_ONE_MASK;
+                        (p.len() >= 5 && p.len() < 9)
+                            .then(|| wire::eof_status(&p, false))
+                            .flatten()
                     }
                 }
-                _ => {
-                    // The command behind it may have read the old value.
-                    // The variable answered the probe on this connection,
-                    // so only interference (KILL QUERY) gets here.
-                    if *what == CatchUp::FoundRows {
-                        return Err(other(format!(
-                            "FOUND_ROWS() catch-up failed on {}: {}",
-                            self.backends[cur].addr,
-                            err_text(&p)
-                        )));
-                    }
-                    eprintln!(
-                        "locality-router: catch-up command failed on {}: {}",
-                        self.backends[cur].addr,
-                        err_text(&p)
-                    );
-                    self.backends[cur].lii = None;
-                }
+                _ => None,
+            };
+            let Some(raw_s) = raw_status else {
+                return Err(other(format!(
+                    "{} catch-up failed on {}: {}",
+                    what.label(),
+                    self.backends[i].addr,
+                    err_text(&p)
+                )));
+            };
+            let clean_s = raw_s & !status::TIDB_ONE_MASK;
+            if (clean_s & status::IN_TRANS != 0) != was_in_trans
+                || clean_s & status::MORE_RESULTS != 0
+            {
+                return Err(other(format!(
+                    "{} catch-up failed on {}: unexpected server status 0x{clean_s:04x}",
+                    what.label(),
+                    self.backends[i].addr
+                )));
+            }
+            let b = &mut self.backends[i];
+            b.status = clean_s;
+            match *what {
+                CatchUp::LastInsertId(v) => b.lii = Some(v),
+                CatchUp::FoundRows(v) => b.found_rows = Some(v),
+                CatchUp::SetOption(ver) => b.option_synced = ver,
             }
         }
         Ok(())
@@ -1794,9 +2145,24 @@ impl Session {
     async fn ready_handoff_target(
         &mut self,
         addr: &str,
+        reads_found_rows: bool,
     ) -> io::Result<Result<(Option<(usize, SwitchKind)>, bool), ()>> {
         match self.warm_target(addr, false).await {
-            Ok(Some(ready)) => return Ok(Ok((Some(ready), false))),
+            Ok(Some((to, kind))) => {
+                let items = self.pending_catch_up(to, reads_found_rows);
+                if !items.is_empty()
+                    && let Err(e) = self.confirm_catch_up(to, &items).await
+                {
+                    eprintln!("locality-router: warm handoff catch-up on {addr} failed: {e}");
+                    self.retire_backend(to, false).await;
+                    self.router
+                        .counters
+                        .switch_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Ok((None, false)));
+                }
+                return Ok(Ok((Some((to, kind)), false)));
+            }
             Ok(None) => {}
             Err(e) => {
                 eprintln!("locality-router: warm handoff to {addr} failed: {e}");
@@ -1820,7 +2186,25 @@ impl Session {
         }
         self.end_txn(self.cur).await?;
         let ready = match self.migrate_to(addr).await {
-            Ok(r) => r,
+            Ok(Some((to, kind, mut cur_probe))) => {
+                let items = self.pending_catch_up(to, reads_found_rows);
+                if !items.is_empty()
+                    && let Err(e) = self.confirm_catch_up(to, &items).await
+                {
+                    eprintln!("locality-router: migrated handoff catch-up on {addr} failed: {e}");
+                    self.retire_backend(to, false).await;
+                    self.restore_probe_results_on(self.cur, &mut cur_probe)
+                        .await?;
+                    self.router
+                        .counters
+                        .switch_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    None
+                } else {
+                    Some((to, kind))
+                }
+            }
+            Ok(None) => None,
             Err(SwitchError::Source(e)) => return Err(e),
             Err(SwitchError::Target(e)) => {
                 eprintln!(
@@ -1850,7 +2234,8 @@ impl Session {
         self.verify_from = None;
         // Ready the target. One that needs the session states gets them only
         // after the empty transaction on `cur` is rolled back.
-        let Ok((ready, ended)) = self.ready_handoff_target(&addr).await? else {
+        let reads_fr = may_read_found_rows(Some(c));
+        let Ok((ready, ended)) = self.ready_handoff_target(&addr, reads_fr).await? else {
             return self.run_in_place(h, pkt, c, exec, false).await;
         };
         let Some((to, kind)) = ready else {
@@ -1918,9 +2303,9 @@ impl Session {
         let rollback = if ended {
             None
         } else {
-            let b = &mut self.backends[from].conn;
-            b.reset_seq();
-            Some(b.send(&query_packet(b"ROLLBACK")).await)
+            let b = &mut self.backends[from];
+            b.conn.reset_seq();
+            Some(send_internal(&mut b.conn, &b.addr, "ROLLBACK", &query_packet(b"ROLLBACK")).await)
         };
         self.relay_statement(false, c, exec.is_some()).await?;
         if let Some((id, _)) = exec {
@@ -1945,17 +2330,30 @@ impl Session {
 
     /// Rolls back the empty transaction on connection `i`.
     async fn end_txn(&mut self, i: usize) -> io::Result<()> {
+        let deadline = internal_deadline(&self.backends[i].addr);
         let b = &mut self.backends[i];
         b.conn.reset_seq();
-        b.conn.send(&query_packet(b"ROLLBACK")).await?;
-        self.finish_rollback(i).await
+        send_internal_at(
+            &mut b.conn,
+            &b.addr,
+            "ROLLBACK",
+            &query_packet(b"ROLLBACK"),
+            deadline,
+        )
+        .await?;
+        self.finish_rollback_at(i, deadline).await
     }
 
     /// Before reusing either handoff connection, confirm that `ROLLBACK`
     /// left neither a transaction nor unread results on it.
     async fn finish_rollback(&mut self, i: usize) -> io::Result<()> {
+        let deadline = internal_deadline(&self.backends[i].addr);
+        self.finish_rollback_at(i, deadline).await
+    }
+
+    async fn finish_rollback_at(&mut self, i: usize, deadline: TokioInstant) -> io::Result<()> {
         let b = &mut self.backends[i];
-        let p = b.conn.read().await?;
+        let p = read_internal_at(&mut b.conn, &b.addr, "ROLLBACK reply", deadline).await?;
         b.status = idle_ok_status(&p).ok_or_else(|| {
             other(format!(
                 "invalid ROLLBACK reply on {}: {}",
@@ -1971,29 +2369,54 @@ impl Session {
     /// any catch-up. Returns true if the transaction started at that TS: the
     /// statement's response is next. Otherwise the statement did not run in
     /// the transaction; its response was dropped and `cur` has no transaction.
+    #[allow(clippy::too_many_lines)]
     async fn begin_at(
         &mut self,
         h: Handoff,
         pkt: &[u8],
         reads_found_rows: bool,
     ) -> io::Result<bool> {
-        let items = self.take_catch_up(reads_found_rows);
+        let cur = self.cur;
+        let items = self.pending_catch_up(cur, reads_found_rows);
+        if !items.is_empty() {
+            self.confirm_catch_up(cur, &items).await?;
+        }
+        let deadline = internal_deadline(&self.backends[cur].addr);
         let arm =
             query_packet(format!("SET SESSION tidb_one_txn_start_ts = {}", h.start_ts).as_bytes());
         let begin_pkt = query_packet(h.begin.as_bytes());
-        let cur = self.cur;
         {
-            let b = &mut self.backends[cur].conn;
-            for item in items.iter().map(|(_, p)| p).chain([&arm, &begin_pkt]) {
-                b.reset_seq();
-                b.write(item).await?;
+            let b = &mut self.backends[cur];
+            for item in [&arm, &begin_pkt] {
+                b.conn.reset_seq();
+                write_internal_at(
+                    &mut b.conn,
+                    &b.addr,
+                    "transaction handoff setup",
+                    item,
+                    deadline,
+                )
+                .await?;
             }
-            b.reset_seq();
-            b.send(pkt).await?;
+            b.conn.reset_seq();
+            send_internal_at(
+                &mut b.conn,
+                &b.addr,
+                "transaction handoff batch",
+                pkt,
+                deadline,
+            )
+            .await?;
         }
-        self.read_catch_up(cur, &items).await?;
-        let armed = self.backends[cur].conn.read().await?;
-        let began = self.backends[cur].conn.read().await?;
+        let b = &mut self.backends[cur];
+        let armed = read_internal_at(
+            &mut b.conn,
+            &b.addr,
+            "tidb_one_txn_start_ts reply",
+            deadline,
+        )
+        .await?;
+        let began = read_internal_at(&mut b.conn, &b.addr, "BEGIN reply", deadline).await?;
         if !matches!(wire::kind(&armed), PacketKind::Ok | PacketKind::Err)
             || !matches!(wire::kind(&began), PacketKind::Ok | PacketKind::Err)
         {
@@ -2051,11 +2474,23 @@ impl Session {
             // Any refusal, malformed packet, or residual transaction state
             // retires this target connection so a stale start TS can never leak.
             let b = &mut self.backends[cur];
+            let disarm_deadline = internal_deadline(&b.addr);
             b.conn.reset_seq();
-            b.conn
-                .send(&query_packet(b"SET SESSION tidb_one_txn_start_ts = 0"))
-                .await?;
-            let p = b.conn.read().await?;
+            send_internal_at(
+                &mut b.conn,
+                &b.addr,
+                "tidb_one_txn_start_ts disarm",
+                &query_packet(b"SET SESSION tidb_one_txn_start_ts = 0"),
+                disarm_deadline,
+            )
+            .await?;
+            let p = read_internal_at(
+                &mut b.conn,
+                &b.addr,
+                "tidb_one_txn_start_ts disarm reply",
+                disarm_deadline,
+            )
+            .await?;
             if wire::kind(&p) != PacketKind::Ok {
                 return Err(other(format!(
                     "failed to disarm tidb_one_txn_start_ts on {}: {}",
@@ -2709,6 +3144,7 @@ impl Session {
                 return self.hand_off(addr, h, pkt, &c, Some((id, layout))).await;
             }
         }
+        let reads_fr = cursor || may_read_found_rows(entry.as_deref());
         if self.at_boundary()
             && let Some(c) = &entry
         {
@@ -2719,15 +3155,21 @@ impl Session {
                     .txn_routed
                     .fetch_add(1, Ordering::Relaxed);
             }
-            self.switch_to(addr, c.prev_dependent).await?;
+            self.switch_to(addr, c.prev_dependent, reads_fr).await?;
         }
         self.map_stmt_id(pkt);
         self.ensure_execute_types(id, layout, pkt);
+        let items = self.pending_catch_up(self.cur, reads_fr);
+        if !items.is_empty() {
+            self.confirm_catch_up(self.cur, &items).await?;
+        }
         if self.can_pipeline_execute(cursor, entry.as_deref()) {
             return self.execute_pipelined_batch(pkt, entry).await;
         }
-        self.send_with_catch_up(pkt, cursor || may_read_found_rows(entry.as_deref()))
-            .await?;
+        if let Some(from) = self.verify_from.take() {
+            self.verify(from).await?;
+        }
+        self.forward(pkt).await?;
         self.long_data.remove(&id);
         let ok = match entry {
             Some(c) => self.relay_statement(cursor, &c, true).await?,
@@ -2915,8 +3357,14 @@ impl Session {
             }
             let mut p = pkt.to_vec();
             set_stmt_id(&mut p, backend_id);
-            self.backends[i].conn.reset_seq();
-            if let Err(e) = self.backends[i].conn.send(&p).await {
+            let b = &mut self.backends[i];
+            b.conn.reset_seq();
+            let send_res = if i == self.cur {
+                b.conn.send(&p).await
+            } else {
+                send_internal(&mut b.conn, &b.addr, "COM_STMT_CLOSE", &p).await
+            };
+            if let Err(e) = send_res {
                 if i == self.cur {
                     return Err(e);
                 }
@@ -3035,7 +3483,7 @@ impl Session {
         for mut b in self.backends.drain(..) {
             if b.conn.is_idle_open() {
                 b.conn.reset_seq();
-                let _ = b.conn.send(&[cmd::QUIT]).await;
+                let _ = send_internal(&mut b.conn, &b.addr, "COM_QUIT", &[cmd::QUIT]).await;
             }
         }
         self.backends.push(keep);
@@ -3130,8 +3578,24 @@ fn idle_ok_status(p: &[u8]) -> Option<u16> {
     if wire::kind(p) != PacketKind::Ok {
         return None;
     }
-    let s = wire::ok_status(p)? & !status::TIDB_ONE_MASK;
+    let s = wire::ok_status_strict(p)? & !status::TIDB_ONE_MASK;
     (s & (status::IN_TRANS | status::MORE_RESULTS) == 0).then_some(s)
+}
+
+/// Validates a probe reply: complete idle `OK` yields `Ok(Some(status))`,
+/// explicit `ERR` (unsupported variable) yields `Ok(None)`, and any truncated
+/// `OK`, non-idle status, or unexpected packet returns `Err`.
+fn probe_ok_status(p: &[u8], addr: &str, what: &str) -> io::Result<Option<u16>> {
+    match wire::kind(p) {
+        PacketKind::Ok => idle_ok_status(p)
+            .map(Some)
+            .ok_or_else(|| other(format!("invalid {what} OK reply on {addr}"))),
+        PacketKind::Err => Ok(None),
+        _ => Err(other(format!(
+            "unexpected {what} reply on {addr}: {}",
+            err_text(p)
+        ))),
+    }
 }
 
 fn err_text(p: &[u8]) -> String {
@@ -3198,41 +3662,67 @@ fn set_states_packet(states: &str) -> Vec<u8> {
 /// Writes `SET SESSION_STATES` and, pipelined in the same TCP flush, a
 /// `SET SESSION tidb_one_txn_handoff = ON` probe (when `want_handoff`) and the
 /// `tidb_one_found_rows` probe (when `probe_found_rows`).
-async fn write_states_and_handoff_probe(
+async fn write_states_and_handoff_probe_at(
     conn: &mut PacketConn,
+    addr: &str,
     states: &str,
     want_handoff: bool,
     probe_found_rows: bool,
+    deadline: TokioInstant,
 ) -> io::Result<()> {
     conn.reset_seq();
-    conn.write(&set_states_packet(states)).await?;
+    write_internal_at(
+        conn,
+        addr,
+        "SET SESSION_STATES",
+        &set_states_packet(states),
+        deadline,
+    )
+    .await?;
     if want_handoff {
         conn.reset_seq();
-        conn.write(&query_packet(b"SET SESSION tidb_one_txn_handoff = ON"))
-            .await?;
+        write_internal_at(
+            conn,
+            addr,
+            "tidb_one_txn_handoff probe",
+            &query_packet(b"SET SESSION tidb_one_txn_handoff = ON"),
+            deadline,
+        )
+        .await?;
     }
     if probe_found_rows {
         conn.reset_seq();
-        conn.write(&query_packet(FOUND_ROWS_PROBE)).await?;
+        write_internal_at(
+            conn,
+            addr,
+            "tidb_one_found_rows probe",
+            &query_packet(FOUND_ROWS_PROBE),
+            deadline,
+        )
+        .await?;
     }
-    conn.flush().await
+    flush_internal_at(conn, addr, "SET SESSION_STATES batch", deadline).await
 }
 
-/// Reads the replies `write_states_and_handoff_probe` asked for, returning
-/// `(applied, handoff_ok, found_rows_ok)`.
-async fn read_states_and_handoff_probe(
+/// Reads the replies `write_states_and_handoff_probe_at` asked for within a
+/// single whole-command deadline, returning `(applied, handoff_ok, found_rows_ok)`.
+async fn read_states_and_handoff_probe_at(
     conn: &mut PacketConn,
+    addr: &str,
     want_handoff: bool,
     probe_found_rows: bool,
+    deadline: TokioInstant,
 ) -> io::Result<(Vec<u8>, bool, bool)> {
-    let applied = conn.read().await?;
+    let applied = read_internal_at(conn, addr, "SET SESSION_STATES reply", deadline).await?;
     let handoff_ok = if want_handoff {
-        wire::kind(&conn.read().await?) == PacketKind::Ok
+        let p = read_internal_at(conn, addr, "tidb_one_txn_handoff probe", deadline).await?;
+        probe_ok_status(&p, addr, "tidb_one_txn_handoff probe")?.is_some()
     } else {
         false
     };
     let found_rows_ok = if probe_found_rows {
-        wire::kind(&conn.read().await?) == PacketKind::Ok
+        let p = read_internal_at(conn, addr, "tidb_one_found_rows probe", deadline).await?;
+        probe_ok_status(&p, addr, "tidb_one_found_rows probe")?.is_some()
     } else {
         false
     };
@@ -3534,6 +4024,7 @@ fn route_params<'a>(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_lines, clippy::if_not_else)]
 mod tests {
     use super::*;
 
@@ -3740,6 +4231,8 @@ mod tests {
     static MOCK_NO_FOUND_ROWS_VAR: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
     /// Exact mock connection ID -> failure mode (`"err"`, `"malformed"`,
     /// `"bad_status"`) for `SET SESSION tidb_one_txn_start_ts = 0`.
+    static MOCK_CATCH_UP_FAULTS: std::sync::Mutex<Vec<(u32, &'static str)>> =
+        std::sync::Mutex::new(Vec::new());
     static MOCK_DISARM_FAIL: std::sync::Mutex<Vec<(u32, &'static str)>> =
         std::sync::Mutex::new(Vec::new());
     /// Overrides for the reply to `ROLLBACK`, keyed by exact connection ID.
@@ -4664,6 +5157,8 @@ mod tests {
             );
             request
         };
+        let client_deprecate_eof =
+            HandshakeResponse::flags(&hs_pkt).unwrap_or_default() & cap::DEPRECATE_EOF != 0;
         let mut cur_user = b"root".to_vec();
         let mut db = String::new();
         if let Some(hs) = parse_mock_handshake(&hs_pkt) {
@@ -4852,13 +5347,27 @@ mod tests {
                                 .await?;
                         }
                     } else if let Some(v) = up.strip_prefix("SET SESSION TIDB_ONE_FOUND_ROWS = ") {
-                        if mock_knob(&MOCK_NO_FOUND_ROWS_VAR, id) {
+                        let fr_fault = MOCK_CATCH_UP_FAULTS.lock().ok().and_then(|f| {
+                            f.iter().rev().find(|(cid, _)| *cid == id).map(|(_, m)| *m)
+                        });
+                        if mock_knob(&MOCK_NO_FOUND_ROWS_VAR, id) || fr_fault == Some("fr_err") {
                             conn.send(&wire::err_packet(
                                 1193,
                                 b"HY000",
                                 "Unknown system variable 'tidb_one_found_rows'",
                             ))
                             .await?;
+                        } else if fr_fault == Some("fr_short") {
+                            conn.send(&[0x00, 0x00]).await?;
+                        } else if fr_fault == Some("fr_no_warnings") {
+                            let mut p = ok_with(466_000_000_000_000_000, status::AUTOCOMMIT);
+                            p.truncate(p.len() - 2);
+                            conn.send(&p).await?;
+                        } else if fr_fault == Some("fr_no_reply") {
+                            log_push(&log, format!("{id} suppressed_fr_reply"));
+                        } else if fr_fault == Some("fr_bad_status") {
+                            conn.send(&ok_with(0, status::AUTOCOMMIT | status::MORE_RESULTS))
+                                .await?;
                         } else {
                             // `@@tidb_one_found_rows` keeps the value.
                             if let Ok(n) = v.trim().parse::<u64>() {
@@ -4892,7 +5401,25 @@ mod tests {
                         states.tx_read_ts.clone_from(&one_shot_ts);
                         let json = states.snapshot();
                         let tok = format!("tok:{}", String::from_utf8_lossy(&cur_user));
-                        send_row(&mut conn, &[&json, &tok]).await?;
+                        if client_deprecate_eof {
+                            send_row(&mut conn, &[&json, &tok]).await?;
+                        } else {
+                            let st = status::AUTOCOMMIT.to_le_bytes();
+                            conn.write(&[2]).await?;
+                            for _ in 0..2 {
+                                conn.write(b"\x03def\0\0\0\x01v\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0")
+                                    .await?;
+                            }
+                            conn.write(&[0xfe, 0, 0, st[0], st[1]]).await?;
+                            let mut row = Vec::new();
+                            for v in [&json, &tok] {
+                                wire::put_lenenc_int(&mut row, v.len() as u64);
+                                row.extend_from_slice(v.as_bytes());
+                            }
+                            conn.write(&row).await?;
+                            conn.write(&[0xfe, 0, 0, st[0], st[1]]).await?;
+                            conn.flush().await?;
+                        }
                         found_rows = 1;
                     } else if up.starts_with("SET SESSION_STATES")
                         && mock_knob(&MOCK_REFUSE_STATES, id)
@@ -5071,6 +5598,78 @@ mod tests {
                             "only support read-only statement during read-only staleness transactions",
                         ))
                         .await?;
+                    } else if (matches!(id, 41300 | 43300) && up == "DO LAST_INSERT_ID(42)")
+                        || (up.starts_with("DO LAST_INSERT_ID(")
+                            && MOCK_CATCH_UP_FAULTS.lock().ok().is_some_and(|f| {
+                                f.iter()
+                                    .rev()
+                                    .find(|(cid, _)| *cid == id)
+                                    .is_some_and(|(_, m)| *m == "lii_err")
+                            }))
+                    {
+                        conn.send(&wire::err_packet(1317, b"70100", "interrupted"))
+                            .await?;
+                    } else if up.starts_with("DO LAST_INSERT_ID(")
+                        && let Some(mode) = MOCK_CATCH_UP_FAULTS.lock().ok().and_then(|f| {
+                            f.iter()
+                                .rev()
+                                .find(|(cid, _)| *cid == id)
+                                .map(|(_, m)| *m)
+                                .filter(|m| m.starts_with("lii_"))
+                        })
+                    {
+                        match mode {
+                            "lii_short" => conn.send(&[0x00, 0x00]).await?,
+                            "lii_no_warnings" => {
+                                let mut p = ok_with(466_000_000_000_000_000, status::AUTOCOMMIT);
+                                p.truncate(p.len() - 2);
+                                conn.send(&p).await?;
+                            }
+                            "lii_no_reply" => {
+                                log_push(&log, format!("{id} suppressed_lii_reply"));
+                            }
+                            "lii_bad_in_trans" => {
+                                conn.send(&ok_with(0, status::AUTOCOMMIT | status::IN_TRANS))
+                                    .await?;
+                            }
+                            "lii_bad_more_results" => {
+                                conn.send(&ok_with(0, status::AUTOCOMMIT | status::MORE_RESULTS))
+                                    .await?;
+                            }
+                            _ => {
+                                conn.send(&wire::err_packet(1317, b"70100", "interrupted"))
+                                    .await?;
+                            }
+                        }
+                    } else if up.starts_with("UPDATE T2 SET REF = LAST_INSERT_ID()") {
+                        log_push(&log, format!("{id} wrote_lii={lii}"));
+                        conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
+                            .await?;
+                    } else if up.contains("/* MOCK_DUP */") {
+                        conn.send(&wire::err_packet(1062, b"23000", "Duplicate entry '1'"))
+                            .await?;
+                    } else if up
+                        == "UPDATE T2 SET V = 1 WHERE ID = 1; UPDATE T2 SET V = 2 WHERE ID = 1"
+                    {
+                        let st1 = status::AUTOCOMMIT | status::MORE_RESULTS;
+                        conn.write(&ok_with(0, st1)).await?;
+                        conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
+                            .await?;
+                    } else if up == "SELECT 10 FROM T2; SELECT 20 FROM T2" {
+                        conn.write(&[1]).await?;
+                        conn.write(b"\x03def\0\0\0\x01v\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0")
+                            .await?;
+                        conn.write(b"\x0210").await?;
+                        let st1 = (status::AUTOCOMMIT | status::MORE_RESULTS).to_le_bytes();
+                        conn.write(&[0xfe, 0, 0, st1[0], st1[1], 0, 0]).await?;
+                        conn.write(&[1]).await?;
+                        conn.write(b"\x03def\0\0\0\x01v\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0")
+                            .await?;
+                        conn.write(b"\x0220").await?;
+                        let st2 = status::AUTOCOMMIT.to_le_bytes();
+                        conn.write(&[0xfe, 0, 0, st2[0], st2[1], 0, 0]).await?;
+                        conn.flush().await?;
+                        found_rows = 1;
                     } else if up == "DO LAST_INSERT_ID(42); DO LAST_INSERT_ID(0)" {
                         let flags = status::AUTOCOMMIT
                             | status::TIDB_ONE_LAST_INSERT_ID
@@ -5175,11 +5774,70 @@ mod tests {
                 cmd::SET_OPTION => {
                     let v = pkt.get(1).copied().unwrap_or(0);
                     log_push(&log, format!("{id} set_option {v}"));
-                    if v > 1 {
+                    let opt_fault = MOCK_CATCH_UP_FAULTS.lock().ok().and_then(|f| {
+                        f.iter()
+                            .rev()
+                            .find(|(cid, _)| *cid == id)
+                            .map(|(_, m)| *m)
+                            .filter(|m| m.starts_with("set_option_"))
+                    });
+                    if let Some(mode) = opt_fault {
+                        match mode {
+                            "set_option_err" => {
+                                conn.send(&wire::err_packet(1835, b"HY000", "bad option"))
+                                    .await?;
+                            }
+                            "set_option_short" => {
+                                conn.send(&[0xfe, 0x00]).await?;
+                            }
+                            "set_option_no_reply" => {
+                                log_push(&log, format!("{id} suppressed_set_option_reply"));
+                            }
+                            "set_option_bad_in_trans" => {
+                                let st = if in_trans {
+                                    status::AUTOCOMMIT
+                                } else {
+                                    status::AUTOCOMMIT | status::IN_TRANS
+                                };
+                                conn.send(&ok_with(0, st)).await?;
+                            }
+                            "set_option_bad_more_results" => {
+                                let mut st = status::AUTOCOMMIT | status::MORE_RESULTS;
+                                if in_trans {
+                                    st |= status::IN_TRANS;
+                                }
+                                conn.send(&ok_with(0, st)).await?;
+                            }
+                            "set_option_eof_classic" => {
+                                let mut st = status::AUTOCOMMIT;
+                                if in_trans {
+                                    st |= status::IN_TRANS;
+                                }
+                                let b = st.to_le_bytes();
+                                conn.send(&[0xfe, 0, 0, b[0], b[1]]).await?;
+                            }
+                            "set_option_eof_deprecate" => {
+                                let mut st = status::AUTOCOMMIT;
+                                if in_trans {
+                                    st |= status::IN_TRANS;
+                                }
+                                let b = st.to_le_bytes();
+                                conn.send(&[0xfe, 0, 0, b[0], b[1], 0, 0]).await?;
+                            }
+                            _ => {
+                                conn.send(&wire::err_packet(1835, b"HY000", "bad option"))
+                                    .await?;
+                            }
+                        }
+                    } else if v > 1 {
                         conn.send(&wire::err_packet(1835, b"HY000", "bad option"))
                             .await?;
                     } else {
-                        conn.send(&ok).await?;
+                        let mut st = status::AUTOCOMMIT;
+                        if in_trans {
+                            st |= status::IN_TRANS;
+                        }
+                        conn.send(&wire::ok_packet(st)).await?;
                     }
                 }
                 cmd::CHANGE_USER => {
@@ -5284,6 +5942,8 @@ mod tests {
                             }
                             if up_stmt == "UPDATE T2 SET REF = FOUND_ROWS()" {
                                 log_push(&log, format!("{id} wrote_found_rows={found_rows}"));
+                            } else if up_stmt.starts_with("UPDATE T2 SET REF = LAST_INSERT_ID()") {
+                                log_push(&log, format!("{id} wrote_lii={lii}"));
                             }
                             if reported != 0 {
                                 let st = status::AUTOCOMMIT
@@ -8274,6 +8934,1452 @@ mod tests {
             logged(&log_b)
         );
         quit(cli, task).await;
+        Ok(())
+    }
+
+    fn set_catch_up_fault(conn_id: u32, mode: &'static str) {
+        if let Ok(mut list) = MOCK_CATCH_UP_FAULTS.lock() {
+            list.push((conn_id, mode));
+        }
+    }
+
+    fn set_addr_internal_timeout_ms(addr: &str, ms: u64) {
+        if let Ok(mut list) = MOCK_ADDR_INTERNAL_TIMEOUT_MS.lock() {
+            list.push((addr.to_owned(), ms));
+        }
+    }
+
+    async fn connect_client_classic_eof(addr: std::net::SocketAddr) -> io::Result<PacketConn> {
+        let mut cli = PacketConn::new(TcpStream::connect(addr).await?);
+        let _greeting = cli.read().await?;
+        let caps: u32 = cap::PROTOCOL_41
+            | cap::SECURE_CONNECTION
+            | cap::PLUGIN_AUTH
+            | cap::CONNECT_WITH_DB
+            | 0x0001_0000;
+        let mut hs = Vec::new();
+        hs.extend_from_slice(&caps.to_le_bytes());
+        hs.extend_from_slice(&(16u32 << 20).to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&[0u8; 23]);
+        hs.extend_from_slice(b"root\0");
+        hs.push(0);
+        hs.extend_from_slice(b"d\0");
+        hs.extend_from_slice(b"mysql_native_password\0");
+        cli.send(&hs).await?;
+        let mut ok = cli.read().await?;
+        if ok.first() == Some(&0xfe) {
+            cli.send(b"answer").await?;
+            ok = cli.read().await?;
+        }
+        if wire::kind(&ok) != PacketKind::Ok {
+            return Err(other(format!("classic login: {}", err_text(&ok))));
+        }
+        Ok(cli)
+    }
+
+    fn execute_one_i64_param(id: u32, val: i64, bound: bool) -> Vec<u8> {
+        let mut p = vec![cmd::STMT_EXECUTE];
+        p.extend_from_slice(&id.to_le_bytes());
+        p.extend_from_slice(&[0, 1, 0, 0, 0]);
+        p.push(0); // null bitmap for 1 param
+        if bound {
+            p.push(1);
+            p.extend_from_slice(&[0x08, 0x00]); // MYSQL_TYPE_LONGLONG
+        } else {
+            p.push(0);
+        }
+        p.extend_from_slice(&val.to_le_bytes());
+        p
+    }
+
+    #[tokio::test]
+    async fn arch_found_rows_rejection() -> io::Result<()> {
+        for verify_states in [false, true] {
+            check_found_rows_rejection(false, verify_states).await?;
+            check_found_rows_rejection(true, verify_states).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_found_rows_rejection(fault: bool, verify_states: bool) -> io::Result<()> {
+        let (a, b) = match (fault, verify_states) {
+            (false, false) => (42000, 42100),
+            (true, false) => (41000, 41100),
+            (false, true) => (43000, 43100),
+            (true, true) => (43400, 43500),
+        };
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                verify_session_states: verify_states,
+                ..SessionOptions::default()
+            },
+        );
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+        if fault {
+            set_mock_knob(&MOCK_NO_FOUND_ROWS_VAR, b);
+        }
+        expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+        let reply = expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await;
+        drop(cli);
+        let ended = task.await.map_err(io::Error::other)?;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let b_logs = logged(&lb);
+        if !fault {
+            assert!(reply.is_ok(), "control failed: {reply:?}");
+            assert!(ended.is_ok(), "control session ended with {ended:?}");
+            assert!(logged_in_order(
+                &lb,
+                &[
+                    "SET SESSION tidb_one_found_rows = 3",
+                    "UPDATE t2 SET ref = FOUND_ROWS()",
+                    "wrote_found_rows=3",
+                ]
+            ));
+        } else {
+            assert!(reply.is_err(), "fault unexpectedly succeeded");
+            let Err(err) = ended else {
+                return Err(other("session continued after failed FOUND_ROWS catch-up"));
+            };
+            assert!(
+                err.to_string().contains("FOUND_ROWS() catch-up failed"),
+                "{err}"
+            );
+            assert!(logged_in_order(
+                &lb,
+                &["SET SESSION tidb_one_found_rows = 3"]
+            ));
+            assert!(
+                !b_logs
+                    .iter()
+                    .any(|l| l.contains("UPDATE t2 SET ref = FOUND_ROWS()")),
+                "business SQL reached unconfirmed B: {b_logs:?}"
+            );
+            assert!(
+                !b_logs.iter().any(|l| l.contains("wrote_found_rows=")),
+                "unconfirmed B executed FOUND_ROWS reader: {b_logs:?}"
+            );
+            assert!(
+                !logged(&la).iter().any(|l| l.contains("UPDATE t2")),
+                "committed-cur catch-up failure must not silently jump back to A"
+            );
+        }
+        assert!(
+            !logged_in_order(&lb, &["wrote_found_rows=2"]),
+            "stale FOUND_ROWS on B"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn arch_insert_id_rejection() -> io::Result<()> {
+        for verify_states in [false, true] {
+            check_insert_id_rejection(false, verify_states).await?;
+            check_insert_id_rejection(true, verify_states).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_insert_id_rejection(fault: bool, verify_states: bool) -> io::Result<()> {
+        let (a, b) = match (fault, verify_states) {
+            (false, false) => (42200, 42300),
+            (true, false) => (41200, 41300),
+            (false, true) => (43600, 43700),
+            (true, true) => (43200, 43300),
+        };
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+        let r = Router::with_options(
+            vec![],
+            vec![],
+            SessionOptions {
+                verify_session_states: verify_states,
+                ..SessionOptions::default()
+            },
+        );
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "INSERT INTO t1 VALUES (42)").await?;
+        let reply = expect_ok(&mut cli, "UPDATE t2 SET ref = LAST_INSERT_ID()").await;
+        assert!(
+            reply.is_ok(),
+            "fault={fault} verify={verify_states}: {reply:?}"
+        );
+        // Verify subsequent t2 read honors backoff on fault vs stays on B on control.
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        quit(cli, task).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            logged_in_order(&lb, &["DO LAST_INSERT_ID(42)"]),
+            "no catch-up exercised on B: {:?}",
+            logged(&lb)
+        );
+        if !fault {
+            assert!(logged_in_order(
+                &lb,
+                &[
+                    "DO LAST_INSERT_ID(42)",
+                    "UPDATE t2 SET ref = LAST_INSERT_ID()",
+                    "wrote_lii=42",
+                ]
+            ));
+            assert!(
+                !logged(&la)
+                    .iter()
+                    .any(|l| l.contains("UPDATE t2 SET ref = LAST_INSERT_ID()"))
+            );
+            assert_eq!(r.counters.switch_failed.load(Ordering::Relaxed), 0);
+        } else {
+            let b_logs = logged(&lb);
+            assert!(
+                !b_logs
+                    .iter()
+                    .any(|l| l.contains("UPDATE t2 SET ref = LAST_INSERT_ID()")),
+                "business SQL reached unconfirmed B: {b_logs:?}"
+            );
+            assert!(
+                !b_logs.iter().any(|l| l.contains("wrote_lii=")),
+                "stale LAST_INSERT_ID executed on B: {b_logs:?}"
+            );
+            let a_writes: Vec<_> = logged(&la)
+                .into_iter()
+                .filter(|l| l.contains("wrote_lii="))
+                .collect();
+            assert_eq!(
+                a_writes,
+                vec![format!("{a} wrote_lii=42")],
+                "expected single fallback execution on A"
+            );
+            assert_eq!(r.counters.switch_failed.load(Ordering::Relaxed), 1);
+        }
+        assert!(
+            !logged_in_order(&lb, &["wrote_lii=0"]),
+            "stale LAST_INSERT_ID on B"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catch_up_set_option_faults_and_eof_variants() -> io::Result<()> {
+        // 1. Warm switch fallback across all COM_SET_OPTION fault modes.
+        for (idx, mode) in [
+            "set_option_err",
+            "set_option_short",
+            "set_option_no_reply",
+            "set_option_bad_in_trans",
+            "set_option_bad_more_results",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (110_000 + step, 110_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            if mode == "set_option_no_reply" {
+                set_addr_internal_timeout_ms(&ab, 100);
+            }
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &[cmd::SET_OPTION, 0, 0]).await?),
+                PacketKind::Ok
+            );
+            set_catch_up_fault(b, mode);
+            expect_ok(&mut cli, "UPDATE t2 SET v = 9 WHERE id = 1").await?;
+            quit(cli, task).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                logged(&lb).iter().any(|l| l.ends_with("set_option 0")),
+                "mode={mode}: B did not receive set_option"
+            );
+            assert!(
+                !logged(&lb).iter().any(|l| l.contains("UPDATE t2")),
+                "mode={mode}: business packet reached unconfirmed B: {:?}",
+                logged(&lb)
+            );
+            let a_updates = logged(&la)
+                .into_iter()
+                .filter(|l| l.contains("UPDATE t2 SET v = 9 WHERE id = 1"))
+                .count();
+            assert_eq!(a_updates, 1, "mode={mode}: expected single fallback on A");
+            assert_eq!(r.counters.switch_failed.load(Ordering::Relaxed), 1);
+        }
+
+        // 2. Cold migrated switch failure during COM_SET_OPTION catch-up restores
+        //    SHOW SESSION_STATES's side effect (`FOUND_ROWS()`) on source A.
+        {
+            let (a, b) = (112_000, 112_100);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            set_catch_up_fault(b, "set_option_err");
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 5 FROM t1", 5).await?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &[cmd::SET_OPTION, 0, 0]).await?),
+                PacketKind::Ok
+            );
+            // Triggers cold migrate A -> B (running SHOW SESSION_STATES on A),
+            // then COM_SET_OPTION catch-up on B fails -> source A restores FOUND_ROWS=5!
+            expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+            assert_eq!(query_value(&mut cli, "SELECT FOUND_ROWS()").await?, "5");
+            quit(cli, task).await;
+            assert!(
+                !logged(&lb).iter().any(|l| l.contains("UPDATE t2")),
+                "cold switch business SQL reached unconfirmed B"
+            );
+            assert!(logged_in_order(&la, &["UPDATE t2 SET v = 1 WHERE id = 1"]));
+        }
+
+        // 3. Committed `cur` (post-drain) COM_SET_OPTION catch-up failure ends session
+        //    cleanly with 0 business packets sent.
+        {
+            let (a, b) = (112_400, 112_500);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa.clone()).await?;
+            let mut cli = connect_client(proxy).await?;
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &[cmd::SET_OPTION, 0, 0]).await?),
+                PacketKind::Ok
+            );
+            r.drain(&aa);
+            assert_eq!(moved_off(a, &aa).await?, ab);
+            set_catch_up_fault(b, "set_option_err");
+            assert!(
+                expect_ok(&mut cli, "UPDATE t2 SET v = 77 WHERE id = 1")
+                    .await
+                    .is_err()
+            );
+            let Err(err) = task.await.map_err(io::Error::other)? else {
+                return Err(other("session survived post-drain COM_SET_OPTION failure"));
+            };
+            assert!(
+                err.to_string().contains("COM_SET_OPTION catch-up failed"),
+                "{err}"
+            );
+            assert!(!logged(&lb).iter().any(|l| l.contains("UPDATE t2")));
+        }
+
+        // 4. Valid 0xfe EOF packets under both DEPRECATE_EOF and classic !DEPRECATE_EOF.
+        for (idx, deprecate) in [true, false].into_iter().enumerate() {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (113_000 + step, 113_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            set_catch_up_fault(
+                b,
+                if deprecate {
+                    "set_option_eof_deprecate"
+                } else {
+                    "set_option_eof_classic"
+                },
+            );
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = if deprecate {
+                connect_client(proxy).await?
+            } else {
+                connect_client_classic_eof(proxy).await?
+            };
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            let opt_reply = command(&mut cli, &[cmd::SET_OPTION, 0, 0]).await?;
+            assert!(matches!(
+                wire::kind(&opt_reply),
+                PacketKind::Ok | PacketKind::Eof
+            ));
+            expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+            quit(cli, task).await;
+            assert!(logged_in_order(
+                &lb,
+                &["set_option 0", "UPDATE t2 SET v = 1 WHERE id = 1"]
+            ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catch_up_rejects_ok_without_warning_bytes() -> io::Result<()> {
+        // A catch-up OK whose 9-byte `last-insert-id` hides a missing
+        // warning-count tail passes the fixed 7-byte minimum but is not a
+        // complete Protocol 4.1 OK. It must never confirm the connection.
+        //
+        // 1. LII catch-up on a switch target: retire the target, run the
+        //    business statement once on the source.
+        let (a, b) = (160_000, 160_100);
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "INSERT INTO t1 VALUES (42)").await?;
+        set_catch_up_fault(b, "lii_no_warnings");
+        expect_ok(&mut cli, "UPDATE t2 SET v = 7 WHERE id = 1").await?;
+        assert_eq!(
+            query_value(&mut cli, "SELECT LAST_INSERT_ID()").await?,
+            "42"
+        );
+        quit(cli, task).await;
+        let business = "UPDATE t2 SET v = 7 WHERE id = 1";
+        assert!(
+            logged_in_order(&lb, &["DO LAST_INSERT_ID(42)"]),
+            "{:?}",
+            logged(&lb)
+        );
+        assert!(
+            !logged(&lb).iter().any(|l| l.contains(business)),
+            "business SQL reached unconfirmed target: {:?}",
+            logged(&lb)
+        );
+        assert_eq!(
+            logged(&la).iter().filter(|l| l.contains(business)).count(),
+            1,
+            "{:?}",
+            logged(&la)
+        );
+        assert_eq!(r.counters.switch_failed.load(Ordering::Relaxed), 1);
+
+        // 2. FOUND_ROWS() catch-up on the current connection: nothing can be
+        //    proven about the source any more, so the session ends and the
+        //    business statement is never sent.
+        let (a, b) = (160_200, 160_300);
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+        expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+        set_catch_up_fault(b, "fr_no_warnings");
+        let reply = expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await;
+        drop(cli);
+        let ended = task.await.map_err(io::Error::other)?;
+        assert!(reply.is_err(), "truncated catch-up OK was accepted");
+        let Err(err) = ended else {
+            return Err(other(
+                "session continued after truncated FOUND_ROWS catch-up",
+            ));
+        };
+        assert!(
+            err.to_string().contains("FOUND_ROWS() catch-up failed"),
+            "{err}"
+        );
+        assert!(logged_in_order(
+            &lb,
+            &["SET SESSION tidb_one_found_rows = 3"]
+        ));
+        for log in [&la, &lb] {
+            assert!(
+                !logged(log)
+                    .iter()
+                    .any(|l| l.contains("UPDATE t2 SET ref = FOUND_ROWS()")),
+                "business SQL sent after truncated catch-up: {:?}",
+                logged(log)
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catch_up_duplicate_key_and_multi_result() -> io::Result<()> {
+        // Duplicate-key error (ERR 1062) on control vs catch-up fault fallback.
+        for (idx, fault) in [false, true].into_iter().enumerate() {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (114_000 + step, 114_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "INSERT INTO t1 VALUES (42)").await?;
+            if fault {
+                set_catch_up_fault(b, "lii_short");
+            }
+            let dup_sql = b"INSERT INTO t2 VALUES (1) /* MOCK_DUP */";
+            let p = command(&mut cli, &query_packet(dup_sql)).await?;
+            assert_eq!(wire::kind(&p), PacketKind::Err);
+            assert!(err_text(&p).contains("Duplicate entry"));
+            assert_eq!(
+                query_value(&mut cli, "SELECT LAST_INSERT_ID()").await?,
+                "42"
+            );
+            quit(cli, task).await;
+            if !fault {
+                assert!(logged_in_order(
+                    &lb,
+                    &[
+                        "DO LAST_INSERT_ID(42)",
+                        "INSERT INTO t2 VALUES (1) /* MOCK_DUP */",
+                    ]
+                ));
+            } else {
+                assert!(!logged(&lb).iter().any(|l| l.contains("/* MOCK_DUP */")));
+                let a_dups = logged(&la)
+                    .into_iter()
+                    .filter(|l| l.contains("/* MOCK_DUP */"))
+                    .count();
+                assert_eq!(a_dups, 1);
+            }
+        }
+
+        // Multi-result query (`SELECT 10 FROM t2; SELECT 20 FROM t2`) with COM_SET_OPTION 0.
+        for (idx, fault) in [false, true].into_iter().enumerate() {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (115_000 + step, 115_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &[cmd::SET_OPTION, 0, 0]).await?),
+                PacketKind::Ok
+            );
+            if fault {
+                set_catch_up_fault(b, "set_option_err");
+            }
+            let first = command(
+                &mut cli,
+                &query_packet(b"SELECT 10 FROM t2; SELECT 20 FROM t2"),
+            )
+            .await?;
+            assert_eq!(wire::kind(&first), PacketKind::Data);
+            let _col1 = cli.read().await?;
+            let row1 = cli.read().await?;
+            assert_eq!(&row1[1..], b"10");
+            let eof1 = cli.read().await?;
+            assert_ne!(
+                wire::ok_status(&eof1).unwrap_or(0) & status::MORE_RESULTS,
+                0
+            );
+            let hdr2 = cli.read().await?;
+            assert_eq!(wire::kind(&hdr2), PacketKind::Data);
+            let _col2 = cli.read().await?;
+            let row2 = cli.read().await?;
+            assert_eq!(&row2[1..], b"20");
+            let eof2 = cli.read().await?;
+            assert_eq!(
+                wire::ok_status(&eof2).unwrap_or(0) & status::MORE_RESULTS,
+                0
+            );
+            quit(cli, task).await;
+            if !fault {
+                assert!(logged_in_order(
+                    &lb,
+                    &["set_option 0", "SELECT 10 FROM t2; SELECT 20 FROM t2"]
+                ));
+            } else {
+                assert!(
+                    !logged(&lb)
+                        .iter()
+                        .any(|l| l.contains("SELECT 10 FROM t2; SELECT 20 FROM t2"))
+                );
+                assert!(logged_in_order(
+                    &la,
+                    &["SELECT 10 FROM t2; SELECT 20 FROM t2"]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catch_up_prepared_cursor_and_pipelined_batch() -> io::Result<()> {
+        // 1. Binary COM_STMT_EXECUTE with parameter types maps stmt_id & types for
+        //    source A when target B times out on catch-up.
+        {
+            let (a, b) = (116_000, 116_100);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            set_addr_internal_timeout_ms(&ab, 100);
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            let mut burn = vec![cmd::STMT_PREPARE];
+            burn.extend_from_slice(b"SELECT * FROM t1");
+            let _ = command(&mut cli, &burn).await?;
+
+            let mut prep = vec![cmd::STMT_PREPARE];
+            prep.extend_from_slice(b"UPDATE t2 SET ref = LAST_INSERT_ID() WHERE id = ?");
+            let sid = stmt_id(&command(&mut cli, &prep).await?).ok_or_else(|| other("prep"))?;
+            let r1 = command(&mut cli, &execute_one_i64_param(sid, 7, true)).await?;
+            assert_eq!(wire::kind(&r1), PacketKind::Ok);
+            expect_ok(&mut cli, "INSERT INTO t1 VALUES (42)").await?;
+            set_catch_up_fault(b, "lii_no_reply");
+            let r2 = command(&mut cli, &execute_one_i64_param(sid, 7, false)).await?;
+            assert_eq!(wire::kind(&r2), PacketKind::Ok);
+            quit(cli, task).await;
+            let b_execs = logged(&lb)
+                .into_iter()
+                .filter(|l| l.contains("execute #"))
+                .count();
+            assert_eq!(b_execs, 1, "unconfirmed B received second execute!");
+            assert!(logged_in_order(
+                &la,
+                &[
+                    "execute #2 UPDATE t2 SET ref = LAST_INSERT_ID() WHERE id = ?",
+                    "wrote_lii=42",
+                ]
+            ));
+        }
+
+        // 2. Cursor COM_STMT_EXECUTE on committed `cur` confirms FOUND_ROWS catch-up first.
+        {
+            let (a, b) = (116_400, 116_500);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            let mut prep = vec![cmd::STMT_PREPARE];
+            prep.extend_from_slice(b"SELECT * FROM t2");
+            let sid = stmt_id(&command(&mut cli, &prep).await?).ok_or_else(|| other("prep"))?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 2 FROM t2", 2).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 4 FROM t1", 4).await?;
+            set_catch_up_fault(b, "fr_short");
+            expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+            let mut cur_exec = execute_packet(sid);
+            cur_exec[5] = 0x01;
+            assert!(command(&mut cli, &cur_exec).await.is_err());
+            let Err(err) = task.await.map_err(io::Error::other)? else {
+                return Err(other(
+                    "cursor execute continued after short FOUND_ROWS reply",
+                ));
+            };
+            assert!(
+                err.to_string().contains("FOUND_ROWS() catch-up failed"),
+                "{err}"
+            );
+            assert!(!logged(&lb).iter().any(|l| l.contains("execute #")));
+        }
+
+        // 3. Pipelined in-transaction COM_STMT_EXECUTE batch (`can_pipeline_execute`)
+        //    confirms owed catch-up before staging or flushing any business execute.
+        for (idx, fault) in [false, true].into_iter().enumerate() {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (117_000 + step, 117_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            let mut prep = vec![cmd::STMT_PREPARE];
+            prep.extend_from_slice(b"UPDATE t2 SET v = 4 WHERE id = 1");
+            let sid = stmt_id(&command(&mut cli, &prep).await?).ok_or_else(|| other("prep"))?;
+            let mut prep_fr = vec![cmd::STMT_PREPARE];
+            prep_fr.extend_from_slice(b"UPDATE t2 SET ref = FOUND_ROWS()");
+            let sid_fr =
+                stmt_id(&command(&mut cli, &prep_fr).await?).ok_or_else(|| other("prep_fr"))?;
+            assert_eq!(
+                wire::kind(&command(&mut cli, &execute_packet(sid)).await?),
+                PacketKind::Ok
+            );
+            assert_eq!(
+                wire::kind(&command(&mut cli, &execute_packet(sid_fr)).await?),
+                PacketKind::Ok
+            );
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 6 FROM t1", 6).await?;
+            if fault {
+                set_catch_up_fault(b, "fr_bad_status");
+            }
+            expect_ok(&mut cli, "BEGIN").await?;
+            expect_ok(&mut cli, "UPDATE t2 SET v = 1 WHERE id = 1").await?;
+            let pre_execs = logged(&lb)
+                .iter()
+                .filter(|l| l.contains("execute #"))
+                .count();
+
+            for pkt in [
+                execute_packet(sid_fr),
+                execute_packet(sid),
+                query_packet(b"COMMIT"),
+            ] {
+                cli.reset_seq();
+                cli.write(&pkt).await?;
+            }
+            cli.flush().await?;
+            if !fault {
+                for _ in 0..3 {
+                    assert_eq!(wire::kind(&cli.read().await?), PacketKind::Ok);
+                }
+                quit(cli, task).await;
+                let post_execs = logged(&lb)
+                    .iter()
+                    .filter(|l| l.contains("execute #"))
+                    .count();
+                assert_eq!(post_execs - pre_execs, 2);
+                assert!(logged_in_order(&lb, &["wrote_found_rows=6"]));
+            } else {
+                let _ = cli.read().await;
+                drop(cli);
+                let Err(err) = task.await.map_err(io::Error::other)? else {
+                    return Err(other(
+                        "pipelined batch continued after bad FOUND_ROWS status",
+                    ));
+                };
+                assert!(
+                    err.to_string().contains("FOUND_ROWS() catch-up failed"),
+                    "{err}"
+                );
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let post_execs = logged(&lb)
+                    .iter()
+                    .filter(|l| l.contains("execute #"))
+                    .count();
+                assert_eq!(
+                    post_execs,
+                    pre_execs,
+                    "pipelined business execute leaked onto unconfirmed B: {:?}",
+                    logged(&lb)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catch_up_zero_extra_rtt_when_synced() -> io::Result<()> {
+        let (a, b) = (118_000, 118_100);
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        let rtt_base = r.counters.switch_round_trips.load(Ordering::Relaxed);
+        for _ in 0..3 {
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        }
+        assert_eq!(
+            r.counters.switch_round_trips.load(Ordering::Relaxed),
+            rtt_base,
+            "warm switch with matching state must cost 0 extra RTT"
+        );
+
+        // Dirty all 3 catch-up items on A (`LII`, `FOUND_ROWS`, `COM_SET_OPTION`),
+        // then switch to warm B with a multi-statement query (`prev_dependent == false`,
+        // `may_read_found_rows == true`): all 3 catch-up commands coalesce into ONE
+        // round trip (+1), and subsequent commands on B cost +0!
+        expect_ok(&mut cli, "INSERT INTO t1 VALUES (99)").await?;
+        query_n_rows(&mut cli, "SELECT MOCK_ROWS 7 FROM t1", 7).await?;
+        assert_eq!(
+            wire::kind(&command(&mut cli, &[cmd::SET_OPTION, 0, 0]).await?),
+            PacketKind::Ok
+        );
+        let before_coalesced = r.counters.switch_round_trips.load(Ordering::Relaxed);
+        let p1 = command(
+            &mut cli,
+            &query_packet(b"UPDATE t2 SET v = 1 WHERE id = 1; UPDATE t2 SET v = 2 WHERE id = 1"),
+        )
+        .await?;
+        assert_eq!(wire::kind(&p1), PacketKind::Ok);
+        let p2 = cli.read().await?;
+        assert_eq!(wire::kind(&p2), PacketKind::Ok);
+        assert_eq!(
+            r.counters.switch_round_trips.load(Ordering::Relaxed),
+            before_coalesced + 1,
+            "coalesced LII + FOUND_ROWS + SET_OPTION catch-up must take 1 RTT"
+        );
+        expect_ok(&mut cli, "UPDATE t2 SET ref = FOUND_ROWS()").await?;
+        expect_ok(&mut cli, "UPDATE t2 SET ref = LAST_INSERT_ID()").await?;
+        assert_eq!(
+            r.counters.switch_round_trips.load(Ordering::Relaxed),
+            before_coalesced + 1,
+            "already-confirmed B must take 0 extra RTT on subsequent queries"
+        );
+        assert!(logged_in_order(
+            &lb,
+            &["wrote_found_rows=7", "wrote_lii=99"]
+        ));
+        quit(cli, task).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn internal_control_reads_time_out_cleanly_on_wedged_backend() -> io::Result<()> {
+        // Spawn a bespoke backend that greets and authenticates normally, then
+        // silently stalls on whichever internal command `wedge_mode` names.
+        async fn spawn_wedge_backend(
+            conn_id: u32,
+            wedge_mode: Arc<std::sync::Mutex<&'static str>>,
+        ) -> io::Result<String> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?.to_string();
+            tokio::spawn(async move {
+                let mut next_id = conn_id;
+                while let Ok((stream, _)) = listener.accept().await {
+                    let id = next_id;
+                    next_id += 1;
+                    let mode_ref = Arc::clone(&wedge_mode);
+                    tokio::spawn(async move {
+                        let mut conn = PacketConn::new(stream);
+                        let cur_mode = || mode_ref.lock().map_or("", |g| *g);
+                        if cur_mode() == "greeting" {
+                            std::future::pending::<()>().await;
+                            return;
+                        }
+                        if conn.send(&mock_greeting(id)).await.is_err() {
+                            return;
+                        }
+                        if conn.read().await.is_err() {
+                            return;
+                        }
+                        if cur_mode() == "auth" {
+                            std::future::pending::<()>().await;
+                            return;
+                        }
+                        if conn
+                            .send(&wire::ok_packet(status::AUTOCOMMIT))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Ok(pkt) = conn.read().await {
+                            let m = cur_mode();
+                            match pkt.first().copied() {
+                                Some(cmd::QUIT) => break,
+                                Some(cmd::PING) => {
+                                    if m == "ping" {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
+                                    let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                                }
+                                Some(cmd::RESET_CONNECTION) => {
+                                    if m == "reset" {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
+                                    let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                                }
+                                Some(cmd::STMT_PREPARE) => {
+                                    if m == "prepare" {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
+                                    let mut ok = vec![0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                                    ok.truncate(12);
+                                    let _ = conn.send(&ok).await;
+                                }
+                                Some(cmd::QUERY) => {
+                                    let sql = String::from_utf8_lossy(&pkt[1..]);
+                                    let up = sql.to_ascii_uppercase();
+                                    if (m == "show_states" && up.starts_with("SHOW SESSION_STATES"))
+                                        || (m == "set_states"
+                                            && up.starts_with("SET SESSION_STATES"))
+                                        || (m == "rollback" && up == "ROLLBACK")
+                                    {
+                                        std::future::pending::<()>().await;
+                                        return;
+                                    }
+                                    if up.starts_with("SHOW SESSION_STATES") {
+                                        conn.write(&[2]).await.ok();
+                                        conn.write(b"\x03def\0\0\0\x06states\0\x0c\x3f\0\xff\0\0\0\xfd\0\0\0\0\0").await.ok();
+                                        conn.write(b"\x03def\0\0\0\x05token\0\x0c\x3f\0\xff\0\0\0\xfd\0\0\0\0\0").await.ok();
+                                        let state_json = r#"{"current-db":"d","sys-vars":{"sql_mode":"","character_set_client":"utf8mb4","character_set_connection":"utf8mb4","collation_connection":"utf8mb4_bin","tidb_enable_window_function":"on","tidb_enable_strict_double_type_check":"on","character_set_database":"utf8mb4","collation_database":"utf8mb4_bin"}}"#;
+                                        let mut row = Vec::new();
+                                        for col in [state_json.as_bytes(), b"tok:root".as_slice()] {
+                                            if let Ok(len8) = u8::try_from(col.len())
+                                                && len8 < 251
+                                            {
+                                                row.push(len8);
+                                            } else {
+                                                let len16 =
+                                                    u16::try_from(col.len()).unwrap_or(u16::MAX);
+                                                row.push(0xfc);
+                                                row.extend_from_slice(&len16.to_le_bytes());
+                                            }
+                                            row.extend_from_slice(col);
+                                        }
+                                        conn.write(&row).await.ok();
+                                        let st = status::AUTOCOMMIT.to_le_bytes();
+                                        conn.write(&[0xfe, 0, 0, st[0], st[1]]).await.ok();
+                                        let _ = conn.flush().await;
+                                    } else {
+                                        let _ =
+                                            conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                                    }
+                                }
+                                _ => {
+                                    let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            Ok(addr)
+        }
+
+        // 1. Target wedged on greeting / SET SESSION_STATES / COM_STMT_PREPARE / COM_PING:
+        //    switch falls back cleanly within ~80ms instead of hanging!
+        for mode in ["greeting", "auth", "set_states", "prepare"] {
+            let (la, _) = (new_log(), new_log());
+            let aa = spawn_state_backend(150_000, Arc::clone(&la), None).await?;
+            let wedge_mode = Arc::new(std::sync::Mutex::new(mode));
+            let ab = spawn_wedge_backend(150_100, Arc::clone(&wedge_mode)).await?;
+            set_addr_internal_timeout_ms(&ab, 70);
+
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+
+            if mode == "prepare" {
+                if let Ok(mut g) = wedge_mode.lock() {
+                    *g = "";
+                }
+                let mut prep = vec![cmd::STMT_PREPARE];
+                prep.extend_from_slice(b"SELECT * FROM t1");
+                assert_eq!(wire::kind(&command(&mut cli, &prep).await?), PacketKind::Ok);
+                if let Ok(mut g) = wedge_mode.lock() {
+                    *g = "prepare";
+                }
+            }
+
+            let t0 = Instant::now();
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "mode={mode} hung instead of timing out"
+            );
+            assert!(
+                r.counters.switch_failed.load(Ordering::Relaxed) >= 1,
+                "mode={mode} should record switch_failed"
+            );
+            quit(cli, task).await;
+        }
+
+        // 2. Wedged COM_PING on warm backend and wedged ROLLBACK on handoff source
+        //    both time out cleanly via `internal_cmd_timeout_for` without hanging.
+        {
+            let wedge_mode = Arc::new(std::sync::Mutex::new(""));
+            let ab = spawn_wedge_backend(150_300, Arc::clone(&wedge_mode)).await?;
+            set_addr_internal_timeout_ms(&ab, 70);
+            let r = Router::new(vec![], vec![]);
+            let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let caddr = client_listener.local_addr()?;
+            let accept_fut = client_listener.accept();
+            let cli_task = tokio::spawn(async move { connect_client(caddr).await });
+            let (client_stream, _) = accept_fut.await?;
+            let Some(mut sess) =
+                Session::handshake(Arc::clone(&r), client_stream, ab.clone()).await?
+            else {
+                return Err(other("handshake failed"));
+            };
+            let _cli = cli_task.await.map_err(io::Error::other)??;
+            if let Ok(mut g) = wedge_mode.lock() {
+                *g = "ping";
+            }
+            let t0 = Instant::now();
+            assert!(!sess.ping_backend(0).await);
+            assert!(t0.elapsed() < Duration::from_secs(2));
+
+            if let Ok(mut g) = wedge_mode.lock() {
+                *g = "rollback";
+            }
+            let ab2 = spawn_wedge_backend(150_350, Arc::clone(&wedge_mode)).await?;
+            set_addr_internal_timeout_ms(&ab2, 70);
+            let client_listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let caddr2 = client_listener2.local_addr()?;
+            let accept_fut2 = client_listener2.accept();
+            let cli_task2 = tokio::spawn(async move { connect_client(caddr2).await });
+            let (client_stream2, _) = accept_fut2.await?;
+            let Some(mut sess2) = Session::handshake(Arc::clone(&r), client_stream2, ab2).await?
+            else {
+                return Err(other("handshake 2 failed"));
+            };
+            let _cli2 = cli_task2.await.map_err(io::Error::other)??;
+            let t1 = Instant::now();
+            let Err(rb_err) = sess2.end_txn(0).await else {
+                return Err(other("wedged ROLLBACK unexpectedly succeeded"));
+            };
+            assert_eq!(rb_err.kind(), io::ErrorKind::TimedOut, "{rb_err}");
+            assert!(t1.elapsed() < Duration::from_secs(2));
+        }
+
+        // 3. Source wedged on SHOW SESSION_STATES returns io::ErrorKind::TimedOut!
+        {
+            let lb = new_log();
+            let wedge_mode = Arc::new(std::sync::Mutex::new(""));
+            let aa = spawn_wedge_backend(150_400, Arc::clone(&wedge_mode)).await?;
+            let ab = spawn_state_backend(150_500, Arc::clone(&lb), None).await?;
+            set_addr_internal_timeout_ms(&aa, 70);
+
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            if let Ok(mut g) = wedge_mode.lock() {
+                *g = "show_states";
+            }
+            let _ = cli.send(&query_packet(b"SELECT * FROM t2")).await;
+            let Err(err) = timeout(Duration::from_secs(2), task)
+                .await
+                .map_err(|_| other("session task hung on wedged SHOW SESSION_STATES"))?
+                .map_err(io::Error::other)?
+            else {
+                return Err(other("session survived wedged SHOW SESSION_STATES"));
+            };
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+            drop(cli);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn internal_protocol_enforces_auth_switch_cap_ncols_bound_and_whole_command_deadline()
+    -> io::Result<()> {
+        // 1. `dial_and_apply` rejects endless `0xfe` auth-switch loops after MAX_TOKEN_AUTH_SWITCHES.
+        {
+            let auth_loop_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let auth_loop_addr = auth_loop_listener.local_addr()?.to_string();
+            let switches_sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let switches_srv = Arc::clone(&switches_sent);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = auth_loop_listener.accept().await {
+                    let switches_srv = Arc::clone(&switches_srv);
+                    tokio::spawn(async move {
+                        let mut conn = PacketConn::new(stream);
+                        if conn.send(&mock_greeting(151_000)).await.is_err() {
+                            return;
+                        }
+                        if conn.read().await.is_err() {
+                            return;
+                        }
+                        for _ in 0..10 {
+                            switches_srv.fetch_add(1, Ordering::Relaxed);
+                            if conn.send(&[0xfe, b'x', 0]).await.is_err() {
+                                return;
+                            }
+                            if conn.read().await.is_err() {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let la = new_log();
+            let aa = spawn_state_backend(151_100, Arc::clone(&la), None).await?;
+            set_addr_internal_timeout_ms(&auth_loop_addr, 500);
+            let r = Router::new(vec![], vec![]);
+            let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let caddr = client_listener.local_addr()?;
+            let accept_fut = client_listener.accept();
+            let cli_task = tokio::spawn(async move { connect_client(caddr).await });
+            let (client_stream, _) = accept_fut.await?;
+            let Some(mut sess) = Session::handshake(Arc::clone(&r), client_stream, aa).await?
+            else {
+                return Err(other("handshake failed"));
+            };
+            let _cli = cli_task.await.map_err(io::Error::other)??;
+
+            let Err(err) = sess
+                .dial_and_apply(&auth_loop_addr, Some(b"tok:root"), "{}", false)
+                .await
+            else {
+                return Err(other(
+                    "endless 0xfe auth-switch loop unexpectedly succeeded",
+                ));
+            };
+            assert!(
+                err.to_string()
+                    .contains("too many session token auth switches"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                switches_sent.load(Ordering::Relaxed) <= MAX_TOKEN_AUTH_SWITCHES + 2,
+                "auth-switch loop was not bounded: sent={}",
+                switches_sent.load(Ordering::Relaxed)
+            );
+        }
+
+        // 2. `show_session_states` rejects excessive `ncols > MAX_SESSION_STATES_COLS` immediately.
+        {
+            let bad_cols_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let bad_cols_addr = bad_cols_listener.local_addr()?.to_string();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = bad_cols_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut conn = PacketConn::new(stream);
+                        if conn.send(&mock_greeting(151_200)).await.is_err() {
+                            return;
+                        }
+                        if conn.read().await.is_err() {
+                            return;
+                        }
+                        if conn
+                            .send(&wire::ok_packet(status::AUTOCOMMIT))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Ok(pkt) = conn.read().await {
+                            if pkt.first() == Some(&cmd::QUIT) {
+                                break;
+                            }
+                            if pkt.first() == Some(&cmd::QUERY)
+                                && pkt[1..].eq_ignore_ascii_case(b"SHOW SESSION_STATES")
+                            {
+                                // Claim 16 columns (> MAX_SESSION_STATES_COLS = 8).
+                                let _ = conn.send(&[16]).await;
+                                std::future::pending::<()>().await;
+                                return;
+                            }
+                            let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                        }
+                    });
+                }
+            });
+
+            set_addr_internal_timeout_ms(&bad_cols_addr, 500);
+            let r = Router::new(vec![], vec![]);
+            let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let caddr = client_listener.local_addr()?;
+            let accept_fut = client_listener.accept();
+            let cli_task = tokio::spawn(async move { connect_client(caddr).await });
+            let (client_stream, _) = accept_fut.await?;
+            let Some(mut sess) =
+                Session::handshake(Arc::clone(&r), client_stream, bad_cols_addr).await?
+            else {
+                return Err(other("handshake failed"));
+            };
+            let _cli = cli_task.await.map_err(io::Error::other)??;
+
+            let t0 = Instant::now();
+            let Err(err) = sess.show_session_states(0).await else {
+                return Err(other(
+                    "oversized SHOW SESSION_STATES ncols unexpectedly succeeded",
+                ));
+            };
+            assert!(
+                err.to_string()
+                    .contains("invalid SHOW SESSION_STATES column count 16"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_millis(250),
+                "bad ncols should fail immediately without waiting for timeout"
+            );
+        }
+
+        // 3. Whole-command deadline bounds slow-drip multi-packet `show_session_states`
+        //    even when each individual packet arrives faster than `cmd_timeout`.
+        {
+            let drip_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let drip_addr = drip_listener.local_addr()?.to_string();
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = drip_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut conn = PacketConn::new(stream);
+                        if conn.send(&mock_greeting(151_300)).await.is_err() {
+                            return;
+                        }
+                        if conn.read().await.is_err() {
+                            return;
+                        }
+                        if conn
+                            .send(&wire::ok_packet(status::AUTOCOMMIT))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Ok(pkt) = conn.read().await {
+                            if pkt.first() == Some(&cmd::QUIT) {
+                                break;
+                            }
+                            if pkt.first() == Some(&cmd::QUERY)
+                                && pkt[1..].eq_ignore_ascii_case(b"SHOW SESSION_STATES")
+                            {
+                                // 5 packets spaced 45 ms apart (= 225 ms total > 100 ms cmd_timeout,
+                                // while every single gap is 45 ms < 100 ms).
+                                for frame in [
+                                    [2u8].as_slice(),
+                                    b"\x03def\0\0\0\x06states\0\x0c\x3f\0\xff\0\0\0\xfd\0\0\0\0\0",
+                                    b"\x03def\0\0\0\x05token\0\x0c\x3f\0\xff\0\0\0\xfd\0\0\0\0\0",
+                                    b"\x02{}\x01t",
+                                    &[0xfe, 0, 0, 2, 0],
+                                ] {
+                                    tokio::time::sleep(Duration::from_millis(45)).await;
+                                    if conn.send(frame).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                continue;
+                            }
+                            let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                        }
+                    });
+                }
+            });
+
+            let r = Router::new(vec![], vec![]);
+            let client_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let caddr = client_listener.local_addr()?;
+            let accept_fut = client_listener.accept();
+            let cli_task = tokio::spawn(async move { connect_client(caddr).await });
+            let (client_stream, _) = accept_fut.await?;
+            let Some(mut sess) =
+                Session::handshake(Arc::clone(&r), client_stream, drip_addr.clone()).await?
+            else {
+                return Err(other("handshake failed"));
+            };
+            let _cli = cli_task.await.map_err(io::Error::other)??;
+
+            set_addr_internal_timeout_ms(&drip_addr, 100);
+            let t0 = Instant::now();
+            let Err(err) = sess.show_session_states(0).await else {
+                return Err(other(
+                    "slow-drip SHOW SESSION_STATES unexpectedly succeeded",
+                ));
+            };
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+            assert!(
+                t0.elapsed() < Duration::from_millis(200),
+                "whole-command deadline did not fire on time: {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 4. Write timeout (`send_internal_at`) fires on a stalled peer that never reads.
+        {
+            let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let stall_addr = stall_listener.local_addr()?.to_string();
+            let _hold_peer = tokio::spawn(async move {
+                if let Ok((_sock, _)) = stall_listener.accept().await {
+                    std::future::pending::<()>().await;
+                }
+            });
+            let mut conn = dial(&stall_addr).await?;
+            let payload = vec![b'a'; 64 * 1024];
+            let deadline = TokioInstant::now() + Duration::from_millis(80);
+            let t0 = Instant::now();
+            let mut got_timeout = false;
+            for _ in 0..512 {
+                match send_internal_at(&mut conn, &stall_addr, "stall write", &payload, deadline)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                        got_timeout = true;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            assert!(
+                got_timeout,
+                "send_internal_at did not time out on stalled peer"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "write timeout took too long: {:?}",
+                t0.elapsed()
+            );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_and_ping_replies_require_strict_idle_ok() -> io::Result<()> {
+        async fn run_probe_case(
+            handoff_reply: Vec<u8>,
+            fr_reply: Vec<u8>,
+        ) -> io::Result<(Vec<u8>, bool, bool)> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?.to_string();
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await?;
+                let mut conn = PacketConn::new(sock);
+                conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await?;
+                conn.reset_seq();
+                conn.send(&handoff_reply).await?;
+                conn.reset_seq();
+                conn.send(&fr_reply).await?;
+                Ok::<_, io::Error>(())
+            });
+            let mut client = dial(&addr).await?;
+            let res = read_states_and_handoff_probe_at(
+                &mut client,
+                &addr,
+                true,
+                true,
+                TokioInstant::now() + Duration::from_secs(2),
+            )
+            .await;
+            let _ = server.await;
+            res
+        }
+
+        let valid_ok = wire::ok_packet(status::AUTOCOMMIT);
+        let mut short_ok = wire::ok_packet(status::AUTOCOMMIT);
+        short_ok.truncate(short_ok.len() - 2);
+        let in_trans_ok = wire::ok_packet(status::AUTOCOMMIT | status::IN_TRANS);
+        let more_results_ok = wire::ok_packet(status::AUTOCOMMIT | status::MORE_RESULTS);
+        let err_pkt = wire::err_packet(1193, b"HY000", "unknown variable");
+        let eof_pkt = vec![0xfe, 0, 0, 2, 0];
+
+        // 1. `read_states_and_handoff_probe_at` accepts valid idle OK and ERR,
+        //    and rejects truncated OK, non-idle OK, or unexpected packets.
+
+        let (_, handoff_ok, fr_ok) = run_probe_case(valid_ok.clone(), err_pkt.clone()).await?;
+        assert!(handoff_ok);
+        assert!(!fr_ok);
+
+        for bad in [&short_ok, &in_trans_ok, &more_results_ok, &eof_pkt] {
+            assert!(
+                run_probe_case(bad.clone(), valid_ok.clone()).await.is_err(),
+                "handoff probe accepted malformed reply {bad:02x?}"
+            );
+            assert!(
+                run_probe_case(valid_ok.clone(), bad.clone()).await.is_err(),
+                "found_rows probe accepted malformed reply {bad:02x?}"
+            );
+        }
+
+        // 2. `ping_backend` rejects truncated OK, non-idle OK, and non-OK replies.
+        for (bad_ping, label) in [
+            (short_ok.clone(), "short_ok"),
+            (in_trans_ok.clone(), "in_trans_ok"),
+            (more_results_ok.clone(), "more_results_ok"),
+            (eof_pkt.clone(), "eof"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?.to_string();
+            let ping_reply = bad_ping.clone();
+            let _srv = tokio::spawn(async move {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut conn = PacketConn::new(sock);
+                let _ = conn.send(&mock_greeting(1)).await;
+                let Ok(_) = conn.read().await else { return };
+                let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                while let Ok(pkt) = conn.read().await {
+                    if pkt.first() == Some(&cmd::PING) {
+                        let _ = conn.send(&ping_reply).await;
+                    } else {
+                        let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                    }
+                }
+            });
+            let r = Router::new(vec![], vec![]);
+            let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let caddr = cl.local_addr()?;
+            let cli_task = tokio::spawn(async move { connect_client(caddr).await });
+            let (client_stream, _) = cl.accept().await?;
+            let Some(mut sess) = Session::handshake(Arc::clone(&r), client_stream, addr).await?
+            else {
+                return Err(other("handshake failed"));
+            };
+            let _cli = cli_task.await.map_err(io::Error::other)??;
+            assert!(
+                !sess.ping_backend(0).await,
+                "ping_backend unexpectedly accepted {label}"
+            );
+        }
+
+        // 3. `enable_tracking` rejects truncated OK, non-idle OK, and unexpected packets
+        //    on either the tracking setup or found_rows probe reply.
+        for (track_reply, fr_reply, label) in [
+            (short_ok.clone(), valid_ok.clone(), "track_short_ok"),
+            (in_trans_ok.clone(), valid_ok.clone(), "track_in_trans_ok"),
+            (eof_pkt.clone(), valid_ok.clone(), "track_eof"),
+            (valid_ok.clone(), short_ok.clone(), "fr_short_ok"),
+            (
+                valid_ok.clone(),
+                more_results_ok.clone(),
+                "fr_more_results_ok",
+            ),
+            (valid_ok.clone(), eof_pkt.clone(), "fr_eof"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?.to_string();
+            let _srv = tokio::spawn(async move {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut conn = PacketConn::new(sock);
+                let _ = conn.send(&mock_greeting(2)).await;
+                let Ok(_) = conn.read().await else { return };
+                let _ = conn.send(&wire::ok_packet(status::AUTOCOMMIT)).await;
+                let Ok(_) = conn.read().await else { return };
+                let Ok(_) = conn.read().await else { return };
+                let _ = conn.send(&track_reply).await;
+                conn.reset_seq();
+                let _ = conn.send(&fr_reply).await;
+            });
+            let r = Router::new(vec![], vec![]);
+            let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let caddr = cl.local_addr()?;
+            let cli_task = tokio::spawn(async move { connect_client(caddr).await });
+            let (client_stream, _) = cl.accept().await?;
+            let res = Session::handshake(Arc::clone(&r), client_stream, addr).await;
+            let _ = cli_task.await;
+            assert!(
+                res.is_err(),
+                "enable_tracking unexpectedly accepted {label}"
+            );
+        }
+
         Ok(())
     }
 }

@@ -563,6 +563,24 @@ pub fn ok_status(p: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
+/// Status flags of a complete Protocol 4.1 OK packet (header 0x00 or 0xfe).
+/// After the two variable-width integers both the status flags and the two
+/// warning-count bytes must be present. Use this for every reply that gates a
+/// state change or the next business packet: a fixed minimum length cannot
+/// detect a missing tail once `last-insert-id` is wider than one byte (for
+/// example a 9-byte start TS). `ok_status` stays lenient for relaying.
+#[must_use]
+pub fn ok_status_strict(p: &[u8]) -> Option<u16> {
+    if !matches!(p.first(), Some(0x00 | 0xfe)) {
+        return None;
+    }
+    let mut pos = 1;
+    lenenc_int(p, &mut pos)?;
+    lenenc_int(p, &mut pos)?;
+    let s = p.get(pos..pos.checked_add(4)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
 /// Status flags of a terminator: classic EOF, or OK-as-EOF under `DEPRECATE_EOF`.
 #[must_use]
 pub fn eof_status(p: &[u8], deprecate_eof: bool) -> Option<u16> {
@@ -816,6 +834,31 @@ mod tests {
             assert_eq!(lenenc_int(&b, &mut pos), Some(v));
             assert_eq!(pos, b.len());
         }
+    }
+
+    #[test]
+    fn strict_ok_status_requires_warning_bytes() {
+        let st = status::IN_TRANS | status::AUTOCOMMIT | status::TIDB_ONE_TXN_START_TS;
+        // A 9-byte start TS in `last-insert-id` makes a packet missing its
+        // warning count longer than the fixed 7-byte minimum.
+        let mut p = vec![0x00, 0x00];
+        put_lenenc_int(&mut p, 466_000_000_000_000_000);
+        p.extend_from_slice(&st.to_le_bytes());
+        assert_eq!(kind(&p), PacketKind::Ok);
+        assert_eq!(ok_status(&p), Some(st), "lenient relay parser");
+        assert_eq!(ok_status_strict(&p), None, "missing both warning bytes");
+        p.push(0);
+        assert_eq!(ok_status_strict(&p), None, "missing one warning byte");
+        p.push(0);
+        assert_eq!(ok_status_strict(&p), Some(st));
+        p.extend_from_slice(b"info");
+        assert_eq!(ok_status_strict(&p), Some(st), "trailing info is allowed");
+        assert_eq!(ok_status_strict(&ok_packet(3)), Some(3));
+        let deprecated_eof = [0xfe, 0, 0, 2, 0, 0, 0];
+        assert_eq!(ok_status_strict(&deprecated_eof), Some(2));
+        assert_eq!(ok_status_strict(&[0xfe, 0, 0, 2, 0]), None);
+        assert_eq!(ok_status_strict(&[0xff, 0, 0, 2, 0, 0, 0]), None);
+        assert_eq!(ok_status_strict(&[0x00, 0xfb, 0, 2, 0, 0, 0]), None);
     }
 
     #[test]

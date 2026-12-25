@@ -5,7 +5,8 @@
 //! bytes in the environment that existed at PREPARE, even after USE or SET.
 
 use super::{
-    Arc, HashMap, Json, Ordering, PacketKind, Session, cmd, io, other, query_packet, status, wire,
+    Arc, HashMap, Json, Ordering, PacketKind, Session, cmd, internal_deadline, io, other,
+    query_packet, read_internal_at, send_internal_at, status, wire,
 };
 
 /// Inputs of `TiDB`'s `ParseSQL`, `GetParseParams` and `BuildParserConfig`.
@@ -141,9 +142,18 @@ impl Session {
     /// response has arrived. A failed source restore must stop client traffic.
     async fn apply_found_rows(&mut self, i: usize, packet: &[u8], want: u64) -> io::Result<()> {
         let b = &mut self.backends[i];
+        let deadline = internal_deadline(&b.addr);
         b.conn.reset_seq();
-        b.conn.send(packet).await?;
-        let reply = b.conn.read().await?;
+        send_internal_at(
+            &mut b.conn,
+            &b.addr,
+            "result metadata restore",
+            packet,
+            deadline,
+        )
+        .await?;
+        let reply =
+            read_internal_at(&mut b.conn, &b.addr, "result metadata restore", deadline).await?;
         b.status = super::idle_ok_status(&reply)
             .ok_or_else(|| other(format!("unable to restore result metadata on {}", b.addr)))?;
         b.found_rows = Some(want);
@@ -235,13 +245,23 @@ impl Session {
             changes.push(want.assignments());
         }
         let b = &mut self.backends[i];
+        let deadline = internal_deadline(&b.addr);
         b.parse_context = None;
         for packet in changes {
             b.conn.reset_seq();
-            b.conn.send(&packet).await?;
-            let reply = b.conn.read().await?;
+            send_internal_at(
+                &mut b.conn,
+                &b.addr,
+                "prepared statement context",
+                &packet,
+                deadline,
+            )
+            .await?;
+            let reply =
+                read_internal_at(&mut b.conn, &b.addr, "prepared statement context", deadline)
+                    .await?;
             if wire::kind(&reply) != PacketKind::Ok
-                || wire::ok_status(&reply)
+                || wire::ok_status_strict(&reply)
                     .is_none_or(|s| s & (status::IN_TRANS | status::MORE_RESULTS) != 0)
             {
                 return Err(other("target refused prepared statement context"));
