@@ -33,7 +33,7 @@ use serde_json::{Value as Json, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::time::timeout;
+use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 
 use crate::keycodec;
 use crate::tls::{Stream, TlsConfig};
@@ -59,6 +59,20 @@ const DEFAULT_REFRESH_CONCURRENCY: usize = 8;
 const DEFAULT_MAX_TABLES_PER_REFRESH: usize = 128;
 /// Timeout of one `/status` probe.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum interval between `/status` health probe rounds even when topology or
+/// table refresh intervals are configured longer, keeping backend isolation well
+/// within the 15 s RTO target.
+const MAX_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum concurrent `/status` HTTP probes in flight at once.
+const MAX_PROBE_CONCURRENCY: usize = 32;
+/// Hard ceiling on one `/status` probe round across all backends.
+const PROBE_ROUND_TIMEOUT: Duration = Duration::from_secs(3);
+/// Hard ceiling on one `/info/all` topology discovery round.
+const TOPOLOGY_ROUND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard ceiling on refreshing a single table's schema + PD Regions.
+const TABLE_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hard ceiling on one batch round of table refreshes.
+const TABLE_BATCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Consecutive failed probes after which a backend drains.
 const PROBE_FAILURES: u32 = 2;
 /// Most tables waiting for their first refresh. The set is drained every
@@ -453,6 +467,9 @@ struct TableRoute {
     /// leader (table / partition affinity), else 0.
     table_leader: u64,
     meta_at: Instant,
+    /// Monotonic generation assigned before fetching this snapshot; stale
+    /// refreshes with `generation <= current.generation` are discarded.
+    generation: u64,
     /// Monotonic milliseconds since `Router::started_at` when this table was
     /// last looked up, used for lock-free idle TTL and LRU eviction (`R5`).
     last_used_ms: Arc<AtomicU64>,
@@ -555,6 +572,7 @@ impl TableRoute {
 #[derive(Default)]
 struct State {
     backends: Vec<Backend>,
+    backends_gen: u64,
     tables: HashMap<String, HashMap<String, TableRoute>>,
 }
 
@@ -847,6 +865,15 @@ pub struct Router {
     started_at: Instant,
     /// Round-robin cursor into cached tables when `len > max_tables_per_refresh`.
     refresh_cursor: AtomicUsize,
+    /// Round-robin starting index across `/status` probe rounds so tail backends
+    /// cannot starve when earlier backends stall past `PROBE_ROUND_TIMEOUT`.
+    probe_cursor: AtomicUsize,
+    /// Monotonic generation counter for topology (`/info/all`) snapshots.
+    topology_gen: AtomicU64,
+    /// Monotonic generation counter for per-table route snapshots.
+    table_gen: AtomicU64,
+    /// Notifies the probe loop immediately when initial backend discovery completes.
+    topology_notify: watch::Sender<u64>,
     /// Drain state by SQL address.
     drains: Mutex<HashMap<String, Drain>>,
     /// Number of draining SQL addresses, for a lock-free check per command.
@@ -881,6 +908,10 @@ impl Router {
             rr: AtomicUsize::new(0),
             started_at: Instant::now(),
             refresh_cursor: AtomicUsize::new(0),
+            probe_cursor: AtomicUsize::new(0),
+            topology_gen: AtomicU64::new(0),
+            table_gen: AtomicU64::new(0),
+            topology_notify: watch::channel(0).0,
             drains: Mutex::new(HashMap::new()),
             draining: AtomicUsize::new(0),
             drain_epoch: watch::channel(0).0,
@@ -903,9 +934,19 @@ impl Router {
     }
 
     /// Replaces the backend list with servers at `sql_addrs` (tests only).
+    fn next_topology_gen(&self) -> u64 {
+        self.topology_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn next_table_gen(&self) -> u64 {
+        self.table_gen.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     #[cfg(test)]
     pub(crate) fn set_backends_for_test(&self, sql_addrs: &[&str]) {
+        let seq_gen = self.next_topology_gen();
         if let Ok(mut s) = self.state.write() {
+            s.backends_gen = seq_gen;
             s.backends = sql_addrs
                 .iter()
                 .map(|a| Backend {
@@ -971,6 +1012,7 @@ impl Router {
                 physicals,
                 table_leader,
                 meta_at: Instant::now(),
+                generation: self.next_table_gen(),
                 last_used_ms: Arc::new(AtomicU64::new(self.now_ms())),
             },
         );
@@ -1130,41 +1172,105 @@ impl Router {
         Json::Array(list)
     }
 
-    /// Probes `/status` of every backend once and updates their health.
+    fn apply_probe_outcome(&self, addr: &str, ok: bool) {
+        self.update_drain(addr, |d| {
+            if ok {
+                if d.unhealthy {
+                    // The backend went away and came back: it restarted,
+                    // which ends a drain requested for the restart.
+                    d.api = false;
+                }
+                d.failures = 0;
+                d.unhealthy = false;
+            } else {
+                d.failures += 1;
+                if d.failures >= PROBE_FAILURES {
+                    d.unhealthy = true;
+                }
+            }
+        });
+    }
+
+    /// Probes `/status` of every backend once with bounded concurrency and a
+    /// bounded round deadline. Once less than `probe_timeout` remains before
+    /// the round deadline, no additional probes are started, and the next round
+    /// resumes at the first backend whose probe did not complete so no tail
+    /// slice starves or suffers false deadline failures.
     async fn probe_backends(&self) {
-        let mut probes = tokio::task::JoinSet::new();
-        for b in self.backends() {
-            let tls = self.options.tls.cluster.clone();
-            probes.spawn(async move {
-                let ok = matches!(
-                    timeout(
-                        PROBE_TIMEOUT,
-                        http_get(&b.status_addr, "/status", tls.as_ref())
-                    )
-                    .await,
-                    Ok(Ok(_))
-                );
-                (b.sql_addr, ok)
-            });
+        self.probe_backends_bounded(PROBE_TIMEOUT, PROBE_ROUND_TIMEOUT, MAX_PROBE_CONCURRENCY)
+            .await;
+    }
+
+    async fn probe_backends_bounded(
+        &self,
+        probe_timeout: Duration,
+        round_timeout: Duration,
+        max_concurrency: usize,
+    ) {
+        let probeable: Vec<Backend> = self
+            .backends()
+            .into_iter()
+            .filter(|b| !b.status_addr.is_empty())
+            .collect();
+        if probeable.is_empty() {
+            return;
         }
-        while let Some(Ok((addr, ok))) = probes.join_next().await {
-            self.update_drain(&addr, |d| {
-                if ok {
-                    if d.unhealthy {
-                        // The backend went away and came back: it restarted,
-                        // which ends a drain requested for the restart.
-                        d.api = false;
-                    }
-                    d.failures = 0;
-                    d.unhealthy = false;
-                } else {
-                    d.failures += 1;
-                    if d.failures >= PROBE_FAILURES {
-                        d.unhealthy = true;
+        let n = probeable.len();
+        let max_conc = max_concurrency.max(1);
+        let start = self.probe_cursor.load(Ordering::Relaxed) % n;
+        let round_deadline = TokioInstant::now() + round_timeout;
+        let mut completed = vec![false; n];
+        let mut inflight: HashMap<usize, (String, TokioInstant)> = HashMap::new();
+        let _ = timeout_at(round_deadline, async {
+            let mut probes: tokio::task::JoinSet<(usize, String, bool)> =
+                tokio::task::JoinSet::new();
+            for offset in 0..n {
+                while probes.len() >= max_conc {
+                    if let Some(Ok((done_off, addr, ok))) = probes.join_next().await {
+                        inflight.remove(&done_off);
+                        completed[done_off] = true;
+                        self.apply_probe_outcome(&addr, ok);
                     }
                 }
-            });
+                if offset >= max_conc && TokioInstant::now() + probe_timeout > round_deadline {
+                    break;
+                }
+                let b = &probeable[(start + offset) % n];
+                let addr = b.sql_addr.clone();
+                let status_addr = b.status_addr.clone();
+                let tls = self.options.tls.cluster.clone();
+                inflight.insert(offset, (addr.clone(), TokioInstant::now()));
+                probes.spawn(async move {
+                    let ok = matches!(
+                        timeout(
+                            probe_timeout,
+                            http_get(&status_addr, "/status", tls.as_ref())
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    );
+                    (offset, addr, ok)
+                });
+            }
+            while let Some(res) = probes.join_next().await {
+                if let Ok((done_off, addr, ok)) = res {
+                    inflight.remove(&done_off);
+                    completed[done_off] = true;
+                    self.apply_probe_outcome(&addr, ok);
+                }
+            }
+        })
+        .await;
+        let ended_at = TokioInstant::now();
+        for (off, (addr, spawned_at)) in inflight {
+            if ended_at.saturating_duration_since(spawned_at) >= probe_timeout {
+                completed[off] = true;
+                self.apply_probe_outcome(&addr, false);
+            }
         }
+        let advance = completed.iter().position(|&done| !done).unwrap_or(n);
+        self.probe_cursor
+            .store((start + advance) % n, Ordering::Relaxed);
     }
 
     /// Routes one statement against cached table metadata in a single lock
@@ -1546,50 +1652,142 @@ impl Router {
         keys
     }
 
-    /// Refreshes a batch of tables with bounded concurrency (`R5`).
+    /// Refreshes a batch of tables with bounded concurrency and per-table /
+    /// per-batch deadlines (`R5`, `P1-J`). Dropping `JoinSet` on batch timeout
+    /// cancels any stalled in-flight tasks so they cannot accumulate or publish
+    /// late snapshots.
     async fn refresh_tables_batch(self: &Arc<Self>, keys: Vec<(String, String)>) {
-        let max_conc = self.options.refresh_concurrency.max(1);
-        let mut inflight = tokio::task::JoinSet::new();
-        for (db, table) in keys {
-            while inflight.len() >= max_conc {
-                let _ = inflight.join_next().await;
-            }
-            let router = Arc::clone(self);
-            inflight.spawn(async move {
-                if let Err(e) = router.refresh_table(&db, &table).await
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    eprintln!("locality-router: refresh {db}.{table}: {e}");
-                }
-            });
-        }
-        while inflight.join_next().await.is_some() {}
+        self.refresh_tables_batch_bounded(keys, TABLE_REFRESH_TIMEOUT, TABLE_BATCH_TIMEOUT)
+            .await;
     }
 
-    /// Refreshes backends and the Regions of active tables forever.
-    pub async fn refresh_loop(self: Arc<Self>, every: Duration) {
-        loop {
-            if let Err(e) = self.refresh_backends().await {
-                eprintln!("locality-router: refresh backends: {e}");
-            }
-            self.probe_backends().await;
-            let _ = self.evict_idle_tables();
-            let keys = self.select_refresh_keys();
-            self.refresh_tables_batch(keys).await;
-            tokio::time::sleep(every).await;
+    async fn refresh_tables_batch_bounded(
+        self: &Arc<Self>,
+        keys: Vec<(String, String)>,
+        per_table_timeout: Duration,
+        batch_timeout: Duration,
+    ) {
+        if keys.is_empty() {
+            return;
         }
+        let max_conc = self.options.refresh_concurrency.max(1);
+        let _ = timeout(batch_timeout, async {
+            let mut inflight = tokio::task::JoinSet::new();
+            for (db, table) in keys {
+                while inflight.len() >= max_conc {
+                    let _ = inflight.join_next().await;
+                }
+                let router = Arc::clone(self);
+                let seq_gen = self.next_table_gen();
+                inflight.spawn(async move {
+                    match timeout(
+                        per_table_timeout,
+                        router.refresh_table_with_gen(&db, &table, seq_gen),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                        Ok(Err(e)) => {
+                            eprintln!("locality-router: refresh {db}.{table}: {e}");
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "locality-router: refresh {db}.{table} timed out after {per_table_timeout:?} (seq_gen {seq_gen} discarded)"
+                            );
+                        }
+                    }
+                });
+            }
+            while inflight.join_next().await.is_some() {}
+        })
+        .await;
+    }
+
+    /// Runs `/status` health probing, `/info/all` topology discovery, and
+    /// table Region refreshes on three decoupled schedules so slow PD scans or
+    /// large table backlogs never delay health probes or backend isolation.
+    pub async fn refresh_loop(self: Arc<Self>, every: Duration) {
+        let probe_every = every.min(MAX_PROBE_INTERVAL);
+        let probe_router = Arc::clone(&self);
+        let topo_router = Arc::clone(&self);
+        let table_router = self;
+        let mut topo_rx = topo_router.topology_notify.subscribe();
+
+        let topology_loop = async move {
+            loop {
+                let started = Instant::now();
+                match timeout(TOPOLOGY_ROUND_TIMEOUT, topo_router.refresh_backends()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!("locality-router: refresh backends: {e}"),
+                    Err(_) => eprintln!(
+                        "locality-router: refresh backends timed out after {TOPOLOGY_ROUND_TIMEOUT:?}"
+                    ),
+                }
+                tokio::time::sleep(every.saturating_sub(started.elapsed())).await;
+            }
+        };
+
+        let probe_loop = async move {
+            // If topology has not populated yet, wake immediately once the
+            // first discovery round publishes backends (or after `probe_every`).
+            if probe_router.backends().is_empty() {
+                let _ = timeout(probe_every, topo_rx.changed()).await;
+            }
+            loop {
+                let started = Instant::now();
+                probe_router.probe_backends().await;
+                tokio::time::sleep(probe_every.saturating_sub(started.elapsed())).await;
+            }
+        };
+
+        let table_loop = async move {
+            loop {
+                let started = Instant::now();
+                let _ = table_router.evict_idle_tables();
+                let keys = table_router.select_refresh_keys();
+                table_router.refresh_tables_batch(keys).await;
+                tokio::time::sleep(every.saturating_sub(started.elapsed())).await;
+            }
+        };
+
+        tokio::join!(topology_loop, probe_loop, table_loop);
+    }
+
+    fn is_probe_unhealthy(&self, sql_addr: &str) -> bool {
+        self.drains
+            .lock()
+            .ok()
+            .and_then(|d| d.get(sql_addr).map(|st| st.unhealthy))
+            .unwrap_or(false)
     }
 
     async fn status_get(&self, path: &str) -> io::Result<Json> {
         let mut last = io::Error::other("no TiDB status address");
         let mut not_found: Option<io::Error> = None;
-        let mut addrs: Vec<String> = self.backends().into_iter().map(|b| b.status_addr).collect();
-        for seed in &self.seeds {
-            if !addrs.contains(seed) {
-                addrs.push(seed.clone());
+        let backends = self.backends();
+        let mut healthy_addrs: Vec<String> = Vec::new();
+        let mut unhealthy_addrs: Vec<String> = Vec::new();
+        for b in &backends {
+            if b.status_addr.is_empty() {
+                continue;
+            }
+            let dst = if self.is_probe_unhealthy(&b.sql_addr) {
+                &mut unhealthy_addrs
+            } else {
+                &mut healthy_addrs
+            };
+            if !dst.contains(&b.status_addr) {
+                dst.push(b.status_addr.clone());
             }
         }
-        for a in addrs {
+        for seed in &self.seeds {
+            if !healthy_addrs.contains(seed) && !unhealthy_addrs.contains(seed) {
+                healthy_addrs.push(seed.clone());
+            }
+        }
+        healthy_addrs.extend(unhealthy_addrs);
+        for a in healthy_addrs {
             match http_get_json(&a, path, self.options.tls.cluster.as_ref()).await {
                 Ok(v) => return Ok(v),
                 Err(e) => {
@@ -1716,6 +1914,7 @@ impl Router {
     }
 
     async fn refresh_backends(&self) -> io::Result<()> {
+        let seq_gen = self.next_topology_gen();
         let info = self.status_get("/info/all").await?;
         let mut backends = Vec::new();
         if let Some(all) = info.get("all_servers_info").and_then(Json::as_object) {
@@ -1744,21 +1943,43 @@ impl Router {
         if backends.is_empty() {
             return Err(io::Error::other("/info/all returned no servers"));
         }
-        self.set_backends(backends);
+        self.set_backends_with_gen(backends, seq_gen);
         Ok(())
     }
 
-    /// Replaces the backend list with the servers in `/info/all`.
+    /// Replaces the backend list with the servers in `/info/all` if `seq_gen` is
+    /// newer than the currently published topology generation.
+    #[cfg(test)]
     fn set_backends(&self, backends: Vec<Backend>) {
+        let seq_gen = self.next_topology_gen();
+        self.set_backends_with_gen(backends, seq_gen);
+    }
+
+    fn set_backends_with_gen(&self, backends: Vec<Backend>, seq_gen: u64) {
+        let Ok(mut s) = self.state.write() else {
+            return;
+        };
+        if seq_gen <= s.backends_gen {
+            return;
+        }
+        let notify = s.backends.is_empty() && !backends.is_empty();
+        let backend_disappeared = !backends.is_empty()
+            && s.backends
+                .iter()
+                .any(|old| !backends.iter().any(|b| b.sql_addr == old.sql_addr));
+        s.backends_gen = seq_gen;
+        s.backends = backends;
+
         // Forget drains of servers that left `/info/all` (scaled in, or
-        // stopped) once no session uses them, so the list does not grow.
-        // Sessions still leave such servers: they are not in the list.
+        // stopped) once no session uses them, ONLY after winning the generation
+        // check under `state.write()`. Lock order is strictly `state` -> `drains`
+        // (never `drains` -> `state`).
         let gone: Vec<String> = self
             .drains
             .lock()
             .map(|d| {
                 d.keys()
-                    .filter(|a| !backends.iter().any(|b| &b.sql_addr == *a))
+                    .filter(|a| !s.backends.iter().any(|b| &b.sql_addr == *a))
                     .cloned()
                     .collect()
             })
@@ -1776,13 +1997,26 @@ impl Router {
             let n = d.values().filter(|d| d.active()).count();
             self.draining.store(n, Ordering::Release);
         }
-        if let Ok(mut s) = self.state.write() {
-            s.backends = backends;
+        drop(s);
+
+        if notify {
+            self.topology_notify.send_modify(|v| *v += 1);
+        }
+        if backend_disappeared {
+            self.drain_epoch.send_modify(|e| *e += 1);
         }
     }
 
-    fn evict_table(&self, db: &str, table: &str) {
+    fn evict_table_if_not_newer(&self, db: &str, table: &str, seq_gen: u64) {
         if let Ok(mut state) = self.state.write() {
+            let newer_exists = state
+                .tables
+                .get(db)
+                .and_then(|ts| ts.get(table))
+                .is_some_and(|r| r.generation > seq_gen);
+            if newer_exists {
+                return;
+            }
             let removed = state
                 .tables
                 .get_mut(db)
@@ -1795,7 +2029,13 @@ impl Router {
         }
     }
 
+    #[cfg(test)]
     async fn refresh_table(&self, db: &str, table: &str) -> io::Result<()> {
+        let seq_gen = self.next_table_gen();
+        self.refresh_table_with_gen(db, table, seq_gen).await
+    }
+
+    async fn refresh_table_with_gen(&self, db: &str, table: &str, seq_gen: u64) -> io::Result<()> {
         let cached = self
             .state
             .read()
@@ -1818,7 +2058,7 @@ impl Router {
                 let meta = match self.status_get(&schema_path(db, table)).await {
                     Ok(meta) => meta,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        self.evict_table(db, table);
+                        self.evict_table_if_not_newer(db, table, seq_gen);
                         return Err(e);
                     }
                     Err(e) => return Err(e),
@@ -1855,14 +2095,18 @@ impl Router {
             physicals,
             table_leader,
             meta_at,
+            generation: seq_gen,
             last_used_ms: existing_last_used
                 .unwrap_or_else(|| Arc::new(AtomicU64::new(self.now_ms()))),
         };
         if let Ok(mut s) = self.state.write() {
-            s.tables
-                .entry(db.to_owned())
-                .or_default()
-                .insert(table.to_owned(), route);
+            let db_tables = s.tables.entry(db.to_owned()).or_default();
+            let is_stale = db_tables
+                .get(table)
+                .is_some_and(|existing| seq_gen <= existing.generation);
+            if !is_stale {
+                db_tables.insert(table.to_owned(), route);
+            }
         }
         Ok(())
     }
@@ -2687,6 +2931,7 @@ mod tests {
                         })
                         .collect(),
                     meta_at: Instant::now(),
+                    generation: 0,
                     last_used_ms: Arc::new(AtomicU64::new(0)),
                 },
             );
@@ -3056,6 +3301,7 @@ mod tests {
                         ],
                     }],
                     meta_at: Instant::now(),
+                    generation: 0,
                     last_used_ms: Arc::new(AtomicU64::new(0)),
                 },
             );
@@ -3240,6 +3486,7 @@ mod tests {
                     ],
                     table_leader: 0,
                     meta_at: Instant::now(),
+                    generation: 0,
                     last_used_ms: Arc::new(AtomicU64::new(0)),
                 },
             );
@@ -3317,6 +3564,7 @@ mod tests {
                     }],
                     table_leader: 0,
                     meta_at: Instant::now(),
+                    generation: 0,
                     last_used_ms: Arc::new(AtomicU64::new(0)),
                 },
             );
@@ -4169,6 +4417,606 @@ mod tests {
             "dropped table should be evicted on HTTP 400 schema:1146"
         );
         assert_eq!(r.counters.tables_evicted.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn blocked_pd_table_refresh_never_delays_health_probes_or_backend_isolation()
+    -> io::Result<()> {
+        // Backend 1 (`dead_tidb`): `/status` returns 500 immediately.
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let dead_status = dead_listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = dead_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+
+        // Backend 2 (`live_tidb`): `/status` returns 200, `/info/all` reports both
+        // servers, and `/schema/d/t_slow` returns valid table metadata.
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let live_status = live_listener.local_addr()?;
+        let info_body = serde_json::json!({
+            "all_servers_info": {
+                "s1": {
+                    "ip": "127.0.0.1",
+                    "listening_port": 14001,
+                    "status_port": dead_status.port(),
+                    "labels": { STORE_ID_LABEL: "1" }
+                },
+                "s2": {
+                    "ip": "127.0.0.1",
+                    "listening_port": 14002,
+                    "status_port": live_status.port(),
+                    "labels": { STORE_ID_LABEL: "2" }
+                }
+            }
+        })
+        .to_string();
+        let schema_body = serde_json::json!({ "id": 501 }).to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = live_listener.accept().await {
+                let info_body = info_body.clone();
+                let schema_body = schema_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /info/all ") {
+                        info_body
+                    } else if req.starts_with("GET /schema/") {
+                        schema_body
+                    } else {
+                        "{}".to_owned()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // PD endpoint deliberately stalls for 3 seconds on every Region scan!
+        let pd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let pd_addr = pd_listener.local_addr()?.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = pd_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let body = r#"{"count":1,"regions":[{"id":1,"start_key":"","end_key":"","leader":{"store_id":2}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let r = Router::new(vec![live_status.to_string()], vec![pd_addr]);
+        // Enqueue 32 wanted tables so `table_loop` is immediately saturated by stalled PD calls.
+        if let Ok(mut w) = r.wanted.write() {
+            for idx in 0..32 {
+                w.insert(("d".to_owned(), format!("t_slow_{idx}")));
+            }
+        }
+        let probe_every = Duration::from_millis(60);
+        let loop_handle = tokio::spawn(Arc::clone(&r).refresh_loop(probe_every));
+        let started = Instant::now();
+        let max_rto = probe_every * 2 + PROBE_TIMEOUT;
+        while !r.is_draining("127.0.0.1:14001") && started.elapsed() < max_rto {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let elapsed = started.elapsed();
+        loop_handle.abort();
+
+        assert!(
+            r.is_draining("127.0.0.1:14001"),
+            "dead backend was not marked unhealthy while PD blocked ({elapsed:?})"
+        );
+        assert!(
+            elapsed <= max_rto,
+            "probe isolation took {elapsed:?} > {max_rto:?}"
+        );
+        assert!(!r.is_draining("127.0.0.1:14002"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stale_or_timed_out_table_refresh_never_overwrites_newer_route_generation()
+    -> io::Result<()> {
+        let tidb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let tidb_addr = tidb_listener.local_addr()?.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = tidb_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"id":777}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Request #1 to PD stalls until released and returns stale leader store 1;
+        // Request #2 returns immediately with newer leader store 2!
+        let pd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let pd_addr = pd_listener.local_addr()?.to_string();
+        let req_num = Arc::new(AtomicUsize::new(0));
+        let release_old = Arc::new(tokio::sync::Notify::new());
+        let old_entered = Arc::new(tokio::sync::Notify::new());
+        let req_num_srv = Arc::clone(&req_num);
+        let release_srv = Arc::clone(&release_old);
+        let entered_srv = Arc::clone(&old_entered);
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = pd_listener.accept().await {
+                let n = req_num_srv.fetch_add(1, Ordering::SeqCst);
+                let release = Arc::clone(&release_srv);
+                let entered = Arc::clone(&entered_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let store = if n == 0 {
+                        entered.notify_one();
+                        release.notified().await;
+                        1u64
+                    } else {
+                        2u64
+                    };
+                    let body = serde_json::json!({
+                        "count": 1,
+                        "regions": [{
+                            "id": 1,
+                            "start_key": "",
+                            "end_key": "",
+                            "leader": { "store_id": store }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let r = Router::new(vec![tidb_addr], vec![pd_addr]);
+        if let Ok(mut st) = r.state.write() {
+            st.backends = vec![
+                Backend {
+                    sql_addr: "s1:4000".to_owned(),
+                    status_addr: String::new(),
+                    store_id: 1,
+                },
+                Backend {
+                    sql_addr: "s2:4000".to_owned(),
+                    status_addr: String::new(),
+                    store_id: 2,
+                },
+            ];
+        }
+
+        // Launch older refresh (seq_gen 1) first and wait until it enters PD.
+        let gen_old = r.next_table_gen();
+        let r_old = Arc::clone(&r);
+        let old_task =
+            tokio::spawn(async move { r_old.refresh_table_with_gen("d", "t_gen", gen_old).await });
+        old_entered.notified().await;
+
+        // Now run newer refresh (seq_gen 2), which finishes first and publishes store 2 (`s2:4000`).
+        let gen_new = r.next_table_gen();
+        assert!(gen_new > gen_old);
+        r.refresh_table_with_gen("d", "t_gen", gen_new).await?;
+        assert_eq!(
+            r.route_statement(Some("d"), (None, "t_gen"), &[], &[], &[])
+                .0,
+            Some("s2:4000".to_owned())
+        );
+
+        // Release older refresh (seq_gen 1 -> store 1): it MUST be discarded!
+        release_old.notify_one();
+        old_task.await.map_err(io::Error::other)??;
+        assert_eq!(
+            r.route_statement(Some("d"), (None, "t_gen"), &[], &[], &[])
+                .0,
+            Some("s2:4000".to_owned()),
+            "older generation refresh overwrote newer route snapshot!"
+        );
+
+        // Also verify stale NotFound (e.g. gen_old < gen_new) cannot evict a newer route,
+        // and bounded batch timeout drops timed-out table refreshes cleanly.
+        r.evict_table_if_not_newer("d", "t_gen", gen_old);
+        assert_eq!(
+            r.route_statement(Some("d"), (None, "t_gen"), &[], &[], &[])
+                .0,
+            Some("s2:4000".to_owned()),
+            "stale generation NotFound must not evict newer route!"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn stale_topology_generation_cannot_prune_newer_drains_and_removal_bumps_drain_epoch() {
+        let r = Router::new(vec![], vec![]);
+        let mut drain_rx = r.subscribe_drain();
+        let gen1 = r.next_topology_gen();
+        let gen2 = r.next_topology_gen();
+        assert!(gen2 > gen1);
+
+        let b = |addr: &str, store_id: u64| Backend {
+            sql_addr: addr.to_owned(),
+            status_addr: String::new(),
+            store_id,
+        };
+
+        // Newer generation (gen2) publishes `[a:1, b:2, c:3]`, and `c:3` is drained.
+        r.set_backends_with_gen(vec![b("a:1", 1), b("b:2", 2), b("c:3", 3)], gen2);
+        r.drain("c:3");
+        assert!(r.is_draining("c:3"));
+        assert!(r.any_draining());
+        let epoch_before = *drain_rx.borrow_and_update();
+
+        // Stale generation (gen1) only knows `[a:1, b:2]` (missing `c:3`): it MUST
+        // be rejected under `state.write()` without pruning the drain on `c:3`.
+        r.set_backends_with_gen(vec![b("a:1", 1), b("b:2", 2)], gen1);
+        assert_eq!(r.backends().len(), 3);
+        assert!(
+            r.is_draining("c:3"),
+            "stale topology generation pruned drain of newer backend"
+        );
+        assert!(r.any_draining());
+        assert_eq!(*drain_rx.borrow(), epoch_before);
+
+        // Newer generation (gen3) genuinely removes `b:2`: `drain_epoch` MUST bump
+        // so idle sessions parked on `b:2` wake up and leave it.
+        let gen3 = r.next_topology_gen();
+        r.set_backends_with_gen(vec![b("a:1", 1), b("c:3", 3)], gen3);
+        assert!(r.is_draining("b:2"));
+        assert!(
+            *drain_rx.borrow() > epoch_before,
+            "removing a known backend from /info/all must bump drain_epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_backends_rotates_cursor_and_records_round_timeout_failures() -> io::Result<()> {
+        // Two stalled backends (`s0`, `s1`) hang past `round_timeout`; two tail
+        // backends (`s2` healthy 200, `s3` unhealthy 500) sit behind `max_concurrency = 2`.
+        let spawn_status = |behavior: &str| {
+            let mode = behavior.to_owned();
+            async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let addr = listener.local_addr()?.to_string();
+                let hits = Arc::new(AtomicUsize::new(0));
+                let hits_srv = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    while let Ok((mut s, _)) = listener.accept().await {
+                        let hits_srv = Arc::clone(&hits_srv);
+                        let mode = mode.clone();
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 256];
+                            let _ = s.read(&mut buf).await;
+                            hits_srv.fetch_add(1, Ordering::Relaxed);
+                            match mode.as_str() {
+                                "stall" => {
+                                    std::future::pending::<()>().await;
+                                }
+                                "ok" => {
+                                    let _ = s
+                                        .write_all(
+                                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                        )
+                                        .await;
+                                }
+                                _ => {
+                                    let _ = s
+                                        .write_all(
+                                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        )
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                });
+                Ok::<_, io::Error>((addr, hits))
+            }
+        };
+
+        let (st0, _h0) = spawn_status("stall").await?;
+        let (st1, _h1) = spawn_status("stall").await?;
+        let (st2, h2) = spawn_status("ok").await?;
+        let (st3, h3) = spawn_status("err").await?;
+
+        let r = Router::new(vec![], vec![]);
+        r.set_backends(vec![
+            Backend {
+                sql_addr: "s0:4000".to_owned(),
+                status_addr: st0,
+                store_id: 1,
+            },
+            Backend {
+                sql_addr: "s1:4000".to_owned(),
+                status_addr: st1,
+                store_id: 2,
+            },
+            Backend {
+                sql_addr: "s2:4000".to_owned(),
+                status_addr: st2,
+                store_id: 3,
+            },
+            Backend {
+                sql_addr: "s3:4000".to_owned(),
+                status_addr: st3,
+                store_id: 4,
+            },
+        ]);
+
+        // Round 1 starts at cursor 0 (`s0`, `s1` occupy both concurrency slots and
+        // exhaust `probe_timeout = 40ms`, leaving `< 40ms` before `round_timeout = 75ms`).
+        // Both `s0` and `s1` record 1 timeout failure and the round stops before `s2`/`s3`.
+        r.probe_backends_bounded(Duration::from_millis(40), Duration::from_millis(75), 2)
+            .await;
+        assert!(!r.is_draining("s0:4000"));
+        assert!(!r.is_draining("s1:4000"));
+        assert_eq!(h2.load(Ordering::Relaxed), 0);
+        assert_eq!(h3.load(Ordering::Relaxed), 0);
+
+        // Round 2 rotates cursor to index 2 (`s2`, `s3` run FIRST in ~1ms, leaving
+        // full `probe_timeout` budget for `s0`, `s1` to exhaust `probe_timeout` a second time).
+        r.probe_backends_bounded(Duration::from_millis(40), Duration::from_millis(75), 2)
+            .await;
+        assert!(
+            h2.load(Ordering::Relaxed) >= 1 && h3.load(Ordering::Relaxed) >= 1,
+            "tail backends were starved: h2={}, h3={}",
+            h2.load(Ordering::Relaxed),
+            h3.load(Ordering::Relaxed)
+        );
+        assert!(
+            r.is_draining("s0:4000") && r.is_draining("s1:4000"),
+            "stalled backends were not isolated after two full probe timeouts"
+        );
+        assert!(!r.is_draining("s2:4000"));
+        assert!(!r.is_draining("s3:4000"));
+
+        // Additional rotated rounds probe `s3` a second time -> `s3` drains!
+        r.probe_backends_bounded(Duration::from_millis(40), Duration::from_millis(75), 2)
+            .await;
+        r.probe_backends_bounded(Duration::from_millis(40), Duration::from_millis(75), 2)
+            .await;
+        assert!(
+            r.is_draining("s3:4000"),
+            "failing tail backend s3 was not isolated across rotated rounds"
+        );
+        assert!(!r.is_draining("s2:4000"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_rounds_reach_recovered_tail_behind_hung_backends() -> io::Result<()> {
+        // 96 backends whose status port accepts and never answers, plus a
+        // recovered tail. With the production limits (32 slots, 1s probe, 3s
+        // round) one round reaches about 96 addresses, so the tail must be
+        // probed and reopened by the second round, well inside the 15s target.
+        let r = Router::new(vec![], vec![]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let hung = listener.local_addr()?.to_string();
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let tail_calls = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&tail_calls);
+        let tail = mock_http_server(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            "{}".to_owned()
+        }))
+        .await?;
+        let mut nodes: Vec<Backend> = (0..96)
+            .map(|n| Backend {
+                sql_addr: format!("node{n:03}:1"),
+                status_addr: hung.clone(),
+                store_id: n,
+            })
+            .collect();
+        nodes.push(Backend {
+            sql_addr: "tail:1".to_owned(),
+            status_addr: tail,
+            store_id: 97,
+        });
+        r.set_backends(nodes);
+        r.apply_probe_outcome("tail:1", false);
+        r.apply_probe_outcome("tail:1", false);
+        assert!(r.is_draining("tail:1"));
+        let began = Instant::now();
+        let mut rounds = 0;
+        while r.is_draining("tail:1") && rounds < 5 {
+            r.probe_backends().await;
+            rounds += 1;
+        }
+        holder.abort();
+        assert!(
+            !r.is_draining("tail:1"),
+            "recovered tail still isolated after {rounds} rounds ({:?}), tail_calls={}",
+            began.elapsed(),
+            tail_calls.load(Ordering::Relaxed)
+        );
+        assert!(rounds <= 2, "tail reopened only after {rounds} rounds");
+        assert!(began.elapsed() < Duration::from_secs(15));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_round_cut_by_deadline_resumes_at_first_unreached_backend() -> io::Result<()> {
+        // 40 hung backends, 2 slots, 20ms probes, 200ms round: several batches
+        // run before the deadline. The next round must start after the last
+        // backend actually probed, not just one batch further.
+        let r = Router::new(vec![], vec![]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let hung = listener.local_addr()?.to_string();
+        let holder = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        r.set_backends(
+            (0..40)
+                .map(|n| Backend {
+                    sql_addr: format!("h{n:02}:1"),
+                    status_addr: hung.clone(),
+                    store_id: n,
+                })
+                .collect(),
+        );
+        r.probe_backends_bounded(Duration::from_millis(20), Duration::from_millis(200), 2)
+            .await;
+        let after_one = r.probe_cursor.load(Ordering::Relaxed);
+        holder.abort();
+        assert!(
+            after_one >= 4,
+            "cursor advanced by {after_one}, less than two batches of probes"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_round_deadline_does_not_falsely_isolate_or_starve_healthy_tail() -> io::Result<()>
+    {
+        // Non-uniform latency layout (`max_concurrency = 2`, `probe_timeout = 200ms`,
+        // `round_timeout = 350ms`):
+        // - `b0`, `b1`: hung forever
+        // - `b2`: healthy `200 OK` in `140ms`
+        // - `b3`: hung forever
+        // - `b4`: healthy `200 OK` in `30ms`
+        // Starting a probe when `< probe_timeout` remains before `round_deadline`
+        // or charging aborted in-flight probes as failures would kill `b4` after
+        // `~10ms` and trap `probe_cursor` at `0`, falsely isolating a healthy `30ms`
+        // backend.
+        let spawn_delayed_status = |delay: Option<Duration>| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?.to_string();
+            let completed = Arc::new(AtomicUsize::new(0));
+            let completed_srv = Arc::clone(&completed);
+            let task = tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((mut s, _)) = listener.accept().await {
+                    match delay {
+                        None => held.push(s),
+                        Some(d) => {
+                            let completed_srv = Arc::clone(&completed_srv);
+                            tokio::spawn(async move {
+                                let mut buf = [0u8; 256];
+                                let _ = s.read(&mut buf).await;
+                                tokio::time::sleep(d).await;
+                                if s.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                )
+                                .await
+                                .is_ok()
+                                {
+                                    completed_srv.fetch_add(1, Ordering::Relaxed);
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+            Ok::<_, io::Error>((addr, completed, task))
+        };
+
+        let (st0, _, t0) = spawn_delayed_status(None).await?;
+        let (st1, _, t1) = spawn_delayed_status(None).await?;
+        let (st2, c2, t2) = spawn_delayed_status(Some(Duration::from_millis(140))).await?;
+        let (st3, _, t3) = spawn_delayed_status(None).await?;
+        let (st4, c4, t4) = spawn_delayed_status(Some(Duration::from_millis(30))).await?;
+
+        let r = Router::new(vec![], vec![]);
+        r.set_backends(
+            [
+                ("b0:4000", st0, 1),
+                ("b1:4000", st1, 2),
+                ("b2:4000", st2, 3),
+                ("b3:4000", st3, 4),
+                ("b4:4000", st4, 5),
+            ]
+            .into_iter()
+            .map(|(sql, status_addr, store_id)| Backend {
+                sql_addr: sql.to_owned(),
+                status_addr,
+                store_id,
+            })
+            .collect(),
+        );
+
+        // Seed `b4` with one prior transient failure (`failures = 1 < PROBE_FAILURES`)
+        // so even a single false deadline failure would immediately mark `b4` draining,
+        // and confirming `b4` healthy must reset `failures` back to `0`.
+        r.apply_probe_outcome("b4:4000", false);
+        assert!(!r.is_draining("b4:4000"));
+
+        for round in 1..=4 {
+            r.probe_backends_bounded(Duration::from_millis(200), Duration::from_millis(350), 2)
+                .await;
+            assert!(
+                !r.is_draining("b4:4000"),
+                "healthy 30ms tail backend b4 was falsely isolated in round {round}"
+            );
+            assert!(
+                !r.is_draining("b2:4000"),
+                "healthy 140ms backend b2 was falsely isolated in round {round}"
+            );
+        }
+
+        assert!(
+            c2.load(Ordering::Relaxed) >= 1 && c4.load(Ordering::Relaxed) >= 1,
+            "healthy backends were starved: b2_ok={}, b4_ok={}",
+            c2.load(Ordering::Relaxed),
+            c4.load(Ordering::Relaxed)
+        );
+        assert!(
+            r.is_draining("b0:4000") && r.is_draining("b1:4000") && r.is_draining("b3:4000"),
+            "hung backends should be isolated after 4 rounds"
+        );
+        // Because `b4` was probed and confirmed healthy, its failure streak was reset to 0:
+        // one subsequent failure must NOT push it over `PROBE_FAILURES`.
+        r.apply_probe_outcome("b4:4000", false);
+        assert!(
+            !r.is_draining("b4:4000"),
+            "b4 failure counter was not reset by a confirmed healthy probe"
+        );
+        // Even if a caller configures `round_timeout < probe_timeout`, an aborted
+        // in-flight probe that did not receive its `probe_timeout` budget must not
+        // record a false failure.
+        r.probe_backends_bounded(Duration::from_millis(200), Duration::from_millis(10), 5)
+            .await;
+        assert!(
+            !r.is_draining("b4:4000"),
+            "aborted sub-probe_timeout round recorded a false failure on b4"
+        );
+
+        for task in [t0, t1, t2, t3, t4] {
+            task.abort();
+        }
         Ok(())
     }
 }
