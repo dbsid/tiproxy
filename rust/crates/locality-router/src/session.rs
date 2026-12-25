@@ -547,7 +547,7 @@ async fn dial_for_session(
             .into_iter()
             .map(|b| b.sql_addr)
             .filter(|a| !tried.contains(a))
-            .min_by_key(|a| router.is_draining(a));
+            .min_by_key(|a| router.dial_priority(a));
         let Some(next) = next else {
             return Err(other(format!(
                 "no backend reachable (tried {}): {e}",
@@ -4700,6 +4700,94 @@ mod tests {
             "{:?}",
             res.map(|(a, _, _)| a)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dial_for_session_prefers_open_then_health_draining_before_operator_drained()
+    -> io::Result<()> {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .to_string();
+        let spawn_greet = |tag: u8| async move {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = l.local_addr()?.to_string();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = l.accept().await {
+                    let _ = s.write_all(&[1, 0, 0, 0, tag]).await;
+                    let mut buf = [0u8; 1];
+                    let _ = s.read(&mut buf).await;
+                }
+            });
+            Ok::<_, io::Error>(addr)
+        };
+        let op_drained = spawn_greet(0x21).await?;
+        let health_draining = spawn_greet(0x22).await?;
+        let open_backend = spawn_greet(0x23).await?;
+        let bad_http = std::net::TcpListener::bind("127.0.0.1:0")?
+            .local_addr()?
+            .to_string();
+
+        // 1. All live backends draining: health-draining (priority 1) beats
+        //    operator-drained (priority 2), even when operator-drained appears first.
+        let r = Router::new(vec![], vec![]);
+        r.set_backends(vec![
+            crate::router::Backend {
+                sql_addr: dead.clone(),
+                status_addr: String::new(),
+                store_id: 1,
+            },
+            crate::router::Backend {
+                sql_addr: op_drained.clone(),
+                status_addr: String::new(),
+                store_id: 2,
+            },
+            crate::router::Backend {
+                sql_addr: health_draining.clone(),
+                status_addr: bad_http.clone(),
+                store_id: 3,
+            },
+        ]);
+        r.drain(&op_drained);
+        r.probe_backends().await;
+        r.probe_backends().await;
+        assert_eq!(r.dial_priority(&health_draining), 1);
+        assert_eq!(r.dial_priority(&op_drained), 2);
+
+        let (chosen, _conn, greeting) = dial_for_session(&r, dead.clone()).await?;
+        assert_eq!(
+            chosen, health_draining,
+            "dial_for_session must prefer health-draining over operator-drained"
+        );
+        assert_eq!(greeting, vec![0x22]);
+
+        // 2. When an open backend exists, it (priority 0) beats both draining ones.
+        r.set_backends(vec![
+            crate::router::Backend {
+                sql_addr: dead.clone(),
+                status_addr: String::new(),
+                store_id: 1,
+            },
+            crate::router::Backend {
+                sql_addr: op_drained.clone(),
+                status_addr: String::new(),
+                store_id: 2,
+            },
+            crate::router::Backend {
+                sql_addr: health_draining.clone(),
+                status_addr: bad_http,
+                store_id: 3,
+            },
+            crate::router::Backend {
+                sql_addr: open_backend.clone(),
+                status_addr: String::new(),
+                store_id: 4,
+            },
+        ]);
+        assert_eq!(r.dial_priority(&open_backend), 0);
+        let (chosen2, _conn2, greeting2) = dial_for_session(&r, dead).await?;
+        assert_eq!(chosen2, open_backend);
+        assert_eq!(greeting2, vec![0x23]);
         Ok(())
     }
 
