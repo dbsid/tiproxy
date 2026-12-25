@@ -15,14 +15,15 @@
 //! An explicit transaction is routed by its first statement. With
 //! `tidb_one_txn_handoff = ON`, `TiDB` reports the start TS of the transaction
 //! in the OK packet of `BEGIN`. When the first statement belongs on another
-//! backend, the router moves the empty transaction there: it sends
-//! `SET SESSION tidb_one_txn_start_ts = <start TS>`, the `BEGIN` and the
-//! statement in one write, so the transaction keeps its snapshot, and rolls
-//! back the empty transaction it left. While a start TS is armed `TiDB` runs
-//! nothing but that `BEGIN`, so the statement never runs outside the
-//! transaction. When the move fails the statement runs where the transaction
-//! began (starting it there again at the same TS if it was already rolled
-//! back), and the session ends if even that fails. The target needs no extra
+//! backend, the router moves the empty transaction there: it first confirms
+//! `SET SESSION tidb_one_txn_start_ts = <start TS>` and `BEGIN` on the target
+//! before sending the first business statement, so the transaction keeps its
+//! snapshot and an unconfirmed target never receives business SQL. When setup
+//! or `BEGIN` confirmation fails before any business bytes are sent, the
+//! statement runs where the transaction began (starting it there again at the
+//! same TS if it was already rolled back); once sending the business statement
+//! to the confirmed target begins, ambiguous outcomes end the session without
+//! replaying onto the source.
 //! round trip when it is warm; otherwise the empty transaction is rolled back
 //! first, because `SHOW SESSION_STATES` refuses an open transaction.
 //!
@@ -2221,6 +2222,7 @@ impl Session {
         Ok(Ok((ready, true)))
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn hand_off(
         &mut self,
         addr: String,
@@ -2259,27 +2261,13 @@ impl Session {
         }
         let from = self.cur;
         self.cur = to;
-        let mut moved = pkt.to_vec();
-        if let Some((id, layout)) = exec {
-            self.map_stmt_id(&mut moved);
-            self.ensure_execute_types(id, layout, &mut moved);
-        }
-        let began = self.begin_at(h, &moved, may_read_found_rows(Some(c))).await;
+        let began = self.prepare_begin_at(h, reads_fr).await;
         if !matches!(began, Ok(true)) {
-            // Whatever reached `to`, the statement did not run there in the
-            // transaction, and a broken connection rolls back what did.
+            // Zero business packets were sent to `to`; safe to fall back to `from`.
             self.cur = from;
-            match began {
-                Err(e) => {
-                    eprintln!("locality-router: transaction handoff to {addr} failed: {e}");
-                    self.retire_backend(to, false).await;
-                }
-                Ok(_) => {
-                    if let Some((id, _)) = exec {
-                        // The rejected execution may not have stored its types.
-                        self.backends[to].typed.remove(&id);
-                    }
-                }
+            if let Err(e) = began {
+                eprintln!("locality-router: transaction handoff to {addr} failed: {e}");
+                self.retire_backend(to, false).await;
             }
             self.back_off(&addr);
             self.router
@@ -2287,6 +2275,11 @@ impl Session {
                 .txn_handoff_failed
                 .fetch_add(1, Ordering::Relaxed);
             return self.run_in_place(h, pkt, c, exec, ended).await;
+        }
+        let mut moved = pkt.to_vec();
+        if let Some((id, layout)) = exec {
+            self.map_stmt_id(&mut moved);
+            self.ensure_execute_types(id, layout, &mut moved);
         }
         self.enter(to, kind, start);
         self.backoff.remove(&addr);
@@ -2298,8 +2291,8 @@ impl Session {
             .counters
             .txn_routed
             .fetch_add(1, Ordering::Relaxed);
-        // Roll back the transaction left on `from` while the statement runs;
-        // read the reply after relaying the statement's result.
+        // Roll back the empty transaction left on `from` while the statement
+        // runs on `to`; read the reply after relaying the statement's result.
         let rollback = if ended {
             None
         } else {
@@ -2307,7 +2300,28 @@ impl Session {
             b.conn.reset_seq();
             Some(send_internal(&mut b.conn, &b.addr, "ROLLBACK", &query_packet(b"ROLLBACK")).await)
         };
-        self.relay_statement(false, c, exec.is_some()).await?;
+        // Point of no replay: once writing `moved` to `to` begins, any write,
+        // flush, disconnect, or truncated-response error is ambiguous and MUST
+        // terminate the session without ever replaying `pkt` onto `from`.
+        let biz_result = async {
+            self.forward(&moved).await?;
+            self.relay_statement(false, c, exec.is_some()).await?;
+            Ok::<(), io::Error>(())
+        }
+        .await;
+        if let Err(e) = biz_result {
+            if let Some(sent) = rollback
+                && (sent.is_err() || self.finish_rollback(from).await.is_err())
+            {
+                self.retire_backend(from, false).await;
+            }
+            if let Some(other_idx) = (0..self.backends.len()).find(|&idx| idx != self.cur) {
+                let dead_to = self.cur;
+                self.cur = other_idx;
+                self.retire_backend(dead_to, false).await;
+            }
+            return Err(e);
+        }
         if let Some((id, _)) = exec {
             self.long_data.remove(&id);
             self.open_cursors.remove(&id);
@@ -2364,18 +2378,13 @@ impl Session {
         Ok(())
     }
 
-    /// Starts a transaction at `h.start_ts` on `cur` and sends its first
-    /// statement `pkt` (already mapped for `cur`) in the same write, after
-    /// any catch-up. Returns true if the transaction started at that TS: the
-    /// statement's response is next. Otherwise the statement did not run in
-    /// the transaction; its response was dropped and `cur` has no transaction.
+    /// Arms `h.start_ts` and starts `h.begin` on `cur` in one flush WITHOUT
+    /// sending any business statement, confirming both replies first. Returns
+    /// `Ok(true)` only when `cur` is confirmed inside a transaction at
+    /// `h.start_ts`; on `Ok(false)`, `cur` has been cleanly rolled back or
+    /// disarmed with zero business statements executed.
     #[allow(clippy::too_many_lines)]
-    async fn begin_at(
-        &mut self,
-        h: Handoff,
-        pkt: &[u8],
-        reads_found_rows: bool,
-    ) -> io::Result<bool> {
+    async fn prepare_begin_at(&mut self, h: Handoff, reads_found_rows: bool) -> io::Result<bool> {
         let cur = self.cur;
         let items = self.pending_catch_up(cur, reads_found_rows);
         if !items.is_empty() {
@@ -2398,16 +2407,12 @@ impl Session {
                 )
                 .await?;
             }
-            b.conn.reset_seq();
-            send_internal_at(
-                &mut b.conn,
-                &b.addr,
-                "transaction handoff batch",
-                pkt,
-                deadline,
-            )
-            .await?;
+            flush_internal_at(&mut b.conn, &b.addr, "transaction handoff setup", deadline).await?;
         }
+        self.router
+            .counters
+            .switch_round_trips
+            .fetch_add(1, Ordering::Relaxed);
         let b = &mut self.backends[cur];
         let armed = read_internal_at(
             &mut b.conn,
@@ -2425,18 +2430,43 @@ impl Session {
                 self.backends[cur].addr
             )));
         }
-        let mut started = wire::kind(&armed) == PacketKind::Ok && wire::ok_status(&armed).is_some();
-        if wire::kind(&began) == PacketKind::Ok {
-            let Some(s) = wire::ok_status(&began) else {
+        let armed_ok = if wire::kind(&armed) == PacketKind::Ok {
+            let Some(arm_s) = wire::ok_status_strict(&armed) else {
+                return Err(other(format!(
+                    "malformed arm OK packet during transaction handoff on {}",
+                    self.backends[cur].addr
+                )));
+            };
+            let arm_clean = arm_s & !status::TIDB_ONE_MASK;
+            if arm_clean & (status::IN_TRANS | status::MORE_RESULTS) != 0 {
+                return Err(other(format!(
+                    "unexpected arm status 0x{arm_clean:04x} during transaction handoff on {}",
+                    self.backends[cur].addr
+                )));
+            }
+            true
+        } else {
+            false
+        };
+        let began_ok = wire::kind(&began) == PacketKind::Ok;
+        let mut started = armed_ok;
+        if began_ok {
+            let Some(s) = wire::ok_status_strict(&began) else {
                 return Err(other(format!(
                     "malformed BEGIN OK packet during transaction handoff on {}",
                     self.backends[cur].addr
                 )));
             };
-            self.backends[cur].status = s & !status::TIDB_ONE_MASK;
+            let clean_s = s & !status::TIDB_ONE_MASK;
+            if clean_s & status::MORE_RESULTS != 0 {
+                return Err(other(format!(
+                    "unexpected MORE_RESULTS on BEGIN during transaction handoff on {}",
+                    self.backends[cur].addr
+                )));
+            }
+            self.backends[cur].status = clean_s;
             started &= s & status::TIDB_ONE_TXN_START_TS != 0
                 && s & status::IN_TRANS != 0
-                && s & status::MORE_RESULTS == 0
                 && wire::ok_last_insert_id(&began) == Some(h.start_ts);
         } else {
             started = false;
@@ -2444,10 +2474,16 @@ impl Session {
         if started {
             return Ok(true);
         }
+        if armed_ok && began_ok {
+            return Err(other(format!(
+                "transaction handoff BEGIN did not confirm start TS {} on {}",
+                h.start_ts, self.backends[cur].addr
+            )));
+        }
         eprintln!(
             "locality-router: transaction handoff on {} failed: {} / {}",
             self.backends[cur].addr,
-            if wire::kind(&armed) == PacketKind::Ok {
+            if armed_ok {
                 "armed".to_owned()
             } else {
                 err_text(&armed)
@@ -2458,21 +2494,16 @@ impl Session {
                 err_text(&began)
             },
         );
-        if wire::kind(&armed) != PacketKind::Ok {
+        if !armed_ok {
             // The connection cannot take a start TS; do not try it again.
             self.backends[cur].handoff = false;
         }
-        // `TiDB` rejects the statement after a failed `BEGIN`; if `BEGIN`
-        // ran without the start TS, the statement ran in that transaction.
-        self.discard_result().await?;
         if self.backends[cur].in_trans() {
             self.end_txn(cur).await?;
-        } else if wire::kind(&armed) == PacketKind::Ok {
-            // Explicitly disarm `tidb_one_txn_start_ts` on `cur` in case the
-            // rejected third packet returned early on an older `TiDB` (for
-            // example a parse error or comment-only query) before clearing it.
-            // Any refusal, malformed packet, or residual transaction state
-            // retires this target connection so a stale start TS can never leak.
+        } else if armed_ok {
+            // A failed `BEGIN` leaves `tidb_one_txn_start_ts` armed on `cur`
+            // because no third packet was sent. Disarm it explicitly and retire
+            // `cur` on any refusal, timeout, malformed packet, or bad status.
             let b = &mut self.backends[cur];
             let disarm_deadline = internal_deadline(&b.addr);
             b.conn.reset_seq();
@@ -2498,7 +2529,7 @@ impl Session {
                     err_text(&p)
                 )));
             }
-            let Some(s) = wire::ok_status(&p) else {
+            let Some(s) = wire::ok_status_strict(&p) else {
                 return Err(other(format!(
                     "failed to disarm tidb_one_txn_start_ts on {}: malformed OK packet",
                     b.addr
@@ -2519,8 +2550,8 @@ impl Session {
     /// Runs the first statement `pkt` (as the client sent it) of a
     /// transaction that did not move, on `cur`, where it began. If its empty
     /// transaction there was already rolled back (`ended`), it starts again
-    /// at the same TS; if that fails the session ends, because the client
-    /// must not see its statement run outside the transaction it began.
+    /// at the same TS and confirms `BEGIN` before sending `pkt`; if that
+    /// fails the session ends without running `pkt` outside the transaction.
     async fn run_in_place(
         &mut self,
         h: Handoff,
@@ -2529,11 +2560,7 @@ impl Session {
         exec: Option<(u32, Option<(usize, usize)>)>,
         ended: bool,
     ) -> io::Result<()> {
-        let mut pkt = pkt.to_vec();
-        if let Some((id, layout)) = exec {
-            self.map_stmt_id(&mut pkt);
-            self.ensure_execute_types(id, layout, &mut pkt);
-        }
+        let reads_fr = may_read_found_rows(Some(c));
         if ended {
             // A successful cold migration leaves SHOW's one row on the
             // source. If the target cannot start the transaction, restore
@@ -2543,14 +2570,21 @@ impl Session {
             {
                 self.sync_backend_found_rows(self.cur, want).await?;
             }
-            if !self.begin_at(h, &pkt, may_read_found_rows(Some(c))).await? {
+            if !self.prepare_begin_at(h, reads_fr).await? {
                 return Err(other(
                     "a transaction could not be moved or started again at its start TS",
                 ));
             }
+        }
+        let mut pkt = pkt.to_vec();
+        if let Some((id, layout)) = exec {
+            self.map_stmt_id(&mut pkt);
+            self.ensure_execute_types(id, layout, &mut pkt);
+        }
+        if ended {
+            self.forward(&pkt).await?;
         } else {
-            self.send_with_catch_up(&pkt, may_read_found_rows(Some(c)))
-                .await?;
+            self.send_with_catch_up(&pkt, reads_fr).await?;
         }
         self.relay_statement(false, c, exec.is_some()).await?;
         if let Some((id, _)) = exec {
@@ -2558,46 +2592,6 @@ impl Session {
             self.open_cursors.remove(&id);
         }
         Ok(())
-    }
-
-    /// Reads and drops a full statement response on `cur` (OK, ERR or result
-    /// sets), keeping its server status.
-    async fn discard_result(&mut self) -> io::Result<()> {
-        let deprecate_eof = self.deprecate_eof();
-        let cur = self.cur;
-        loop {
-            let p = self.backends[cur].conn.read().await?;
-            let s = match wire::kind(&p) {
-                PacketKind::Ok => wire::ok_status(&p),
-                PacketKind::Err => return Ok(()),
-                PacketKind::LocalInfile | PacketKind::Eof => {
-                    return Err(other("unexpected response to a moved statement"));
-                }
-                PacketKind::Data => {
-                    let mut pos = 0;
-                    let ncols = wire::lenenc_int(&p, &mut pos).unwrap_or(0);
-                    for _ in 0..ncols {
-                        self.backends[cur].conn.read().await?;
-                    }
-                    if !deprecate_eof {
-                        self.backends[cur].conn.read().await?;
-                    }
-                    loop {
-                        let r = self.backends[cur].conn.read().await?;
-                        match wire::kind(&r) {
-                            PacketKind::Eof => break wire::eof_status(&r, deprecate_eof),
-                            PacketKind::Err => return Ok(()),
-                            _ => {}
-                        }
-                    }
-                }
-            };
-            let s = s.unwrap_or(status::AUTOCOMMIT);
-            self.backends[cur].status = s & !status::TIDB_ONE_MASK;
-            if s & status::MORE_RESULTS == 0 {
-                return Ok(());
-            }
-        }
     }
 
     // ---- relaying ------------------------------------------------------
@@ -4233,6 +4227,8 @@ mod tests {
     /// `"bad_status"`) for `SET SESSION tidb_one_txn_start_ts = 0`.
     static MOCK_CATCH_UP_FAULTS: std::sync::Mutex<Vec<(u32, &'static str)>> =
         std::sync::Mutex::new(Vec::new());
+    static MOCK_HANDOFF_FAULTS: std::sync::Mutex<Vec<(u32, &'static str)>> =
+        std::sync::Mutex::new(Vec::new());
     static MOCK_DISARM_FAIL: std::sync::Mutex<Vec<(u32, &'static str)>> =
         std::sync::Mutex::new(Vec::new());
     /// Overrides for the reply to `ROLLBACK`, keyed by exact connection ID.
@@ -5338,6 +5334,42 @@ mod tests {
                                         .await?;
                                 }
                             }
+                        } else if let Some(hmode) = (ts != 0)
+                            .then(|| {
+                                MOCK_HANDOFF_FAULTS.lock().ok().and_then(|v| {
+                                    v.iter()
+                                        .rev()
+                                        .find(|(cid, _)| *cid == id)
+                                        .map(|(_, m)| *m)
+                                        .filter(|m| m.starts_with("arm_"))
+                                })
+                            })
+                            .flatten()
+                        {
+                            match hmode {
+                                "arm_err" => {
+                                    conn.send(&wire::err_packet(1105, b"HY000", "arm refused"))
+                                        .await?;
+                                }
+                                "arm_short" => {
+                                    conn.send(&[0x00, 0x00]).await?;
+                                }
+                                "arm_missing_warnings" => {
+                                    // Armed, but the OK lacks its warning count.
+                                    armed = Some(ts);
+                                    let mut p =
+                                        ok_with(466_000_000_000_000_000, status::AUTOCOMMIT);
+                                    p.truncate(p.len() - 2);
+                                    conn.send(&p).await?;
+                                }
+                                "arm_disconnect" => {
+                                    return Ok(());
+                                }
+                                _ => {
+                                    conn.send(&ok_with(0, status::AUTOCOMMIT | status::IN_TRANS))
+                                        .await?;
+                                }
+                            }
                         } else if !(tracking && handoff) || in_trans {
                             conn.send(&wire::err_packet(1105, b"HY000", "cannot arm a start TS"))
                                 .await?;
@@ -5558,7 +5590,41 @@ mod tests {
                             if tracking && one_shot_ts.is_some() {
                                 st |= status::TIDB_ONE_UNMIGRATABLE;
                             }
-                            if tracking && handoff {
+                            let hmode = MOCK_HANDOFF_FAULTS.lock().ok().and_then(|v| {
+                                v.iter().rev().find(|(cid, _)| *cid == id).map(|(_, m)| *m)
+                            });
+                            if id == 41700 || hmode == Some("begin_lost_reply") {
+                                log_push(&log, format!("{id} lost_begin_reply"));
+                                continue;
+                            }
+                            if hmode == Some("begin_wrong_ts") {
+                                conn.send(&ok_with(
+                                    start_ts + 999,
+                                    st | status::TIDB_ONE_TXN_START_TS,
+                                ))
+                                .await?;
+                            } else if hmode == Some("begin_no_flag") {
+                                conn.send(&ok_with(start_ts, st)).await?;
+                            } else if hmode == Some("begin_more_results") {
+                                conn.send(&ok_with(
+                                    start_ts,
+                                    st | status::TIDB_ONE_TXN_START_TS | status::MORE_RESULTS,
+                                ))
+                                .await?;
+                            } else if hmode == Some("begin_short") {
+                                conn.send(&[0x00, 0x00]).await?;
+                            } else if hmode == Some("begin_missing_warnings") {
+                                // Fully framed, 9-byte start TS and the
+                                // expected flags, but no warning count.
+                                let mut p = ok_with(start_ts, st | status::TIDB_ONE_TXN_START_TS);
+                                p.truncate(p.len() - 2);
+                                log_push(&log, format!("{id} begin_missing_warnings"));
+                                conn.send(&p).await?;
+                            } else if hmode == Some("drop_right_after_begin_ok") {
+                                conn.send(&ok_with(start_ts, st | status::TIDB_ONE_TXN_START_TS))
+                                    .await?;
+                                return Ok(());
+                            } else if tracking && handoff {
                                 conn.send(&ok_with(start_ts, st | status::TIDB_ONE_TXN_START_TS))
                                     .await?;
                             } else {
@@ -5645,6 +5711,24 @@ mod tests {
                         log_push(&log, format!("{id} wrote_lii={lii}"));
                         conn.send(&status_ok(in_trans, tracking, false, one_shot_ts.is_some()))
                             .await?;
+                    } else if up.contains("SETVAL(") {
+                        log_push(&log, format!("{id} exec_setval ts={start_ts}"));
+                        let hmode = MOCK_HANDOFF_FAULTS.lock().ok().and_then(|v| {
+                            v.iter().rev().find(|(cid, _)| *cid == id).map(|(_, m)| *m)
+                        });
+                        if (id == 41700 && in_trans) || hmode == Some("drop_after_biz_read") {
+                            return Ok(());
+                        }
+                        if hmode == Some("truncate_biz_result") {
+                            conn.write(&[1]).await?;
+                            conn.write(b"\x03def\0\0\0\x01v\0\x0c\x21\0\0\0\0\0\xfd\0\0\0\0\0")
+                                .await?;
+                            conn.write(b"\x03100").await?;
+                            conn.flush().await?;
+                            return Ok(());
+                        }
+                        send_row(&mut conn, &["100"]).await?;
+                        found_rows = 1;
                     } else if up.contains("/* MOCK_DUP */") {
                         conn.send(&wire::err_packet(1062, b"23000", "Duplicate entry '1'"))
                             .await?;
@@ -5944,6 +6028,14 @@ mod tests {
                                 log_push(&log, format!("{id} wrote_found_rows={found_rows}"));
                             } else if up_stmt.starts_with("UPDATE T2 SET REF = LAST_INSERT_ID()") {
                                 log_push(&log, format!("{id} wrote_lii={lii}"));
+                            } else if up_stmt.contains("SETVAL(") {
+                                log_push(&log, format!("{id} exec_setval ts={start_ts}"));
+                                let hmode = MOCK_HANDOFF_FAULTS.lock().ok().and_then(|v| {
+                                    v.iter().rev().find(|(cid, _)| *cid == id).map(|(_, m)| *m)
+                                });
+                                if hmode == Some("drop_after_biz_read") {
+                                    return Ok(());
+                                }
                             }
                             if reported != 0 {
                                 let st = status::AUTOCOMMIT
@@ -7440,9 +7532,19 @@ mod tests {
             &[
                 &format!("SET SESSION tidb_one_txn_start_ts = {ts}"),
                 "BEGIN",
-                "SELECT * FROM t2"
+                "SET SESSION tidb_one_txn_start_ts = 0",
             ]
         ));
+        let b_after_begin: Vec<_> = logged(&log_b)
+            .into_iter()
+            .skip_while(|l| !l.ends_with("BEGIN"))
+            .collect();
+        assert!(
+            !b_after_begin
+                .iter()
+                .any(|l| l.ends_with("SELECT * FROM t2")),
+            "business SQL must not reach B before BEGIN is confirmed: {b_after_begin:?}"
+        );
         let a = logged(&log_a);
         let from_begin: Vec<_> = a.iter().skip_while(|l| !l.ends_with("BEGIN")).collect();
         assert_eq!(
@@ -9746,7 +9848,6 @@ mod tests {
         quit(cli, task).await;
         Ok(())
     }
-
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn internal_control_reads_time_out_cleanly_on_wedged_backend() -> io::Result<()> {
@@ -10380,6 +10481,417 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    fn set_handoff_fault(conn_id: u32, mode: &'static str) {
+        if let Ok(mut list) = MOCK_HANDOFF_FAULTS.lock() {
+            list.push((conn_id, mode));
+        }
+    }
+
+    fn count_setval_execs(log: &CmdLog) -> usize {
+        logged(log)
+            .into_iter()
+            .filter(|l| l.contains("exec_setval"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn arch_handoff_lost_begin() -> io::Result<()> {
+        check_handoff_lost_begin(false).await?;
+        check_handoff_lost_begin(true).await
+    }
+
+    async fn check_handoff_lost_begin(fault: bool) -> io::Result<()> {
+        let (a, b) = if fault {
+            (41600, 41700)
+        } else {
+            (42600, 42700)
+        };
+        let (la, lb) = (new_log(), new_log());
+        let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+        let ab = spawn_state_backend(b, Arc::clone(&lb), Some(Duration::from_millis(250))).await?;
+        if fault {
+            set_addr_internal_timeout_ms(&ab, 150);
+        }
+        let r = Router::new(vec![], vec![]);
+        seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+        let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+        let mut cli = connect_client(proxy).await?;
+        expect_ok(&mut cli, "SELECT * FROM t2").await?;
+        expect_ok(&mut cli, "SELECT * FROM t1").await?;
+        expect_ok(&mut cli, "BEGIN").await?;
+        let orig_ts = last_started(a);
+        let sql = "SELECT SETVAL(seq,100) FROM t2 WHERE id=1";
+        let val = query_value(&mut cli, sql).await?;
+        assert_eq!(val, "100");
+        assert_eq!(
+            query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+            orig_ts.to_string()
+        );
+        expect_ok(&mut cli, "COMMIT").await?;
+        quit(cli, task).await;
+
+        let exec_a = count_setval_execs(&la);
+        let exec_b = count_setval_execs(&lb);
+        assert!(
+            exec_a + exec_b <= 1,
+            "business SQL executed more than once! A={exec_a} B={exec_b}"
+        );
+        if fault {
+            assert!(
+                logged_in_order(&lb, &["lost_begin_reply"]),
+                "no handoff fault exercised: {:?}",
+                logged(&lb)
+            );
+            assert!(
+                !logged(&lb).iter().any(|l| l.contains(sql)),
+                "unconfirmed B received SETVAL SQL: {:?}",
+                logged(&lb)
+            );
+            assert_eq!((exec_a, exec_b), (1, 0));
+            assert_eq!(r.counters.txn_handoff_failed.load(Ordering::Relaxed), 1);
+        } else {
+            assert_eq!((exec_a, exec_b), (0, 1));
+            assert!(logged_in_order(
+                &lb,
+                &[sql, &format!("exec_setval ts={orig_ts}")]
+            ));
+            assert_eq!(r.counters.txn_handoff.load(Ordering::Relaxed), 1);
+        }
+        assert!(
+            !(logged_in_order(&lb, &[sql]) && logged_in_order(&la, &[sql])),
+            "business SQL reached both servers"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_pre_business_faults_fallback_safely_once() -> io::Result<()> {
+        let modes = [
+            ("arm_err", false),
+            ("arm_short", true),
+            ("arm_disconnect", false),
+            ("begin_wrong_ts", false),
+            ("begin_no_flag", true),
+            ("begin_more_results", false),
+            ("begin_short", false),
+            ("begin_lost_reply", true),
+            ("begin_missing_warnings", false),
+            ("arm_missing_warnings", true),
+        ];
+        for (idx, (mode, cold)) in modes.into_iter().enumerate() {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (120_000 + step, 120_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            if mode == "begin_lost_reply" {
+                set_addr_internal_timeout_ms(&ab, 120);
+            }
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            if !cold {
+                expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            }
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 4 FROM t1", 4).await?;
+            set_handoff_fault(b, mode);
+
+            expect_ok(&mut cli, "BEGIN").await?;
+            let orig_ts = last_started(a);
+            let val = query_value(&mut cli, "SELECT SETVAL(seq,100) FROM t2 WHERE id=1").await?;
+            assert_eq!(val, "100", "mode={mode} cold={cold}");
+            assert_eq!(
+                query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+                orig_ts.to_string(),
+                "mode={mode} cold={cold}: start_ts changed"
+            );
+            expect_ok(&mut cli, "COMMIT").await?;
+            quit(cli, task).await;
+
+            assert!(
+                !logged(&lb).iter().any(|l| l.contains("SETVAL(")),
+                "mode={mode} cold={cold}: business SQL leaked to unconfirmed B: {:?}",
+                logged(&lb)
+            );
+            assert_eq!(
+                (count_setval_execs(&la), count_setval_execs(&lb)),
+                (1, 0),
+                "mode={mode} cold={cold}: expected exact 1 execution on A and 0 on B"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_post_business_faults_never_replay_on_source() -> io::Result<()> {
+        for (idx, (mode, cold, want_b_exec)) in [
+            ("drop_after_biz_read", false, 1usize),
+            ("drop_after_biz_read", true, 1usize),
+            ("truncate_biz_result", false, 1usize),
+            ("truncate_biz_result", true, 1usize),
+            ("drop_right_after_begin_ok", false, 0usize),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (122_000 + step, 122_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            if !cold {
+                expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            }
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            set_handoff_fault(b, mode);
+
+            expect_ok(&mut cli, "BEGIN").await?;
+            let res = query_value(&mut cli, "SELECT SETVAL(seq,100) FROM t2 WHERE id=1").await;
+            assert!(
+                res.is_err(),
+                "mode={mode} cold={cold}: ambiguous outcome must fail client command"
+            );
+            drop(cli);
+            let ended = task.await.map_err(io::Error::other)?;
+            assert!(
+                ended.is_err(),
+                "mode={mode} cold={cold}: session must end after ambiguous business send"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+
+            let exec_a = count_setval_execs(&la);
+            let exec_b = count_setval_execs(&lb);
+            assert_eq!(
+                exec_a,
+                0,
+                "mode={mode} cold={cold}: NEVER replay onto source A! A logs={:?}",
+                logged(&la)
+            );
+            assert_eq!(exec_b, want_b_exec, "mode={mode} cold={cold}");
+            assert!(exec_a + exec_b <= 1);
+            assert!(
+                logged(&la).iter().any(|l| l.ends_with("ROLLBACK")),
+                "mode={mode} cold={cold}: source A empty txn must be rolled back"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_binary_stmt_execute_and_cold_source_rebuild_failure() -> io::Result<()> {
+        // 1. Binary COM_STMT_EXECUTE handoff: normal, pre-pkt fault, and post-pkt disconnect.
+        for (idx, (mode, cold)) in [
+            ("ok", false),
+            ("ok", true),
+            ("begin_wrong_ts", false),
+            ("drop_after_biz_read", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (124_000 + step, 124_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+
+            let mut prep = vec![cmd::STMT_PREPARE];
+            prep.extend_from_slice(b"UPDATE t2 SET v = SETVAL(seq, 100) WHERE id = ?");
+            let sid = stmt_id(&command(&mut cli, &prep).await?).ok_or_else(|| other("prep"))?;
+            if !cold {
+                // Warm B and bind types, then return to A.
+                let warm = command(&mut cli, &execute_one_i64_param(sid, 1, true)).await?;
+                assert_eq!(wire::kind(&warm), PacketKind::Ok);
+            } else {
+                // Record parameter types on A while staying cold on B!
+                let mut prep_a = vec![cmd::STMT_PREPARE];
+                prep_a.extend_from_slice(b"SELECT * FROM t1 WHERE id = ?");
+                let _ = command(&mut cli, &prep_a).await?;
+            }
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            let base_a = count_setval_execs(&la);
+            let base_b = count_setval_execs(&lb);
+            if mode != "ok" {
+                set_handoff_fault(b, mode);
+            }
+
+            expect_ok(&mut cli, "BEGIN").await?;
+            let orig_ts = last_started(a);
+            let pkt = execute_one_i64_param(sid, 1, cold);
+            let reply = command(&mut cli, &pkt).await;
+            if mode == "drop_after_biz_read" {
+                assert!(reply.is_err());
+                drop(cli);
+                let ended = task.await.map_err(io::Error::other)?;
+                assert!(ended.is_err());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert_eq!(count_setval_execs(&la) - base_a, 0);
+                assert_eq!(count_setval_execs(&lb) - base_b, 1);
+            } else {
+                assert_eq!(wire::kind(&reply?), PacketKind::Ok);
+                assert_eq!(
+                    query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+                    orig_ts.to_string()
+                );
+                expect_ok(&mut cli, "COMMIT").await?;
+                quit(cli, task).await;
+                let da = count_setval_execs(&la) - base_a;
+                let db = count_setval_execs(&lb) - base_b;
+                if mode == "ok" {
+                    assert_eq!((da, db), (0, 1), "cold={cold}");
+                } else {
+                    assert_eq!((da, db), (1, 0), "cold={cold}");
+                }
+            }
+        }
+
+        // 2. Cold handoff where target B fails BEGIN AND source A fails to rebuild
+        //    the transaction at original `start_ts` -> 0 executions anywhere, session ends!
+        {
+            let (a, b) = (125_000, 125_100);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            expect_ok(&mut cli, "BEGIN").await?;
+            // Both B and A refuse armed BEGIN during handoff & cold source rebuild!
+            set_mock_knob(&MOCK_REFUSE_ARMED_BEGIN, b);
+            set_mock_knob(&MOCK_REFUSE_ARMED_BEGIN, a);
+            assert!(
+                query_value(&mut cli, "SELECT SETVAL(seq,100) FROM t2 WHERE id=1")
+                    .await
+                    .is_err()
+            );
+            drop(cli);
+            let Err(err) = task.await.map_err(io::Error::other)? else {
+                return Err(other("session survived failed source txn rebuild"));
+            };
+            assert!(
+                err.to_string()
+                    .contains("could not be moved or started again")
+                    || err
+                        .to_string()
+                        .contains("failed to disarm tidb_one_txn_start_ts"),
+                "{err}"
+            );
+            assert_eq!((count_setval_execs(&la), count_setval_execs(&lb)), (0, 0));
+        }
+
+        // 3. Cold handoff where source A starts at wrong TS on rebuild -> fails directly
+        //    with an unconfirmed BEGIN error, 0 executions anywhere, plus DDL after BEGIN
+        //    does not double-execute on fault.
+        {
+            let (a, b) = (125_400, 125_500);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            query_n_rows(&mut cli, "SELECT MOCK_ROWS 3 FROM t1", 3).await?;
+            expect_ok(&mut cli, "BEGIN").await?;
+            set_handoff_fault(b, "begin_wrong_ts");
+            set_handoff_fault(a, "begin_wrong_ts");
+            assert!(
+                query_value(&mut cli, "SELECT SETVAL(seq,100) FROM t2 WHERE id=1")
+                    .await
+                    .is_err()
+            );
+            drop(cli);
+            let Err(err) = task.await.map_err(io::Error::other)? else {
+                return Err(other("session survived wrong-TS source txn rebuild"));
+            };
+            assert!(
+                err.to_string().contains("did not confirm start TS"),
+                "{err}"
+            );
+            assert_eq!((count_setval_execs(&la), count_setval_execs(&lb)), (0, 0));
+        }
+        {
+            let (a, b) = (125_800, 125_900);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            expect_ok(&mut cli, "BEGIN").await?;
+            set_handoff_fault(b, "begin_wrong_ts");
+            expect_ok(&mut cli, "ALTER TABLE t2 ADD COLUMN c2 INT").await?;
+            quit(cli, task).await;
+            let a_ddl = logged(&la)
+                .into_iter()
+                .filter(|l| l.contains("ALTER TABLE t2"))
+                .count();
+            let b_ddl = logged(&lb)
+                .into_iter()
+                .filter(|l| l.contains("ALTER TABLE t2"))
+                .count();
+            assert!(
+                a_ddl + b_ddl == 1,
+                "DDL executed {a_ddl} on A, {b_ddl} on B"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handoff_unconfirmed_begin_ok_retires_target_connection() -> io::Result<()> {
+        for (idx, mode) in ["begin_wrong_ts", "begin_no_flag"].into_iter().enumerate() {
+            let step = u32::try_from(idx).unwrap_or(0) * 200;
+            let (a, b) = (126_000 + step, 126_100 + step);
+            let (la, lb) = (new_log(), new_log());
+            let aa = spawn_state_backend(a, Arc::clone(&la), None).await?;
+            let ab = spawn_state_backend(b, Arc::clone(&lb), None).await?;
+            let r = Router::new(vec![], vec![]);
+            seed_tables(&r, &[(&aa, 1), (&ab, 2)], &[("t1", 1), ("t2", 2)])?;
+            let (proxy, task) = spawn_proxy(Arc::clone(&r), aa).await?;
+            let mut cli = connect_client(proxy).await?;
+
+            // Warm B so it is held open in the session before the faulty handoff.
+            expect_ok(&mut cli, "SELECT * FROM t2").await?;
+            expect_ok(&mut cli, "SELECT * FROM t1").await?;
+            assert_eq!(r.conn_counter(&ab).load(Ordering::Relaxed), 1);
+
+            set_handoff_fault(b, mode);
+            expect_ok(&mut cli, "BEGIN").await?;
+            let orig_ts = last_started(a);
+            let val = query_value(&mut cli, "SELECT SETVAL(seq,100) FROM t2 WHERE id=1").await?;
+            assert_eq!(val, "100");
+            assert_eq!(
+                query_value(&mut cli, "SELECT @@tidb_current_ts").await?,
+                orig_ts.to_string()
+            );
+            // Target B must have been retired cleanly rather than kept warm.
+            assert_eq!(
+                r.conn_counter(&ab).load(Ordering::Relaxed),
+                0,
+                "mode={mode}: anomalous target connection was not retired"
+            );
+            expect_ok(&mut cli, "COMMIT").await?;
+            quit(cli, task).await;
+            assert_eq!((count_setval_execs(&la), count_setval_execs(&lb)), (1, 0));
+        }
         Ok(())
     }
 }
